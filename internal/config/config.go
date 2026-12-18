@@ -50,6 +50,27 @@ type ServerConfig struct {
 	TLS                 TLSConfig `yaml:"tls" mapstructure:"tls"`
 }
 
+// DefaultEncryptionKey is the shipped placeholder; anyone can derive the quarantine key from it.
+const DefaultEncryptionKey = "CHANGE-THIS-TO-YOUR-SECRET-KEY"
+
+// Endpoint returns the DBS network and address. An unset or unknown network
+// means unix, or tcp on Windows where unix sockets are not used.
+func (s ServerConfig) Endpoint() (network, address string) {
+	network = s.Network
+	if network != "tcp" && network != "unix" {
+		network = "unix"
+		if runtime.GOOS == "windows" {
+			network = "tcp"
+		}
+	}
+
+	if network == "tcp" {
+		return network, s.Address
+	}
+
+	return network, s.SocketPath
+}
+
 // TLSConfig holds mutual TLS settings. TLS is always enabled.
 type TLSConfig struct {
 	CertFile string `yaml:"cert_file" mapstructure:"cert_file"`
@@ -57,6 +78,11 @@ type TLSConfig struct {
 	CAFile   string `yaml:"ca_file" mapstructure:"ca_file"`
 	AutoCert bool   `yaml:"auto_cert" mapstructure:"auto_cert"`
 	CertsDir string `yaml:"certs_dir" mapstructure:"certs_dir"`
+
+	// Client pair and expected server name: only needed with auto_cert disabled.
+	ClientCertFile string `yaml:"client_cert_file" mapstructure:"client_cert_file"`
+	ClientKeyFile  string `yaml:"client_key_file" mapstructure:"client_key_file"`
+	ServerName     string `yaml:"server_name" mapstructure:"server_name"`
 }
 
 // QuarantineConfig holds quarantine-related settings.
@@ -125,8 +151,8 @@ func (sc *ScannerConfig) Validate() error {
 	if sc.ClamAVHexDepth < 0 {
 		return fmt.Errorf("clamav_hex_depth must be >= 0, got %d", sc.ClamAVHexDepth)
 	}
-	if sc.ConcurrencyLimit < 0 {
-		return fmt.Errorf("concurrency_limit must be >= 0, got %d", sc.ConcurrencyLimit)
+	if sc.ConcurrencyLimit < 1 {
+		return fmt.Errorf("concurrency_limit must be >= 1, got %d", sc.ConcurrencyLimit)
 	}
 	if sc.MinFilesize < 0 {
 		return fmt.Errorf("min_filesize must be >= 0, got %d", sc.MinFilesize)
@@ -158,7 +184,6 @@ type UpdaterConfig struct {
 	ClamAVUpdateEnabled  bool     `yaml:"clamav_update_enabled" mapstructure:"clamav_update_enabled"`
 	ClamAVMirrorURL      string   `yaml:"clamav_mirror_url" mapstructure:"clamav_mirror_url"`
 	ClamAVDatabases      []string `yaml:"clamav_databases" mapstructure:"clamav_databases"`
-	AutoUpgradeBinary    bool     `yaml:"auto_upgrade_binary" mapstructure:"auto_upgrade_binary"`
 	ReleaseAPIURL        string   `yaml:"release_api_url" mapstructure:"release_api_url"`
 }
 
@@ -230,7 +255,7 @@ func setDefaultConfig(config *Config) {
 	config.Quarantine.Enabled = true
 	config.Quarantine.Path = config.App.QuarantineDir
 	config.Quarantine.EnableEncryption = true
-	config.Quarantine.EncryptionKey = "CHANGE-THIS-TO-YOUR-SECRET-KEY"
+	config.Quarantine.EncryptionKey = DefaultEncryptionKey
 	config.Quarantine.MaxFileSize = "20M"
 
 	switch runtime.GOOS {
@@ -299,7 +324,6 @@ func setDefaultConfig(config *Config) {
 	config.Updater.ClamAVMirrorURL = "https://database.clamav.net"
 	config.Updater.ClamAVDatabases = []string{"daily.cvd", "bytecode.cvd", "main.cvd"}
 
-	config.Updater.AutoUpgradeBinary = false
 	config.Updater.ReleaseAPIURL = "https://api.github.com/repos/dimaskiddo/lmd-ng/releases/latest"
 
 	config.Notification.Email.Enabled = false
@@ -343,6 +367,8 @@ func (c *Config) ResolvePaths() {
 	resolve(&c.Server.TLS.CertFile)
 	resolve(&c.Server.TLS.KeyFile)
 	resolve(&c.Server.TLS.CAFile)
+	resolve(&c.Server.TLS.ClientCertFile)
+	resolve(&c.Server.TLS.ClientKeyFile)
 
 	resolve(&c.Quarantine.Path)
 
@@ -352,20 +378,21 @@ func (c *Config) ResolvePaths() {
 
 // EnsureDirectories creates all required application directories.
 func EnsureDirectories(cfg *Config) error {
-	dirs := []struct {
+	type dirSpec struct {
 		path string
 		name string
-	}{
-		{cfg.Logging.FilePath, "logs"},
-		{cfg.Scanner.SignaturePath, "signatures"},
-		{cfg.Quarantine.Path, "quarantine"},
+		mode os.FileMode
+	}
+
+	dirs := []dirSpec{
+		{cfg.Logging.FilePath, "logs", 0o755},
+		{cfg.Scanner.SignaturePath, "signatures", 0o755},
+		// Quarantine holds malware and wrapped keys: root only.
+		{cfg.Quarantine.Path, "quarantine", 0o700},
 	}
 
 	if cfg.Scanner.ClamAVEnabled {
-		dirs = append(dirs, struct {
-			path string
-			name string
-		}{cfg.Scanner.ClamAVDBPath, "clamav"})
+		dirs = append(dirs, dirSpec{cfg.Scanner.ClamAVDBPath, "clamav", 0o755})
 	}
 
 	for _, d := range dirs {
@@ -376,7 +403,7 @@ func EnsureDirectories(cfg *Config) error {
 			dirPath = filepath.Dir(dirPath)
 		}
 
-		if err := os.MkdirAll(dirPath, 0755); err != nil {
+		if err := os.MkdirAll(dirPath, d.mode); err != nil {
 			return fmt.Errorf("failed to create %s directory %s: %w", d.name, dirPath, err)
 		}
 	}

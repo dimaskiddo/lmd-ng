@@ -1,13 +1,10 @@
 package notifier
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
-	"time"
+	"strings"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
@@ -25,99 +22,63 @@ func NewSlackNotifier(cfg *config.SlackNotificationConfig) *SlackNotifier {
 	}
 }
 
-// SendQuarantineNotification sends a Block Kit formatted message to a Slack
-// channel indicating a file was quarantined.
-func (n *SlackNotifier) SendQuarantineNotification(ctx context.Context, filePath, signatureName string) error {
+// slackEscape applies Slack's required control-character escaping. Without it
+// a file named "<!channel>.php" would ping the whole channel.
+var slackEscape = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
+// SendDetection sends a Block Kit formatted message to a Slack channel.
+func (n *SlackNotifier) SendDetection(ctx context.Context, d Detection) error {
 	if !n.cfg.Enabled || n.cfg.WebhookURL == "" {
 		return nil
 	}
 
-	hostname, err := os.Hostname()
-	if err != nil {
-		log.Debug("Failed to get hostname, using fallback", "error", err)
-		hostname = "Unknown"
+	host := slackEscape.Replace(hostname())
+	// Slack rejects section fields over 2000 characters.
+	path := slackEscape.Replace(truncate(d.FilePath, 1500))
+	signature := slackEscape.Replace(truncate(d.Signature, 500))
+
+	field := func(label, value string) map[string]any {
+		return map[string]any{"type": "mrkdwn", "text": fmt.Sprintf("*%s:*\n%s", label, value)}
 	}
 
-	timestamp := time.Now().Format(time.RFC1123)
-
-	payload := map[string]interface{}{
-		"text": fmt.Sprintf("LMD-NG Malware Alert — %s detected in %s", signatureName, filePath),
-		"blocks": []interface{}{
-			map[string]interface{}{
+	payload := map[string]any{
+		"text": fmt.Sprintf("LMD-NG Malware Alert — %s in %s", signature, path),
+		"blocks": []any{
+			map[string]any{
 				"type": "header",
-				"text": map[string]interface{}{
-					"type": "plain_text",
-					"text": "🚨 LMD-NG Malware Alert",
-				},
+				"text": map[string]any{"type": "plain_text", "text": "🚨 LMD-NG Malware Alert"},
 			},
-			map[string]interface{}{
+			map[string]any{
 				"type": "section",
-				"text": map[string]interface{}{
+				"text": map[string]any{
 					"type": "mrkdwn",
-					"text": fmt.Sprintf("Malware has been detected and successfully quarantined on *%s*.", hostname),
+					"text": fmt.Sprintf("Malware has been %s on *%s*.", d.outcome(), host),
 				},
 			},
-			map[string]interface{}{
-				"type": "divider",
-			},
-			map[string]interface{}{
+			map[string]any{"type": "divider"},
+			map[string]any{
 				"type": "section",
-				"fields": []interface{}{
-					map[string]interface{}{
-						"type": "mrkdwn",
-						"text": fmt.Sprintf("*Host:*\n%s", hostname),
-					},
-					map[string]interface{}{
-						"type": "mrkdwn",
-						"text": fmt.Sprintf("*Time:*\n%s", timestamp),
-					},
-					map[string]interface{}{
-						"type": "mrkdwn",
-						"text": fmt.Sprintf("*File Path:*\n%s", filePath),
-					},
-					map[string]interface{}{
-						"type": "mrkdwn",
-						"text": fmt.Sprintf("*Signature:*\n%s", signatureName),
-					},
+				"fields": []any{
+					field("Host", host),
+					field("Time", timestamp()),
+					field("File Path", path),
+					field("Signature", signature),
 				},
 			},
-			map[string]interface{}{
-				"type": "divider",
-			},
-			map[string]interface{}{
+			map[string]any{"type": "divider"},
+			map[string]any{
 				"type": "context",
-				"elements": []interface{}{
-					map[string]interface{}{
-						"type": "plain_text",
-						"text": "Linux Malware Detect - Next Generation",
-					},
+				"elements": []any{
+					map[string]any{"type": "plain_text", "text": "Linux Malware Detect - Next Generation"},
 				},
 			},
 		},
 	}
 
-	payloadBytes, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Errorf("failed to marshal slack payload: %w", err)
+	if err := postJSON(ctx, "slack", n.cfg.WebhookURL, payload, http.StatusOK); err != nil {
+		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", n.cfg.WebhookURL, bytes.NewBuffer(payloadBytes))
-	if err != nil {
-		return fmt.Errorf("failed to create slack request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to send slack request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("slack webhook returned status: %d", resp.StatusCode)
-	}
-
-	log.Info("Quarantine notification sent to Slack successfully")
+	log.Info("Detection notification sent to Slack successfully")
 	return nil
 }

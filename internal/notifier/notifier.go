@@ -3,15 +3,32 @@ package notifier
 import (
 	"context"
 	"errors"
+	"os"
+	"time"
 
+	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
-	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
 
-// Notifier defines the interface for sending malware detection and alert
-// notifications.
+// Detection describes one malware detection to report.
+type Detection struct {
+	FilePath    string
+	Signature   string
+	Quarantined bool
+}
+
+// outcome describes what happened to the file, for use in message bodies.
+func (d Detection) outcome() string {
+	if d.Quarantined {
+		return "detected and successfully quarantined"
+	}
+
+	return "detected (not quarantined)"
+}
+
+// Notifier defines the interface for sending malware detection notifications.
 type Notifier interface {
-	SendQuarantineNotification(ctx context.Context, filePath, signatureName string) error
+	SendDetection(ctx context.Context, d Detection) error
 }
 
 // MultiNotifier holds multiple Notifier implementations and broadcasts to all of them.
@@ -26,29 +43,67 @@ func NewMultiNotifier(notifiers ...Notifier) *MultiNotifier {
 	}
 }
 
-// SendQuarantineNotification broadcasts the notification to all configured notifiers.
-// It aggregates any errors encountered into a single error.
-func (m *MultiNotifier) SendQuarantineNotification(ctx context.Context, filePath, signatureName string) error {
-	if len(m.notifiers) == 0 {
-		return nil
+// FromConfig builds a MultiNotifier from every enabled notification channel.
+func FromConfig(cfg *config.NotificationConfig) *MultiNotifier {
+	var notifiers []Notifier
+
+	if cfg.Email.Enabled {
+		notifiers = append(notifiers, NewEmailNotifier(&cfg.Email))
 	}
 
-	if !util.HasInternetAccess() {
-		log.Debug("No internet connection detected, dropping notification", "file", filePath)
-		return nil
+	if cfg.Telegram.Enabled {
+		notifiers = append(notifiers, NewTelegramNotifier(&cfg.Telegram))
 	}
 
+	if cfg.Discord.Enabled {
+		notifiers = append(notifiers, NewDiscordNotifier(&cfg.Discord))
+	}
+
+	if cfg.Slack.Enabled {
+		notifiers = append(notifiers, NewSlackNotifier(&cfg.Slack))
+	}
+
+	return NewMultiNotifier(notifiers...)
+}
+
+// SendDetection broadcasts the detection to all configured notifiers and
+// aggregates any errors into a single error.
+func (m *MultiNotifier) SendDetection(ctx context.Context, d Detection) error {
 	var errs []error
 
 	for _, n := range m.notifiers {
-		if err := n.SendQuarantineNotification(ctx, filePath, signatureName); err != nil {
+		if err := n.SendDetection(ctx, d); err != nil {
 			errs = append(errs, err)
 		}
 	}
 
-	if len(errs) > 0 {
-		return errors.Join(errs...)
+	return errors.Join(errs...)
+}
+
+func hostname() string {
+	name, err := os.Hostname()
+	if err != nil {
+		log.Debug("Failed to get hostname, using fallback", "error", err)
+		return "Unknown"
 	}
 
-	return nil
+	return name
+}
+
+func timestamp() string {
+	return time.Now().Format(time.RFC1123)
+}
+
+// truncate shortens s to at most max bytes on a rune boundary, marking the cut.
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+
+	cut := max - len("...")
+	for cut > 0 && s[cut]&0xC0 == 0x80 {
+		cut--
+	}
+
+	return s[:cut] + "..."
 }

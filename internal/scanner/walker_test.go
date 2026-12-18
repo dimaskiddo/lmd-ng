@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
@@ -272,5 +274,73 @@ func TestApplyFilters_ScanIgnore_DefaultsApplied(t *testing.T) {
 
 	if len(w.scanIgnore) != 0 {
 		t.Errorf("expected empty scanIgnore with empty config, got %d patterns", len(w.scanIgnore))
+	}
+}
+
+func writeTree(t *testing.T, root string, files ...string) {
+	t.Helper()
+
+	for _, f := range files {
+		p := filepath.Join(root, f)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func walked(t *testing.T, maxDepth int, root string) []string {
+	t.Helper()
+
+	cfg := &config.Config{}
+	cfg.Scanner.MaxDepth = maxDepth
+
+	w, err := NewWalker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var got []string
+	err = w.Walk(context.Background(), root, func(p string, _ os.FileInfo) error {
+		rel, _ := filepath.Rel(root, p)
+		got = append(got, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sort.Strings(got)
+	return got
+}
+
+// max_depth N must behave like `find -maxdepth N`: entries directly in the
+// root are depth 1.
+func TestWalkMaxDepthMatchesFind(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, "f0", "a/f1", "a/b/f2")
+
+	cases := map[int][]string{
+		0: {"a/b/f2", "a/f1", "f0"},
+		1: {"f0"},
+		2: {"a/f1", "f0"},
+		3: {"a/b/f2", "a/f1", "f0"},
+	}
+
+	for depth, want := range cases {
+		if got := walked(t, depth, root); !reflect.DeepEqual(got, want) {
+			t.Errorf("max_depth=%d: got %v, want %v", depth, got, want)
+		}
+	}
+}
+
+func TestNewWalkerRejectsMalformedScanIgnorePattern(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Scanner.ScanIgnoreFilePatterns = []string{"[unclosed"}
+
+	if _, err := NewWalker(cfg); err == nil {
+		t.Fatal("a malformed scan_ignore pattern must be reported, not silently never match")
 	}
 }

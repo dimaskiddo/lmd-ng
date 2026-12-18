@@ -3,52 +3,83 @@
 package scanner
 
 import (
-	"fmt"
 	"os"
 	"os/user"
+	"strconv"
 	"syscall"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 )
 
-// applyOwnerFilters reports whether the file should be skipped per the
-// ignore_root / ignore_users / ignore_groups config.
-func applyOwnerFilters(path string, info os.FileInfo, cfg *config.Config) bool {
+// ownerFilter skips files by owner per ignore_root / ignore_users /
+// ignore_groups. User and group names are resolved to IDs once, because an NSS
+// lookup per scanned file is slow.
+type ownerFilter struct {
+	ignoreRoot bool
+	uids, gids map[uint32]string
+}
+
+func newOwnerFilter(cfg *config.Config) ownerFilter {
+	f := ownerFilter{
+		ignoreRoot: cfg.Scanner.IgnoreRoot,
+		uids:       map[uint32]string{},
+		gids:       map[uint32]string{},
+	}
+
+	for _, name := range cfg.Scanner.IgnoreUsers {
+		u, err := user.Lookup(name)
+		if err != nil {
+			log.Warn("ignore_users entry does not resolve to a user", "user", name, "error", err)
+			continue
+		}
+
+		if id, ok := parseID(u.Uid); ok {
+			f.uids[id] = name
+		}
+	}
+
+	for _, name := range cfg.Scanner.IgnoreGroups {
+		g, err := user.LookupGroup(name)
+		if err != nil {
+			log.Warn("ignore_groups entry does not resolve to a group", "group", name, "error", err)
+			continue
+		}
+
+		if id, ok := parseID(g.Gid); ok {
+			f.gids[id] = name
+		}
+	}
+
+	return f
+}
+
+// skip reports whether the file's owner is excluded from scanning.
+func (f ownerFilter) skip(path string, info os.FileInfo) bool {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return false
 	}
 
-	uid := stat.Uid
-	gid := stat.Gid
-
-	if cfg.Scanner.IgnoreRoot && uid == 0 {
+	if f.ignoreRoot && stat.Uid == 0 {
 		log.Debug("Skipping file owned by root", "path", path)
 		return true
 	}
 
-	if len(cfg.Scanner.IgnoreUsers) > 0 {
-		if u, err := user.LookupId(fmt.Sprint(uid)); err == nil {
-			for _, ignoredUser := range cfg.Scanner.IgnoreUsers {
-				if u.Username == ignoredUser {
-					log.Debug("Skipping file due to ignore_users", "path", path, "user", ignoredUser)
-					return true
-				}
-			}
-		}
+	if name, ok := f.uids[stat.Uid]; ok {
+		log.Debug("Skipping file due to ignore_users", "path", path, "user", name)
+		return true
 	}
 
-	if len(cfg.Scanner.IgnoreGroups) > 0 {
-		if g, err := user.LookupGroupId(fmt.Sprint(gid)); err == nil {
-			for _, ignoredGroup := range cfg.Scanner.IgnoreGroups {
-				if g.Name == ignoredGroup {
-					log.Debug("Skipping file due to ignore_groups", "path", path, "group", ignoredGroup)
-					return true
-				}
-			}
-		}
+	if name, ok := f.gids[stat.Gid]; ok {
+		log.Debug("Skipping file due to ignore_groups", "path", path, "group", name)
+		return true
 	}
 
 	return false
+}
+
+func parseID(s string) (uint32, bool) {
+	n, err := strconv.ParseUint(s, 10, 32)
+	return uint32(n), err == nil
 }

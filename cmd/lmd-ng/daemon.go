@@ -2,20 +2,24 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sync"
+	"runtime"
 	"syscall"
 
 	kservice "github.com/kardianos/service"
 	"github.com/spf13/cobra"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/dbs"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/internal/notifier"
+	"github.com/dimaskiddo/lmd-ng/internal/protocol"
+	"github.com/dimaskiddo/lmd-ng/internal/quarantine"
 	"github.com/dimaskiddo/lmd-ng/internal/rtp"
 	"github.com/dimaskiddo/lmd-ng/internal/scanner"
 	"github.com/dimaskiddo/lmd-ng/internal/scheduler"
@@ -44,6 +48,194 @@ func buildEngines(cfg *config.Config) ([]scanner.SignatureEngine, error) {
 	return engines, nil
 }
 
+// componentFunc runs one daemon component until ctx is cancelled or it fails.
+type componentFunc func(ctx context.Context, cfg *config.Config) error
+
+// runDBS runs the Database Signature Service and its update scheduler.
+func runDBS(ctx context.Context, cfg *config.Config) error {
+	engines, err := buildEngines(cfg)
+	if err != nil {
+		return fmt.Errorf("failed to create signature engines: %w", err)
+	}
+
+	server, err := dbs.NewServer(cfg, engines)
+	if err != nil {
+		return fmt.Errorf("failed to create DBS server: %w", err)
+	}
+
+	server.EngineFactory = buildEngines
+
+	updateSched, err := scheduler.NewUpdateScheduler(cfg, updater.NewUpdater(cfg), server)
+	if err != nil {
+		server.Shutdown()
+		return fmt.Errorf("failed to create update scheduler: %w", err)
+	}
+
+	g, gctx := errgroup.WithContext(ctx)
+
+	g.Go(func() error {
+		updateSched.Start(gctx)
+		return nil
+	})
+
+	g.Go(func() error {
+		if err := server.Serve(gctx); err != nil {
+			return fmt.Errorf("DBS server error: %w", err)
+		}
+		return nil
+	})
+
+	g.Go(func() error {
+		<-gctx.Done()
+		updateSched.Stop()
+		server.Shutdown()
+		return nil
+	})
+
+	log.Info("LMD-NG DBS (Database Signature Service) started")
+	return g.Wait()
+}
+
+// runRTP runs the Real-Time Protector and its scan scheduler.
+func runRTP(ctx context.Context, cfg *config.Config) error {
+	n := notifier.FromConfig(&cfg.Notification)
+
+	rtpSvc, err := rtp.NewRTP(cfg, n)
+	if err != nil {
+		return fmt.Errorf("failed to create RTP: %w", err)
+	}
+
+	dbsClient, err := dbs.NewClient(cfg)
+	if err != nil {
+		return fmt.Errorf("failed to create DBS client for scan scheduler: %w", err)
+	}
+
+	scanSched, err := scheduler.NewScanScheduler(cfg, dbsClient, quarantine.NewQuarantineManager(&cfg.Quarantine), n)
+	if err != nil {
+		return fmt.Errorf("failed to create scan scheduler: %w", err)
+	}
+
+	g, gctx := errgroup.WithContext(ctx)
+
+	g.Go(func() error {
+		scanSched.Start(gctx)
+		return nil
+	})
+
+	g.Go(func() error {
+		if err := rtpSvc.Start(gctx); err != nil && !errors.Is(err, context.Canceled) {
+			return fmt.Errorf("RTP error: %w", err)
+		}
+		return nil
+	})
+
+	g.Go(func() error {
+		<-gctx.Done()
+		scanSched.Stop()
+		if err := rtpSvc.Stop(); err != nil {
+			log.Warn("Failed to stop RTP cleanly", "error", err)
+		}
+		return nil
+	})
+
+	log.Info("LMD-NG RTP (Real-Time Protector) started")
+	return g.Wait()
+}
+
+// runBoth runs DBS and RTP in one process; either failing stops both.
+func runBoth(ctx context.Context, cfg *config.Config) error {
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error { return runDBS(gctx, cfg) })
+	g.Go(func() error { return runRTP(gctx, cfg) })
+
+	log.Info("LMD-NG Daemon started (DBS + RTP)")
+	return g.Wait()
+}
+
+// runWithReload runs component and restarts it with the new configuration on
+// SIGHUP. A config that fails to load or validate is rejected and the running
+// component is left untouched.
+func runWithReload(ctx context.Context, name string, logFile string, component componentFunc) error {
+	hup := make(chan os.Signal, 1)
+	signalHangup(hup)
+	defer signal.Stop(hup)
+
+	// The caller initialized logging for the first run; later runs pick up
+	// logging settings from the reloaded config.
+	for first := true; ; first = false {
+		cfg := cfgMgr.GetConfig()
+		if !first {
+			log.InitLoggerWithPath(logFile, logConfig(cfg.Logging))
+		}
+
+		runCtx, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+
+		go func() { done <- component(runCtx, cfg) }()
+
+		restart := false
+		for !restart {
+			select {
+			case err := <-done:
+				cancel()
+				return err
+
+			case <-hup:
+				log.Info("Received SIGHUP, reloading configuration...")
+
+				if err := cfgMgr.ReloadConfig(); err != nil {
+					log.Error("Failed to reload configuration, keeping the running one", "error", err)
+					continue
+				}
+
+				if err := protocol.EnsureCerts(cfgMgr.GetConfig()); err != nil {
+					log.Warn("Failed to ensure TLS certificates", "error", err)
+				}
+
+				log.Info("Restarting component with the new configuration", "component", name)
+				restart = true
+
+			case <-ctx.Done():
+				log.Info("LMD-NG shutting down...", "component", name)
+				err := <-done
+				cancel()
+				return err
+			}
+		}
+
+		cancel()
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			return err
+		}
+	}
+}
+
+// runDaemon is the shared entry point of every daemon subcommand: it applies
+// the common shutdown handling and, with --service on Windows, runs under the
+// service control manager.
+func runDaemon(cmd *cobra.Command, name, logFile string, comp service.Component, component componentFunc) {
+	svcMode, _ := cmd.Flags().GetBool("service")
+
+	body := func(ctx context.Context) error {
+		return runWithReload(ctx, name, logFile, component)
+	}
+
+	var err error
+	if svcMode && runtime.GOOS == "windows" {
+		err = service.RunAsService(comp, body)
+	} else {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+
+		err = body(ctx)
+	}
+
+	if err != nil && !errors.Is(err, context.Canceled) {
+		log.Error("LMD-NG component failed", "component", name, "error", err)
+		os.Exit(1)
+	}
+}
+
 func daemonCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "daemon",
@@ -57,125 +249,16 @@ Subcommands:
   dbs   Start only the Database Signature Service (server)
   rtp   Start only the Real-Time Protector (client)`,
 		Run: func(cmd *cobra.Command, args []string) {
-			// No subcommand: run both DBS + RTP in single process
-			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-			defer stop()
-
+			// Combined daemon uses the configured log path unless overridden.
 			cfg := cfgMgr.GetConfig()
 
-			// Combined daemon uses the configured log path unless overridden.
 			lp, _ := cmd.Flags().GetString("log-file")
 			if lp == "" {
 				lp = cfg.Logging.FilePath
 			}
 			log.InitLoggerWithPath(lp, logConfig(cfg.Logging))
 
-			var wg sync.WaitGroup
-
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				handleConfigReload(ctx)
-			}()
-
-			engines, err := buildEngines(cfg)
-			if err != nil {
-				log.Error("Failed to create signature engines", "error", err)
-				os.Exit(1)
-			}
-
-			server, err := dbs.NewServer(cfg, engines)
-			if err != nil {
-				log.Error("Failed to create DBS server", "error", err)
-				os.Exit(1)
-			}
-
-			server.EngineFactory = buildEngines
-
-			// Start update scheduler for DBS
-			updaterSvc := updater.NewUpdater(cfg)
-			updateSched, err := scheduler.NewUpdateScheduler(cfg, updaterSvc, server)
-			if err != nil {
-				log.Error("Failed to create update scheduler", "error", err)
-				os.Exit(1)
-			}
-
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				updateSched.Start(ctx)
-			}()
-
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if err := server.Serve(ctx); err != nil {
-					log.Error("DBS server error", "error", err)
-				}
-			}()
-
-			var notifiers []notifier.Notifier
-			if cfg.Notification.Email.Enabled {
-				notifiers = append(notifiers, notifier.NewEmailNotifier(&cfg.Notification.Email))
-			}
-
-			if cfg.Notification.Telegram.Enabled {
-				notifiers = append(notifiers, notifier.NewTelegramNotifier(&cfg.Notification.Telegram))
-			}
-
-			if cfg.Notification.Discord.Enabled {
-				notifiers = append(notifiers, notifier.NewDiscordNotifier(&cfg.Notification.Discord))
-			}
-
-			if cfg.Notification.Slack.Enabled {
-				notifiers = append(notifiers, notifier.NewSlackNotifier(&cfg.Notification.Slack))
-			}
-
-			multiNotifier := notifier.NewMultiNotifier(notifiers...)
-
-			rtpSvc, err := rtp.NewRTP(cfg, multiNotifier)
-			if err != nil {
-				log.Error("Failed to create RTP", "error", err)
-				os.Exit(1)
-			}
-
-			// Start scan scheduler for RTP
-			dbsClient, clientErr := dbs.NewClient(cfg)
-			if clientErr != nil {
-				log.Error("Failed to create DBS client for scan scheduler", "error", clientErr)
-				os.Exit(1)
-			}
-
-			scanSched, schedErr := scheduler.NewScanScheduler(cfg, dbsClient)
-			if schedErr != nil {
-				log.Error("Failed to create scan scheduler", "error", schedErr)
-				os.Exit(1)
-			}
-
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				scanSched.Start(ctx)
-			}()
-
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if err := rtpSvc.Start(ctx); err != nil && err != context.Canceled {
-					log.Error("RTP error", "error", err)
-				}
-			}()
-
-			log.Info("LMD-NG Daemon started (DBS + RTP)")
-			<-ctx.Done()
-
-			log.Info("LMD-NG Daemon shutting down...")
-
-			rtpSvc.Stop()
-			scanSched.Stop()
-			updateSched.Stop()
-			server.Shutdown()
-			wg.Wait()
+			runDaemon(cmd, "daemon", lp, service.ComponentDBS, runBoth)
 		},
 	}
 
@@ -198,9 +281,6 @@ DBS loads all malware signature databases into memory once and listens for scan
 requests from clients (RTP, on-demand scan) over an encrypted socket connection.
 Signature reload is triggered via socket command from 'lmd-ng update'.`,
 		Run: func(cmd *cobra.Command, args []string) {
-			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-			defer stop()
-
 			cfg := cfgMgr.GetConfig()
 
 			// DBS uses its own log file (default <logs_dir>/lmd-ng-dbs.log).
@@ -218,58 +298,7 @@ Signature reload is triggered via socket command from 'lmd-ng update'.`,
 				}
 			}
 
-			var wg sync.WaitGroup
-
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				handleConfigReload(ctx)
-			}()
-
-			engines, err := buildEngines(cfg)
-			if err != nil {
-				log.Error("Failed to create signature engines", "error", err)
-				os.Exit(1)
-			}
-
-			server, err := dbs.NewServer(cfg, engines)
-			if err != nil {
-				log.Error("Failed to create DBS server", "error", err)
-				os.Exit(1)
-			}
-
-			server.EngineFactory = buildEngines
-
-			// Start update scheduler
-			updaterSvc := updater.NewUpdater(cfg)
-			updateSched, err := scheduler.NewUpdateScheduler(cfg, updaterSvc, server)
-			if err != nil {
-				log.Error("Failed to create update scheduler", "error", err)
-				os.Exit(1)
-			}
-
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				updateSched.Start(ctx)
-			}()
-
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if err := server.Serve(ctx); err != nil {
-					log.Error("DBS server error", "error", err)
-				}
-			}()
-
-			log.Info("LMD-NG DBS (Database Signature Service) started")
-			<-ctx.Done()
-
-			log.Info("LMD-NG DBS shutting down...")
-
-			updateSched.Stop()
-			server.Shutdown()
-			wg.Wait()
+			runDaemon(cmd, "dbs", lp, service.ComponentDBS, runDBS)
 		},
 	}
 
@@ -289,9 +318,6 @@ RTP monitors file system events (FSEvents on macOS, fsnotify on Linux/Windows)
 and streams modified files to the DBS server for signature matching. It handles
 quarantine locally. The DBS server must be running before starting RTP.`,
 		Run: func(cmd *cobra.Command, args []string) {
-			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-			defer stop()
-
 			cfg := cfgMgr.GetConfig()
 
 			// RTP uses its own log file (default <logs_dir>/lmd-ng-rtp.log).
@@ -309,74 +335,7 @@ quarantine locally. The DBS server must be running before starting RTP.`,
 				}
 			}
 
-			var wg sync.WaitGroup
-
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				handleConfigReload(ctx)
-			}()
-
-			var notifiers []notifier.Notifier
-			if cfg.Notification.Email.Enabled {
-				notifiers = append(notifiers, notifier.NewEmailNotifier(&cfg.Notification.Email))
-			}
-
-			if cfg.Notification.Telegram.Enabled {
-				notifiers = append(notifiers, notifier.NewTelegramNotifier(&cfg.Notification.Telegram))
-			}
-
-			if cfg.Notification.Discord.Enabled {
-				notifiers = append(notifiers, notifier.NewDiscordNotifier(&cfg.Notification.Discord))
-			}
-
-			if cfg.Notification.Slack.Enabled {
-				notifiers = append(notifiers, notifier.NewSlackNotifier(&cfg.Notification.Slack))
-			}
-
-			multiNotifier := notifier.NewMultiNotifier(notifiers...)
-
-			rtpSvc, err := rtp.NewRTP(cfg, multiNotifier)
-			if err != nil {
-				log.Error("Failed to create RTP", "error", err)
-				os.Exit(1)
-			}
-
-			// Start scan scheduler
-			dbsClient, clientErr := dbs.NewClient(cfg)
-			if clientErr != nil {
-				log.Error("Failed to create DBS client for scan scheduler", "error", clientErr)
-				os.Exit(1)
-			}
-
-			scanSched, schedErr := scheduler.NewScanScheduler(cfg, dbsClient)
-			if schedErr != nil {
-				log.Error("Failed to create scan scheduler", "error", schedErr)
-				os.Exit(1)
-			}
-
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				scanSched.Start(ctx)
-			}()
-
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if err := rtpSvc.Start(ctx); err != nil && err != context.Canceled {
-					log.Error("RTP error", "error", err)
-				}
-			}()
-
-			log.Info("LMD-NG RTP (Real-Time Protector) started")
-			<-ctx.Done()
-
-			log.Info("LMD-NG RTP shutting down...")
-
-			rtpSvc.Stop()
-			scanSched.Stop()
-			wg.Wait()
+			runDaemon(cmd, "rtp", lp, service.ComponentRTP, runRTP)
 		},
 	}
 
@@ -429,7 +388,7 @@ func verifyDependencies(cfg *config.Config, comp service.Component) error {
 	}
 
 	for _, dep := range required {
-		status, err := service.StatusService(cfg, dep)
+		status, err := service.StatusService(dep)
 		if err != nil {
 			return fmt.Errorf("cannot verify required service %q: %w", dep, err)
 		}
@@ -454,23 +413,5 @@ func statusName(status *kservice.Status) string {
 		return "stopped"
 	default:
 		return "unknown"
-	}
-}
-
-func handleConfigReload(ctx context.Context) {
-	hup := make(chan os.Signal, 1)
-	signal.Notify(hup, syscall.SIGHUP)
-
-	for {
-		select {
-		case <-hup:
-			log.Info("Received SIGHUP, reloading configuration...")
-			if err := cfgMgr.ReloadConfig(); err != nil {
-				log.Error("Failed to reload configuration", "error", err)
-			}
-
-		case <-ctx.Done():
-			return
-		}
 	}
 }

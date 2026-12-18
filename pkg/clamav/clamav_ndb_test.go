@@ -22,9 +22,9 @@ func TestDetectFileType(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := detectFileType(tt.content)
+			got := DetectFileType(tt.content)
 			if got != tt.expected {
-				t.Errorf("detectFileType() = %d, want %d", got, tt.expected)
+				t.Errorf("DetectFileType() = %d, want %d", got, tt.expected)
 			}
 		})
 	}

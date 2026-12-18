@@ -3,15 +3,11 @@ package dbs
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
-	"runtime"
-	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
@@ -35,6 +31,16 @@ const (
 	// idle before being discarded on retrieval. Must be shorter than any
 	// server-side or OS-level idle connection timeout.
 	connectionIdleTimeout = 4 * time.Minute
+
+	// writeTimeout bounds each outgoing chunk to a stalled server.
+	writeTimeout = 30 * time.Second
+
+	// resultTimeout bounds the wait for scan or reload results; the server
+	// may spend a while on large files and engine rebuilds.
+	resultTimeout = 5 * time.Minute
+
+	// quickTimeout bounds ping and status exchanges.
+	quickTimeout = 30 * time.Second
 )
 
 // pooledConn wraps a net.Conn with idle-time tracking for health-checked
@@ -53,21 +59,6 @@ var scanBufPool = sync.Pool{
 	},
 }
 
-// isConnFatal reports whether err means the underlying connection is dead.
-func isConnFatal(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.ECONNRESET) {
-		return true
-	}
-	errStr := err.Error()
-	return strings.Contains(errStr, "broken pipe") ||
-		strings.Contains(errStr, "connection refused") ||
-		strings.Contains(errStr, "connection reset by peer")
-}
-
 // Client connects to the DBS server to stream files for signature matching.
 type Client struct {
 	tlsConfig       *tls.Config
@@ -76,31 +67,25 @@ type Client struct {
 	pool            chan *pooledConn
 	sem             chan struct{}
 	maxSymlinkDepth int
+	maxFilesize     int64
 }
 
 // NewClient creates a new DBS client from the application configuration.
 func NewClient(cfg *config.Config) (*Client, error) {
 	certFile, keyFile, caFile := protocol.ClientCertPaths(cfg)
 
-	tlsConfig, err := protocol.NewClientTLSConfig(certFile, keyFile, caFile)
+	tlsConfig, err := protocol.NewClientTLSConfig(certFile, keyFile, caFile, cfg.Server.TLS.ServerName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create client TLS config: %w", err)
 	}
 
-	network := cfg.Server.Network
-	address := cfg.Server.SocketPath
+	network, address := cfg.Server.Endpoint()
 
-	switch network {
-	case "tcp":
-		address = cfg.Server.Address
-
-	case "":
-		// Default: unix on non-Windows, tcp on Windows
-		if runtime.GOOS == "windows" {
-			network = "tcp"
-			address = cfg.Server.Address
-		} else {
-			network = "unix"
+	var maxFilesize int64
+	if cfg.Scanner.MaxFilesize != "" {
+		maxFilesize, err = util.ParseSizeString(cfg.Scanner.MaxFilesize)
+		if err != nil {
+			return nil, fmt.Errorf("invalid scanner.max_filesize %q: %w", cfg.Scanner.MaxFilesize, err)
 		}
 	}
 
@@ -111,6 +96,7 @@ func NewClient(cfg *config.Config) (*Client, error) {
 		pool:            make(chan *pooledConn, cfg.Server.ConnectionPoolLimit),
 		sem:             make(chan struct{}, cfg.Scanner.ConcurrencyLimit),
 		maxSymlinkDepth: cfg.Scanner.MaxSymlinkDepth,
+		maxFilesize:     maxFilesize,
 	}, nil
 }
 
@@ -137,6 +123,8 @@ func (c *Client) getConn(ctx context.Context) (net.Conn, error) {
 
 // releaseConn returns connection to the pool, or closes it if the pool is full.
 func (c *Client) releaseConn(conn net.Conn) {
+	conn.SetDeadline(time.Time{})
+
 	pconn := &pooledConn{
 		conn:     conn,
 		idleTime: time.Now(),
@@ -156,12 +144,11 @@ func (c *Client) connHealthCheck(conn net.Conn) error {
 	conn.SetReadDeadline(time.Time{})
 
 	if err == nil {
-		conn.Close()
 		return fmt.Errorf("unexpected data on idle pooled connection")
 	}
 
 	// Timeout means connection is alive, just no data buffered
-	if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+	if isTimeout(err) {
 		return nil
 	}
 
@@ -197,25 +184,50 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 	return conn, nil
 }
 
-// Ping sends a health-check request to the DBS server.
-func (c *Client) Ping(ctx context.Context) error {
+// bindContext applies an operation deadline to conn and aborts blocked I/O
+// when ctx is cancelled. The returned func must be called when done.
+func bindContext(ctx context.Context, conn net.Conn, timeout time.Duration) func() {
+	conn.SetDeadline(time.Now().Add(timeout))
+	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Unix(1, 0)) })
+
+	return func() { stop() }
+}
+
+// roundTrip sends an empty request on a fresh connection and returns the payload of the
+// expected reply type. A MsgError reply becomes an error.
+func (c *Client) roundTrip(ctx context.Context, req, want byte, timeout time.Duration) ([]byte, error) {
 	conn, err := c.dial(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to dial DBS for ping: %w", err)
+		return nil, err
 	}
 	defer conn.Close()
 
-	if err := protocol.WriteFrame(conn, protocol.MsgPing, nil); err != nil {
-		return fmt.Errorf("failed to send ping: %w", err)
+	defer bindContext(ctx, conn, timeout)()
+
+	if err := protocol.WriteFrame(conn, req, nil); err != nil {
+		return nil, fmt.Errorf("failed to send request 0x%02x: %w", req, err)
 	}
 
-	msgType, _, err := protocol.ReadFrame(conn)
+	msgType, payload, err := protocol.ReadFrame(conn)
 	if err != nil {
-		return fmt.Errorf("failed to read pong: %w", err)
+		return nil, fmt.Errorf("failed to read response to 0x%02x: %w", req, err)
 	}
 
-	if msgType != protocol.MsgPong {
-		return fmt.Errorf("expected pong (0x%02x), got 0x%02x", protocol.MsgPong, msgType)
+	if msgType == protocol.MsgError {
+		return nil, fmt.Errorf("DBS error: %s", string(payload))
+	}
+
+	if msgType != want {
+		return nil, fmt.Errorf("expected response 0x%02x, got 0x%02x", want, msgType)
+	}
+
+	return payload, nil
+}
+
+// Ping sends a health-check request to the DBS server.
+func (c *Client) Ping(ctx context.Context) error {
+	if _, err := c.roundTrip(ctx, protocol.MsgPing, protocol.MsgPong, quickTimeout); err != nil {
+		return fmt.Errorf("ping failed: %w", err)
 	}
 
 	return nil
@@ -255,45 +267,16 @@ func (c *Client) WaitForServer(ctx context.Context) error {
 // ScanFile streams a file to the DBS server for signature matching and returns
 // the scan results. Connection errors are retried once; file errors are not.
 func (c *Client) ScanFile(ctx context.Context, filePath string) ([]*scanner.ScanResult, error) {
-	info, err := os.Lstat(filePath)
+	resolved, err := util.ResolveSymlink(filePath, c.maxSymlinkDepth)
 	if err != nil {
-		if os.IsNotExist(err) {
-			log.Debug("File no longer exists, skipping scan", "filepath", filePath)
+		if util.IsSkippable(err) {
+			log.Debug("Skipping file", "filepath", filePath, "error", err)
 			return nil, nil
 		}
 
-		if os.IsPermission(err) {
-			log.Warn("Permission denied to stat file", "filepath", filePath, "error", err)
-			return nil, nil
-		}
-
-		return nil, fmt.Errorf("failed to stat file %s: %w", filePath, err)
+		return nil, fmt.Errorf("failed to resolve %s: %w", filePath, err)
 	}
-
-	if info.Mode()&os.ModeSymlink != 0 {
-		resolved, err := util.ResolveSymlink(filePath, c.maxSymlinkDepth)
-		if err != nil {
-			log.Debug("Skipping symlink (resolution failed)", "filepath", filePath, "error", err)
-			return nil, nil
-		}
-		info, err = os.Lstat(resolved)
-		if err != nil {
-			if os.IsNotExist(err) {
-				log.Debug("Symlink target no longer exists", "filepath", filePath, "resolved", resolved)
-				return nil, nil
-			}
-			return nil, fmt.Errorf("failed to stat symlink target %s: %w", resolved, err)
-		}
-		if !info.Mode().IsRegular() {
-			log.Debug("Symlink target is not a regular file", "filepath", filePath, "resolved", resolved, "mode", info.Mode())
-			return nil, nil
-		}
-		filePath = resolved
-	}
-
-	if !info.Mode().IsRegular() {
-		return nil, nil
-	}
+	filePath = resolved
 
 	const maxRetries = 2
 	var lastErr error
@@ -303,12 +286,16 @@ func (c *Client) ScanFile(ctx context.Context, filePath string) ([]*scanner.Scan
 			return nil, err
 		}
 
-		results, scanErr := c.attemptScanFile(ctx, filePath, info.Size())
+		results, scanErr := c.attemptScanFile(ctx, filePath)
 		if scanErr == nil {
 			return results, nil
 		}
 
 		lastErr = scanErr
+
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 
 		if !isConnFatal(scanErr) {
 			return nil, fmt.Errorf("failed to scan file %s: %w", filePath, scanErr)
@@ -318,33 +305,35 @@ func (c *Client) ScanFile(ctx context.Context, filePath string) ([]*scanner.Scan
 			"file", filePath, "attempt", attempt, "max", maxRetries, "error", scanErr)
 
 		c.drainPool()
-
-		if attempt < maxRetries {
-			timer := time.NewTimer(time.Second)
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				timer.Stop()
-				return nil, ctx.Err()
-			}
-		}
 	}
 
 	return nil, fmt.Errorf("failed to scan file %s after %d attempts: %w", filePath, maxRetries, lastErr)
 }
 
 // attemptScanFile performs a single attempt to scan a file.
-func (c *Client) attemptScanFile(ctx context.Context, filePath string, fileSize int64) ([]*scanner.ScanResult, error) {
-	file, err := os.Open(filePath)
+func (c *Client) attemptScanFile(ctx context.Context, filePath string) ([]*scanner.ScanResult, error) {
+	file, info, err := util.OpenRegular(filePath)
 	if err != nil {
 		if os.IsPermission(err) {
 			log.Warn("Permission denied to open file", "filepath", filePath, "error", err)
 			return nil, nil
 		}
 
+		if util.IsSkippable(err) {
+			log.Debug("Skipping file", "filepath", filePath, "error", err)
+			return nil, nil
+		}
+
 		return nil, fmt.Errorf("failed to open file %s: %w", filePath, err)
 	}
 	defer file.Close()
+
+	fileSize := info.Size()
+
+	if c.maxFilesize > 0 && fileSize > c.maxFilesize {
+		log.Debug("Skipping file due to max_filesize", "filepath", filePath, "size", fileSize, "max_filesize", c.maxFilesize)
+		return nil, nil
+	}
 
 	select {
 	case c.sem <- struct{}{}:
@@ -358,27 +347,7 @@ func (c *Client) attemptScanFile(ctx context.Context, filePath string, fileSize 
 		return nil, err
 	}
 
-	reInfo, reErr := os.Lstat(filePath)
-	if reErr != nil {
-		if os.IsNotExist(reErr) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("failed to re-stat file %s: %w", filePath, reErr)
-	}
-	if reInfo.Mode()&os.ModeSymlink != 0 {
-		resolved, resErr := util.ResolveSymlink(filePath, c.maxSymlinkDepth)
-		if resErr != nil {
-			return nil, nil
-		}
-		reInfo, resErr = os.Lstat(resolved)
-		if resErr != nil || !reInfo.Mode().IsRegular() {
-			return nil, nil
-		}
-		filePath = resolved
-	}
-	if !reInfo.Mode().IsRegular() {
-		return nil, nil
-	}
+	defer bindContext(ctx, conn, writeTimeout)()
 
 	connHealthy := false
 	defer func() {
@@ -404,6 +373,7 @@ func (c *Client) attemptScanFile(ctx context.Context, filePath string, fileSize 
 	bufPtr := scanBufPool.Get().(*[]byte)
 	defer scanBufPool.Put(bufPtr)
 	buf := *bufPtr
+	src := io.LimitReader(file, fileSize)
 
 	for {
 		select {
@@ -413,9 +383,9 @@ func (c *Client) attemptScanFile(ctx context.Context, filePath string, fileSize 
 		default:
 		}
 
-		n, readErr := file.Read(buf)
+		n, readErr := src.Read(buf)
 		if n > 0 {
-			conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 			if writeErr := protocol.WriteFrame(conn, protocol.MsgScanChunk, buf[:n]); writeErr != nil {
 				return nil, fmt.Errorf("failed to send chunk for %s: %w", filePath, writeErr)
 			}
@@ -434,6 +404,8 @@ func (c *Client) attemptScanFile(ctx context.Context, filePath string, fileSize 
 	if err := protocol.WriteFrame(conn, protocol.MsgScanEnd, nil); err != nil {
 		return nil, fmt.Errorf("failed to send scan end for %s: %w", filePath, err)
 	}
+
+	conn.SetReadDeadline(time.Now().Add(resultTimeout))
 
 	msgType, resultPayload, err := protocol.ReadFrame(conn)
 	if err != nil {
@@ -460,7 +432,6 @@ func (c *Client) attemptScanFile(ctx context.Context, filePath string, fileSize 
 		return nil, nil
 	}
 
-	// Convert protocol.ScanResultEntry back to scanner.ScanResults
 	results := make([]*scanner.ScanResult, len(resultMsg.Results))
 	for i, entry := range resultMsg.Results {
 		results[i] = &scanner.ScanResult{
@@ -477,27 +448,8 @@ func (c *Client) attemptScanFile(ctx context.Context, filePath string, fileSize 
 // SendReload sends a MsgReloadSignatures command to the DBS server and waits
 // for acknowledgment. Used by `lmd-ng update` after writing new signatures.
 func (c *Client) SendReload(ctx context.Context) error {
-	conn, err := c.dial(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to dial DBS for reload: %w", err)
-	}
-	defer conn.Close()
-
-	if err := protocol.WriteFrame(conn, protocol.MsgReloadSignatures, nil); err != nil {
-		return fmt.Errorf("failed to send reload command: %w", err)
-	}
-
-	msgType, payload, err := protocol.ReadFrame(conn)
-	if err != nil {
-		return fmt.Errorf("failed to read reload response: %w", err)
-	}
-
-	if msgType == protocol.MsgError {
-		return fmt.Errorf("DBS reload failed: %s", string(payload))
-	}
-
-	if msgType != protocol.MsgReloadAck {
-		return fmt.Errorf("unexpected response to reload: 0x%02x", msgType)
+	if _, err := c.roundTrip(ctx, protocol.MsgReloadSignatures, protocol.MsgReloadAck, resultTimeout); err != nil {
+		return fmt.Errorf("DBS reload failed: %w", err)
 	}
 
 	log.Info("DBS signature reload completed successfully")
@@ -506,27 +458,9 @@ func (c *Client) SendReload(ctx context.Context) error {
 
 // Status requests engine statistics from the DBS server and returns them.
 func (c *Client) Status(ctx context.Context) (*protocol.StatusData, error) {
-	conn, err := c.dial(ctx)
+	payload, err := c.roundTrip(ctx, protocol.MsgStatusRequest, protocol.MsgStatusResponse, quickTimeout)
 	if err != nil {
-		return nil, fmt.Errorf("failed to dial DBS for status: %w", err)
-	}
-	defer conn.Close()
-
-	if err := protocol.WriteFrame(conn, protocol.MsgStatusRequest, nil); err != nil {
-		return nil, fmt.Errorf("failed to send status request: %w", err)
-	}
-
-	msgType, payload, err := protocol.ReadFrame(conn)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read status response: %w", err)
-	}
-
-	if msgType == protocol.MsgError {
-		return nil, fmt.Errorf("DBS status request failed: %s", string(payload))
-	}
-
-	if msgType != protocol.MsgStatusResponse {
-		return nil, fmt.Errorf("unexpected response to status request: 0x%02x", msgType)
+		return nil, fmt.Errorf("DBS status request failed: %w", err)
 	}
 
 	return protocol.DecodeStatusData(payload)

@@ -1,0 +1,321 @@
+package quarantine
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/dimaskiddo/lmd-ng/internal/config"
+)
+
+type env struct {
+	qm      *QuarantineManager
+	qDir    string
+	workDir string
+}
+
+func newEnv(t *testing.T, encrypt bool) *env {
+	t.Helper()
+
+	// EvalSymlinks keeps expected paths stable where the temp dir is itself a symlink.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.QuarantineConfig{
+		Enabled:          true,
+		Path:             filepath.Join(root, "q"),
+		EnableEncryption: encrypt,
+		EncryptionKey:    "test-key",
+		MaxFileSize:      "1M",
+	}
+
+	work := filepath.Join(root, "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	return &env{qm: NewQuarantineManager(cfg), qDir: cfg.Path, workDir: work}
+}
+
+func (e *env) write(t *testing.T, name, content string) string {
+	t.Helper()
+	p := filepath.Join(e.workDir, name)
+	if err := os.WriteFile(p, []byte(content), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestQuarantineRestoreRoundTrip(t *testing.T) {
+	for _, encrypt := range []bool{false, true} {
+		e := newEnv(t, encrypt)
+		orig := e.write(t, "evil.php", "malicious content")
+
+		qPath, err := e.qm.Quarantine(context.Background(), orig, "Sig.Test", "LMD")
+		if err != nil {
+			t.Fatalf("encrypt=%v quarantine: %v", encrypt, err)
+		}
+
+		if _, err := os.Lstat(orig); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("encrypt=%v: original still present after quarantine", encrypt)
+		}
+
+		restored, err := e.qm.Restore(context.Background(), qPath, false)
+		if err != nil {
+			t.Fatalf("encrypt=%v restore: %v", encrypt, err)
+		}
+
+		got, err := os.ReadFile(restored)
+		if err != nil || string(got) != "malicious content" {
+			t.Fatalf("encrypt=%v restored content %q, %v", encrypt, got, err)
+		}
+
+		if info, _ := os.Stat(restored); info.Mode().Perm() != 0o640 {
+			t.Errorf("encrypt=%v restored mode %v, want 0640", encrypt, info.Mode().Perm())
+		}
+
+		if _, err := os.Stat(qPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("encrypt=%v: quarantine file left behind", encrypt)
+		}
+	}
+}
+
+func TestQuarantineIgnoresPlantedTempSymlink(t *testing.T) {
+	e := newEnv(t, true)
+	orig := e.write(t, "evil.php", "payload")
+	victim := e.write(t, "victim.txt", "do not touch")
+
+	if err := os.Symlink(victim, orig+".enc.tmp"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.qm.Quarantine(context.Background(), orig, "Sig", "LMD"); err != nil {
+		t.Fatalf("quarantine: %v", err)
+	}
+
+	got, _ := os.ReadFile(victim)
+	if string(got) != "do not touch" {
+		t.Fatalf("victim overwritten through planted symlink: %q", got)
+	}
+	if info, _ := os.Stat(victim); info.Mode().Perm() == 0 {
+		t.Fatal("victim chmod'ed through planted symlink")
+	}
+}
+
+func TestQuarantineLongFilename(t *testing.T) {
+	e := newEnv(t, true)
+	orig := e.write(t, strings.Repeat("a", 250), "payload")
+
+	qPath, err := e.qm.Quarantine(context.Background(), orig, "Sig", "LMD")
+	if err != nil {
+		t.Fatalf("quarantine long name: %v", err)
+	}
+
+	if _, err := e.qm.Restore(context.Background(), qPath, false); err != nil {
+		t.Fatalf("restore long name: %v", err)
+	}
+}
+
+func TestQuarantineSymlinkQuarantinesTarget(t *testing.T) {
+	e := newEnv(t, false)
+	target := e.write(t, "real.php", "payload")
+	link := filepath.Join(e.workDir, "link.php")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.qm.Quarantine(context.Background(), link, "Sig", "LMD"); err != nil {
+		t.Fatalf("quarantine via symlink: %v", err)
+	}
+
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("symlink target (the real malware) left in place")
+	}
+}
+
+func TestQuarantineFIFORejected(t *testing.T) {
+	e := newEnv(t, false)
+	fifo := filepath.Join(e.workDir, "fifo")
+	if err := mkfifo(fifo); err != nil {
+		t.Skipf("mkfifo unsupported: %v", err)
+	}
+
+	if _, err := e.qm.Quarantine(context.Background(), fifo, "Sig", "LMD"); err == nil {
+		t.Fatal("expected FIFO to be rejected")
+	}
+}
+
+func TestQuarantineTooLarge(t *testing.T) {
+	e := newEnv(t, false)
+	orig := e.write(t, "big", strings.Repeat("x", 2<<20))
+
+	_, err := e.qm.Quarantine(context.Background(), orig, "Sig", "LMD")
+	if !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("err = %v, want ErrFileTooLarge", err)
+	}
+	if _, statErr := os.Stat(orig); statErr != nil {
+		t.Fatal("oversized file must stay in place")
+	}
+}
+
+func TestRestoreDecryptsWhenEncryptionLaterDisabled(t *testing.T) {
+	e := newEnv(t, true)
+	orig := e.write(t, "evil.php", "secret payload")
+
+	qPath, err := e.qm.Quarantine(context.Background(), orig, "Sig", "LMD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	e.qm.cfg.EnableEncryption = false
+
+	restored, err := e.qm.Restore(context.Background(), qPath, false)
+	if err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+
+	got, _ := os.ReadFile(restored)
+	if string(got) != "secret payload" {
+		t.Fatalf("restored ciphertext instead of plaintext: %q", got)
+	}
+}
+
+func TestRestoreRefusesSymlinkAndExistingTarget(t *testing.T) {
+	e := newEnv(t, false)
+	orig := e.write(t, "evil.php", "payload")
+	victim := e.write(t, "victim.txt", "do not touch")
+
+	qPath, err := e.qm.Quarantine(context.Background(), orig, "Sig", "LMD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(victim, orig); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.qm.Restore(context.Background(), qPath, true); err == nil {
+		t.Fatal("restore must refuse a symlink at the original path, even with force")
+	}
+	if got, _ := os.ReadFile(victim); string(got) != "do not touch" {
+		t.Fatalf("victim overwritten: %q", got)
+	}
+
+	os.Remove(orig)
+	e.write(t, "evil.php", "clean replacement")
+
+	if _, err := e.qm.Restore(context.Background(), qPath, false); !errors.Is(err, ErrTargetExists) {
+		t.Fatalf("err = %v, want ErrTargetExists", err)
+	}
+	if got, _ := os.ReadFile(orig); string(got) != "clean replacement" {
+		t.Fatal("existing file was clobbered without force")
+	}
+	if _, err := os.Stat(qPath); err != nil {
+		t.Fatal("quarantine entry must survive a refused restore")
+	}
+
+	if _, err := e.qm.Restore(context.Background(), qPath, true); err != nil {
+		t.Fatalf("restore with force: %v", err)
+	}
+	if got, _ := os.ReadFile(orig); string(got) != "payload" {
+		t.Fatalf("forced restore content %q", got)
+	}
+}
+
+func TestRestoreRefusesSymlinkedParent(t *testing.T) {
+	e := newEnv(t, false)
+	sub := filepath.Join(e.workDir, "sub")
+	os.MkdirAll(sub, 0o755)
+	orig := filepath.Join(sub, "evil.php")
+	os.WriteFile(orig, []byte("payload"), 0o644)
+
+	qPath, err := e.qm.Quarantine(context.Background(), orig, "Sig", "LMD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	elsewhere := filepath.Join(e.workDir, "elsewhere")
+	os.MkdirAll(elsewhere, 0o755)
+	os.Remove(sub)
+	if err := os.Symlink(elsewhere, sub); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.qm.Restore(context.Background(), qPath, false); err == nil {
+		t.Fatal("restore must refuse when the parent became a symlink")
+	}
+	if entries, _ := os.ReadDir(elsewhere); len(entries) != 0 {
+		t.Fatalf("restore wrote through the symlinked parent: %v", entries)
+	}
+}
+
+func TestExportToKeepsEntry(t *testing.T) {
+	e := newEnv(t, true)
+	orig := e.write(t, "evil.php", "payload")
+
+	qPath, err := e.qm.Quarantine(context.Background(), orig, "Sig", "LMD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dest := filepath.Join(e.workDir, "export", "sample.bin")
+	if _, err := e.qm.ExportTo(context.Background(), qPath, dest, false); err != nil {
+		t.Fatalf("export: %v", err)
+	}
+
+	if got, _ := os.ReadFile(dest); string(got) != "payload" {
+		t.Fatalf("exported content %q", got)
+	}
+	if _, err := os.Stat(qPath); err != nil {
+		t.Fatal("export must keep the quarantine entry")
+	}
+}
+
+func TestResolveByIDRejectsPathsOutsideQuarantine(t *testing.T) {
+	e := newEnv(t, false)
+	outside := e.write(t, "passwd", "root:x")
+
+	if _, err := e.qm.ResolveByID(outside); err == nil {
+		t.Fatal("ResolveByID must reject an existing path outside the quarantine dir")
+	}
+}
+
+func TestIsQuarantineArtifact(t *testing.T) {
+	qDir := filepath.Join(string(filepath.Separator), "var", "lib", "q")
+
+	cases := map[string]bool{
+		filepath.Join(qDir, "a.php.abc.quarantined"):                         true,
+		filepath.Join(qDir, "a.quarantined.metadata.json"):                   true,
+		filepath.Join(qDir, "q-123.tmp"):                                     true,
+		filepath.Join(qDir+"-other", "a.php"):                                false,
+		filepath.Join("var", "www", "payload.quarantined"):                   false,
+		filepath.Join(string(filepath.Separator), "var", "www", "x.enc.tmp"): false,
+	}
+
+	for path, want := range cases {
+		if got := IsQuarantineArtifact(path, qDir); got != want {
+			t.Errorf("IsQuarantineArtifact(%q) = %v, want %v", path, got, want)
+		}
+	}
+}
+
+func TestList(t *testing.T) {
+	e := newEnv(t, false)
+	orig := e.write(t, "evil.php", "payload")
+
+	if _, err := e.qm.Quarantine(context.Background(), orig, "Sig.One", "LMD"); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := e.qm.List(context.Background())
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("List = %v, %v", entries, err)
+	}
+	if entries[0].OriginalPath != orig || entries[0].DetectionInfo != "Sig.One" || len(entries[0].ShortID) != 8 {
+		t.Fatalf("unexpected entry %+v", entries[0])
+	}
+}

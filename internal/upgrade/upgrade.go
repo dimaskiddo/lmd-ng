@@ -9,12 +9,17 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
+	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
+
+// maxBinarySize caps the extracted binary so a crafted archive cannot fill the disk.
+const maxBinarySize = 512 << 20
 
 const (
 	githubRepoOwner = "dimaskiddo"
@@ -23,21 +28,20 @@ const (
 
 // Upgrader handles downloading and preparing the latest LMD-NG release binary.
 type Upgrader struct {
-	cfg        *config.Config
+	cfg *config.Config
+
+	// httpClient has an overall timeout for API and checksum requests;
+	// dlClient serves the archive download, bounded by the caller's context.
 	httpClient *http.Client
+	dlClient   *http.Client
+
+	owner, repo string
 }
 
 // releaseResponse is the GitHub API response for /releases/latest.
 type releaseResponse struct {
-	TagName         string  `json:"tag_name"`
-	TargetCommitish string  `json:"target_commitish"`
-	Assets          []asset `json:"assets"`
-}
-
-// asset represents a single release asset (downloadable file).
-type asset struct {
-	Name               string `json:"name"`
-	BrowserDownloadURL string `json:"browser_download_url"`
+	TagName         string `json:"tag_name"`
+	TargetCommitish string `json:"target_commitish"`
 }
 
 // commitResponse is the minimal GitHub Commits API response.
@@ -52,10 +56,29 @@ func NewUpgrader(cfg *config.Config) *Upgrader {
 	if d, err := time.ParseDuration(cfg.Updater.RemoteURITimeout); err == nil && d > 0 {
 		timeout = d
 	}
+
+	owner, repo := repoFromAPIURL(cfg.Updater.ReleaseAPIURL)
+
 	return &Upgrader{
 		cfg:        cfg,
 		httpClient: &http.Client{Timeout: timeout},
+		dlClient:   util.NewDownloadClient(timeout),
+		owner:      owner,
+		repo:       repo,
 	}
+}
+
+var repoInAPIURL = regexp.MustCompile(`/repos/([^/]+)/([^/]+)/`)
+
+// repoFromAPIURL extracts owner and repository from the configured release API
+// URL, so a fork or mirror downloads from its own releases. It falls back to
+// the upstream project when the URL has no recognizable repo path.
+func repoFromAPIURL(apiURL string) (owner, repo string) {
+	if m := repoInAPIURL.FindStringSubmatch(apiURL); m != nil {
+		return m[1], m[2]
+	}
+
+	return githubRepoOwner, githubRepoName
 }
 
 // LatestVersion queries the GitHub Releases API and returns the latest tag_name
@@ -102,8 +125,7 @@ func (u *Upgrader) LatestVersion(ctx context.Context) (string, string, error) {
 // resolveTagCommit resolves a Git tag to its underlying commit SHA via the
 // GitHub Commits API. Accepts any tree-ish ref (tag, branch, commit SHA).
 func (u *Upgrader) resolveTagCommit(ctx context.Context, tag string) (string, error) {
-	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/commits/%s",
-		githubRepoOwner, githubRepoName, tag)
+	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/commits/%s", u.owner, u.repo, tag)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
@@ -148,7 +170,7 @@ func (u *Upgrader) DownloadRelease(ctx context.Context, version, goos, goarch st
 
 	// Build asset filename using goreleaser naming conventions
 	assetName := buildAssetName(version, goos, goarch)
-	downloadURL := buildDownloadURL(version, assetName+".zip")
+	downloadURL := buildDownloadURL(u.owner, u.repo, version, assetName+".zip")
 
 	// Download to temp file
 	tmpFile, err := os.CreateTemp(tmpDir, "lmd-upgrade-*.zip")
@@ -168,7 +190,7 @@ func (u *Upgrader) DownloadRelease(ctx context.Context, version, goos, goarch st
 		return "", nil, fmt.Errorf("failed to create download request: %w", err)
 	}
 
-	resp, err := u.httpClient.Do(req)
+	resp, err := u.dlClient.Do(req)
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to download release from %s: %w", downloadURL, err)
 	}
@@ -181,17 +203,20 @@ func (u *Upgrader) DownloadRelease(ctx context.Context, version, goos, goarch st
 	if _, err := io.Copy(tmpFile, resp.Body); err != nil {
 		return "", nil, fmt.Errorf("failed to save download to %s: %w", tmpPath, err)
 	}
-	tmpFile.Close()
 
-	checksumURL := buildDownloadURL(version, "checksums.txt")
-	checksumsData, err := u.downloadText(ctx, checksumURL)
+	if err := tmpFile.Close(); err != nil {
+		return "", nil, fmt.Errorf("failed to finish writing %s: %w", tmpPath, err)
+	}
+
+	checksumURL := buildDownloadURL(u.owner, u.repo, version, "checksums.txt")
+	checksumsData, err := util.FetchText(ctx, u.httpClient, checksumURL)
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to download checksums.txt: %w", err)
 	}
 
 	zipAssetName := assetName + ".zip"
-	expectedZIP := expectedChecksumEntry(checksumsData, zipAssetName)
-	if expectedZIP == "" {
+	expectedZIP, ok := util.ChecksumFor(checksumsData, zipAssetName)
+	if !ok {
 		return "", nil, fmt.Errorf("asset %s not found in checksums.txt", zipAssetName)
 	}
 	if err := verifyFileHash(tmpPath, expectedZIP); err != nil {
@@ -199,14 +224,13 @@ func (u *Upgrader) DownloadRelease(ctx context.Context, version, goos, goarch st
 	}
 	log.Info("Release archive checksum verified", "asset", zipAssetName)
 
-	// Extract binary from archive
-	extractedPath, extractErr := extractBinary(tmpPath, tmpDir, goos)
+	extractedPath, extractErr := extractBinaryFromZip(tmpPath, tmpDir)
 	if extractErr != nil {
 		return "", nil, fmt.Errorf("failed to extract binary from archive: %w", extractErr)
 	}
 
 	// Optionally verify the extracted binary if a -binary entry is published.
-	if expectedBin := expectedChecksumEntry(checksumsData, assetName+"-binary"); expectedBin != "" {
+	if expectedBin, ok := util.ChecksumFor(checksumsData, assetName+"-binary"); ok {
 		if err := verifyFileHash(extractedPath, expectedBin); err != nil {
 			os.Remove(extractedPath)
 			return "", nil, fmt.Errorf("extracted binary checksum verification failed: %w", err)
@@ -249,40 +273,9 @@ func buildAssetName(version, goos, goarch string) string {
 
 // buildDownloadURL constructs the GitHub release download URL for a full asset
 // filename (caller supplies any extension, e.g. ".zip" or ".txt").
-func buildDownloadURL(version, filename string) string {
+func buildDownloadURL(owner, repo, version, filename string) string {
 	// version already includes 'v' prefix (from LatestVersion)
-	return fmt.Sprintf("https://github.com/dimaskiddo/lmd-ng/releases/download/%s/%s", version, filename)
-}
-
-// downloadText fetches a small remote file (e.g. checksums.txt) and returns
-// its contents as a string.
-func (u *Upgrader) downloadText(ctx context.Context, url string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return "", fmt.Errorf("failed to create request for %s: %w", url, err)
-	}
-
-	resp, err := u.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("failed to fetch %s: %w", url, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("fetch %s returned status %d", url, resp.StatusCode)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return "", fmt.Errorf("failed to read %s: %w", url, err)
-	}
-
-	return string(data), nil
-}
-
-// extractBinary finds and extracts the lmd-ng binary from a release archive.
-func extractBinary(archivePath, destDir, goos string) (string, error) {
-	return extractBinaryFromZip(archivePath, destDir)
+	return fmt.Sprintf("https://github.com/%s/%s/releases/download/%s/%s", owner, repo, version, filename)
 }
 
 // extractBinaryFromZip extracts the lmd-ng binary from a zip archive.
@@ -313,15 +306,17 @@ func extractBinaryFromZip(archivePath, destDir string) (string, error) {
 			return "", fmt.Errorf("failed to create binary file %s: %w", binPath, err)
 		}
 
-		if _, err := io.Copy(out, rc); err != nil {
-			rc.Close()
-			out.Close()
-			os.Remove(binPath)
-			return "", fmt.Errorf("failed to extract binary: %w", err)
+		_, copyErr := io.Copy(out, io.LimitReader(rc, maxBinarySize))
+		rc.Close()
+
+		if closeErr := out.Close(); copyErr == nil {
+			copyErr = closeErr
 		}
 
-		rc.Close()
-		out.Close()
+		if copyErr != nil {
+			os.Remove(binPath)
+			return "", fmt.Errorf("failed to extract binary: %w", copyErr)
+		}
 
 		return binPath, nil
 	}

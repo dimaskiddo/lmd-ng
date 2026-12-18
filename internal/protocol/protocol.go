@@ -5,7 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sync"
 )
+
+var frameBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, frameHeaderSize+MaxChunkSize)
+		return &buf
+	},
+}
 
 // Message type constants for the DBS wire protocol.
 // The protocol uses a simple framing format:
@@ -90,21 +98,25 @@ type ScanResultMessage struct {
 	Results []ScanResultEntry
 }
 
-// WriteFrame writes a single protocol frame to the writer.
+// WriteFrame writes a single protocol frame to the writer in one Write call,
+// so TLS emits one record per frame.
 // Frame format: [1-byte msg type][4-byte payload length (big-endian)][payload]
 func WriteFrame(w io.Writer, msgType byte, payload []byte) error {
-	header := [frameHeaderSize]byte{}
-	header[0] = msgType
-	binary.BigEndian.PutUint32(header[1:5], uint32(len(payload)))
-
-	if _, err := w.Write(header[:]); err != nil {
-		return fmt.Errorf("failed to write frame header: %w", err)
+	if len(payload) > MaxPayloadSize {
+		return fmt.Errorf("payload size %d exceeds maximum %d", len(payload), MaxPayloadSize)
 	}
 
-	if len(payload) > 0 {
-		if _, err := w.Write(payload); err != nil {
-			return fmt.Errorf("failed to write frame payload: %w", err)
-		}
+	bufPtr := frameBufPool.Get().(*[]byte)
+	defer frameBufPool.Put(bufPtr)
+
+	buf := (*bufPtr)[:0]
+	buf = append(buf, msgType, 0, 0, 0, 0)
+	binary.BigEndian.PutUint32(buf[1:frameHeaderSize], uint32(len(payload)))
+	buf = append(buf, payload...)
+	*bufPtr = buf
+
+	if _, err := w.Write(buf); err != nil {
+		return fmt.Errorf("failed to write frame: %w", err)
 	}
 
 	return nil
@@ -156,8 +168,8 @@ func DecodeScanRequest(data []byte) (*ScanRequestHeader, error) {
 		return nil, fmt.Errorf("scan request payload too short: %d bytes", len(data))
 	}
 
-	pathLen := binary.BigEndian.Uint32(data[0:4])
-	if uint32(len(data)) < 4+pathLen+8 {
+	pathLen := uint64(binary.BigEndian.Uint32(data[0:4]))
+	if uint64(len(data)) < 4+pathLen+8 {
 		return nil, fmt.Errorf("scan request payload truncated: need %d, got %d", 4+pathLen+8, len(data))
 	}
 
@@ -174,7 +186,6 @@ func DecodeScanRequest(data []byte) (*ScanRequestHeader, error) {
 // Format: [1-byte matched flag][4-byte result count][...entries]
 // Each entry: [4-byte name len][name][4-byte type len][type][4-byte id len][id]
 func EncodeScanResult(msg *ScanResultMessage) []byte {
-	// Calculate total size
 	size := 1 + 4 // matched flag + result count
 	for _, entry := range msg.Results {
 		size += 4 + len(entry.SignatureName) +
@@ -220,6 +231,11 @@ func DecodeScanResult(data []byte) (*ScanResultMessage, error) {
 	resultCount := binary.BigEndian.Uint32(data[offset : offset+4])
 	offset += 4
 
+	// Each entry needs at least three 4-byte string lengths.
+	if uint64(resultCount)*12 > uint64(len(data)-offset) {
+		return nil, fmt.Errorf("scan result count %d exceeds payload size %d", resultCount, len(data))
+	}
+
 	msg.Results = make([]ScanResultEntry, 0, resultCount)
 	for i := uint32(0); i < resultCount; i++ {
 		var entry ScanResultEntry
@@ -261,15 +277,15 @@ func readString(data []byte, offset int) (string, int, error) {
 		return "", 0, fmt.Errorf("data truncated at offset %d: need 4 bytes for string length", offset)
 	}
 
-	strLen := binary.BigEndian.Uint32(data[offset : offset+4])
+	strLen := uint64(binary.BigEndian.Uint32(data[offset : offset+4]))
 	offset += 4
 
-	if offset+int(strLen) > len(data) {
+	if uint64(offset)+strLen > uint64(len(data)) {
 		return "", 0, fmt.Errorf("data truncated at offset %d: need %d bytes for string", offset, strLen)
 	}
 
-	s := string(data[offset : offset+int(strLen)])
-	return s, offset + int(strLen), nil
+	end := offset + int(strLen)
+	return string(data[offset:end]), end, nil
 }
 
 // StatusData carries engine and signature statistics from the DBS server.

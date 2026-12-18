@@ -148,6 +148,7 @@ func quarantineAddCmd() *cobra.Command {
 //   - A short ID prefix (≥ 4 chars) shown in `quarantine list`.
 func quarantineRestoreCmd() *cobra.Command {
 	var toPath string
+	var force bool
 
 	cmd := &cobra.Command{
 		Use:   "restore <id|path>",
@@ -158,6 +159,9 @@ Without --to, the file is restored to its original path and removed from
 quarantine. With --to <path>, the file is decrypted to the given custom path for
 analysis but REMAINS in quarantine (evidence preserved); the original path is
 written to <path>.original-path.txt so it is not lost.
+
+An existing file at the target is never overwritten unless --force is given,
+and a symlink at the target is always refused.
 
 The argument can be:
   - A short ID (shown in 'quarantine list', minimum 4 chars)
@@ -173,7 +177,6 @@ The argument can be:
 			cfg := cfgMgr.GetConfig()
 			qm := quarantine.NewQuarantineManager(&cfg.Quarantine)
 
-			// Resolve the reference to an absolute quarantine path.
 			quarantinePath, err := qm.ResolveByID(ref)
 			if err != nil {
 				log.Error("Failed to resolve quarantine entry", "ref", ref, "error", err)
@@ -181,7 +184,7 @@ The argument can be:
 			}
 
 			if toPath != "" {
-				destPath, err := qm.ExportTo(ctx, quarantinePath, toPath)
+				destPath, err := qm.ExportTo(ctx, quarantinePath, toPath, force)
 				if err != nil {
 					log.Error("Failed to export quarantined file", "quarantine_path", quarantinePath, "error", err)
 					os.Exit(1)
@@ -195,7 +198,7 @@ The argument can be:
 				return
 			}
 
-			originalPath, err := qm.Restore(ctx, quarantinePath)
+			originalPath, err := qm.Restore(ctx, quarantinePath, force)
 			if err != nil {
 				log.Error("Failed to restore quarantined file", "quarantine_path", quarantinePath, "error", err)
 				os.Exit(1)
@@ -206,6 +209,7 @@ The argument can be:
 	}
 
 	cmd.Flags().StringVar(&toPath, "to", "", "Restore to a custom path instead of the original (keeps the file in quarantine for evidence)")
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "Overwrite the target if a file already exists there")
 
 	return cmd
 }
@@ -245,7 +249,6 @@ You must pass --force to confirm the deletion.`,
 			cfg := cfgMgr.GetConfig()
 			qm := quarantine.NewQuarantineManager(&cfg.Quarantine)
 
-			// Resolve the reference to an absolute quarantine path.
 			quarantinePath, err := qm.ResolveByID(ref)
 			if err != nil {
 				log.Error("Failed to resolve quarantine entry", "ref", ref, "error", err)

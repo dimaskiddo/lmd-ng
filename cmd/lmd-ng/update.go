@@ -22,9 +22,15 @@ func updateCmd() *cobra.Command {
 			cfg := cfgMgr.GetConfig()
 
 			updaterSvc := updater.NewUpdater(cfg)
-			if err := updaterSvc.Update(ctx); err != nil {
+			changed, err := updaterSvc.Update(ctx)
+			if err != nil {
 				log.Error("Signatures update failed", "error", err)
 				os.Exit(1)
+			}
+
+			if !changed {
+				log.Info("Signatures are already up to date.")
+				return
 			}
 
 			log.Info("Signatures updated successfully.")

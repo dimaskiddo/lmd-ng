@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 )
@@ -47,56 +46,4 @@ func TestCleanOrphanTempFiles_NoTmpDir(t *testing.T) {
 
 	s := &Server{cfg: cfg}
 	s.cleanOrphanTempFiles() // no error expected
-}
-
-func TestRemoveStaleTempFiles(t *testing.T) {
-	baseDir := t.TempDir()
-	tmpDir := filepath.Join(baseDir, "tmp")
-	os.MkdirAll(tmpDir, 0o700)
-
-	// Create a stale file (old timestamp)
-	stalePath := filepath.Join(tmpDir, "lmd-scan-old")
-	os.WriteFile(stalePath, []byte("stale"), 0o600)
-	os.Chtimes(stalePath, time.Now().Add(-10*time.Minute), time.Now().Add(-10*time.Minute))
-
-	// Create a fresh file (recent timestamp)
-	freshPath := filepath.Join(tmpDir, "lmd-scan-new")
-	os.WriteFile(freshPath, []byte("fresh"), 0o600)
-
-	cfg := &config.Config{}
-	cfg.App.BasePath = baseDir
-
-	s := &Server{cfg: cfg}
-	s.removeStaleTempFiles(5 * time.Minute)
-
-	// Stale should be gone
-	if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
-		t.Error("expected stale file to be removed")
-	}
-
-	// Fresh should remain
-	if _, err := os.Stat(freshPath); err != nil {
-		t.Error("expected fresh file to remain")
-	}
-}
-
-func TestRemoveStaleTempFiles_NonScanFilesUntouched(t *testing.T) {
-	baseDir := t.TempDir()
-	tmpDir := filepath.Join(baseDir, "tmp")
-	os.MkdirAll(tmpDir, 0o700)
-
-	// Create an old file that is NOT lmd-scan-* — must not be deleted
-	otherPath := filepath.Join(tmpDir, "lmd-upgrade-old.zip")
-	os.WriteFile(otherPath, []byte("other"), 0o600)
-	os.Chtimes(otherPath, time.Now().Add(-10*time.Minute), time.Now().Add(-10*time.Minute))
-
-	cfg := &config.Config{}
-	cfg.App.BasePath = baseDir
-
-	s := &Server{cfg: cfg}
-	s.removeStaleTempFiles(5 * time.Minute)
-
-	if _, err := os.Stat(otherPath); err != nil {
-		t.Error("expected non-scan file to remain untouched")
-	}
 }

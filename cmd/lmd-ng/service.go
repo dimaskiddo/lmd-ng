@@ -68,6 +68,9 @@ reported and skipped.`,
 				}
 
 				if err := service.InstallService("", cfgPath, compLogFile, comp); err != nil {
+					if skipService(err, comp) {
+						continue
+					}
 					handleServiceError(err, "install", comp)
 					return
 				}
@@ -85,7 +88,6 @@ reported and skipped.`,
 		Args:      activeArgs,
 		ValidArgs: removeComponents,
 		Run: func(cmd *cobra.Command, args []string) {
-			cfg := cfgMgr.GetConfig()
 			components := resolveComponents(args, true) // uninstall order: rtp first
 
 			// Auto-migrate: uninstall legacy monolithic service if it exists
@@ -95,7 +97,7 @@ reported and skipped.`,
 			}
 
 			for _, comp := range components {
-				if err := service.UninstallService(cfg, comp); err != nil {
+				if err := service.UninstallService(comp); err != nil {
 					if skipService(err, comp) {
 						continue
 					}
@@ -114,11 +116,10 @@ reported and skipped.`,
 		Args:      activeArgs,
 		ValidArgs: activeComponents,
 		Run: func(cmd *cobra.Command, args []string) {
-			cfg := cfgMgr.GetConfig()
 			components := resolveComponents(args, false) // start order: dbs first
 
 			for _, comp := range components {
-				if err := service.StartService(cfg, comp); err != nil {
+				if err := service.StartService(comp); err != nil {
 					if skipService(err, comp) {
 						continue
 					}
@@ -137,11 +138,10 @@ reported and skipped.`,
 		Args:      activeArgs,
 		ValidArgs: removeComponents,
 		Run: func(cmd *cobra.Command, args []string) {
-			cfg := cfgMgr.GetConfig()
 			components := resolveComponents(args, true) // stop order: rtp first
 
 			for _, comp := range components {
-				if err := service.StopService(cfg, comp); err != nil {
+				if err := service.StopService(comp); err != nil {
 					if skipService(err, comp) {
 						continue
 					}
@@ -160,11 +160,10 @@ reported and skipped.`,
 		Args:      activeArgs,
 		ValidArgs: activeComponents,
 		Run: func(cmd *cobra.Command, args []string) {
-			cfg := cfgMgr.GetConfig()
 			components := resolveComponents(args, false) // restart order: dbs first
 
 			for _, comp := range components {
-				if err := service.RestartService(cfg, comp); err != nil {
+				if err := service.RestartService(comp); err != nil {
 					if skipService(err, comp) {
 						continue
 					}

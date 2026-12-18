@@ -1,9 +1,11 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/spf13/viper"
@@ -44,40 +46,12 @@ type Manager struct {
 	Config *Config
 }
 
-// NewConfigManager creates a new configuration manager.
+// NewConfigManager creates a new configuration manager. An explicit
+// configFilePath must exist; without one the standard locations are searched
+// and defaults apply when nothing is found.
 func NewConfigManager(configFilePath string) (*Manager, error) {
-	m := &Manager{
-		Viper:  viper.New(),
-		Config: &Config{},
-	}
+	m := &Manager{Viper: viper.New()}
 
-	// Resolve the binary's own directory first; all relative defaults are
-	// anchored here so that lmd-ng works correctly regardless of the CWD
-	// from which the operator invokes it.
-	binDir := executableDir()
-
-	// Set default values directly on the Config struct, using the binary
-	// directory as the base path instead of "."
-	setDefaultConfig(m.Config)
-	m.Config.App.BasePath = binDir
-
-	// Re-derive subdirectory defaults that depend on BasePath so they also
-	// point at the binary directory.
-	m.Config.App.SignaturesDir = filepath.Join(binDir, "sigs")
-	m.Config.App.ClamAVDir = filepath.Join(binDir, "clamav")
-	m.Config.App.QuarantineDir = filepath.Join(binDir, "quarantine")
-	m.Config.App.LogsDir = filepath.Join(binDir, "logs")
-
-	m.Config.Logging.FilePath = filepath.Join(m.Config.App.LogsDir, "lmd-ng.log")
-
-	m.Config.Server.SocketPath = filepath.Join(binDir, "lmd-ng.sock")
-	m.Config.Server.TLS.CertsDir = filepath.Join(binDir, "certs")
-
-	m.Config.Quarantine.Path = m.Config.App.QuarantineDir
-	m.Config.Scanner.SignaturePath = m.Config.App.SignaturesDir
-	m.Config.Scanner.ClamAVDBPath = m.Config.App.ClamAVDir
-
-	// Configure Viper to read from the specified path or default locations
 	if configFilePath != "" {
 		m.Viper.SetConfigFile(configFilePath)
 	} else {
@@ -87,126 +61,120 @@ func NewConfigManager(configFilePath string) (*Manager, error) {
 		// Search order: binary's own directory first, then system-wide paths.
 		// Deliberately excluded "."/CWD to avoid ambiguity when the operator
 		// runs lmd-ng from an unrelated directory.
-		m.Viper.AddConfigPath(binDir)
+		m.Viper.AddConfigPath(executableDir())
 		m.Viper.AddConfigPath("/etc/lmd-ng/")
 		m.Viper.AddConfigPath("/usr/local/etc/lmd-ng/")
 		m.Viper.AddConfigPath("/usr/local/lmd-ng/")
 	}
 
-	// Read configuration
 	if err := m.Viper.ReadInConfig(); err != nil {
-		if _, ok := err.(viper.ConfigFileNotFoundError); ok {
-			// Config file not found; ignore and use defaults
-			log.Warn("Config file not found, using default configuration.")
-		} else {
+		var notFound viper.ConfigFileNotFoundError
+		if !errors.As(err, &notFound) {
 			return nil, fmt.Errorf("failed to read config: %w", err)
 		}
+
+		log.Warn("Config file not found, using default configuration.")
 	}
 
-	// Unmarshal the config into the Config struct
-	if err := m.Viper.Unmarshal(m.Config); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
+	cfg, err := m.load()
+	if err != nil {
+		return nil, err
 	}
 
-	// After Viper unmarshalling, if the config file set a relative BasePath
-	// resolve it against the binary directory (not CWD) so it remains stable.
-	if !filepath.IsAbs(m.Config.App.BasePath) {
-		m.Config.App.BasePath = filepath.Join(binDir, m.Config.App.BasePath)
-	}
-
-	// Ensure all paths in the configuration are absolute, resolving any
-	// relative paths against the potentially updated BasePath.
-	m.Config.ResolvePaths()
-
-	// Validate scanner configuration values are within acceptable ranges
-	if err := m.Config.Scanner.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid scanner config: %w", err)
-	}
-
-	// Add app data directories to exclude list to prevent recursive monitoring loops
-	// and to ensure the on-demand scanner doesn't scan its own data.
-	appDirs := []string{
-		m.Config.App.SignaturesDir,
-		m.Config.App.ClamAVDir,
-		m.Config.App.QuarantineDir,
-		filepath.Dir(m.Config.Logging.FilePath), // Get directory of log file
-	}
-
-	for _, dir := range appDirs {
-		if dir != "" {
-			absDir, err := filepath.Abs(dir)
-			if err == nil {
-				// Avoid duplicates
-				exists := false
-				for _, e := range m.Config.Monitor.ExcludeDirs {
-					if e == absDir {
-						exists = true
-						break
-					}
-				}
-
-				if !exists {
-					m.Config.Monitor.ExcludeDirs = append(m.Config.Monitor.ExcludeDirs, absDir)
-				}
-			}
-		}
-	}
-
+	m.Config = cfg
 	return m, nil
 }
 
-// ReloadConfig reloads the configuration from disk.
+// load builds a validated Config from defaults plus whatever Viper has read.
+// Startup and reload share it so they cannot drift apart.
+func (m *Manager) load() (*Config, error) {
+	// All relative defaults are anchored at the binary's directory so lmd-ng
+	// behaves the same regardless of the CWD it is invoked from.
+	binDir := executableDir()
+
+	cfg := &Config{}
+	setDefaultConfig(cfg)
+
+	cfg.App.BasePath = binDir
+	cfg.App.SignaturesDir = filepath.Join(binDir, "sigs")
+	cfg.App.ClamAVDir = filepath.Join(binDir, "clamav")
+	cfg.App.QuarantineDir = filepath.Join(binDir, "quarantine")
+	cfg.App.LogsDir = filepath.Join(binDir, "logs")
+
+	cfg.Logging.FilePath = filepath.Join(cfg.App.LogsDir, "lmd-ng.log")
+
+	cfg.Server.SocketPath = filepath.Join(binDir, "lmd-ng.sock")
+	cfg.Server.TLS.CertsDir = filepath.Join(binDir, "certs")
+
+	cfg.Quarantine.Path = cfg.App.QuarantineDir
+	cfg.Scanner.SignaturePath = cfg.App.SignaturesDir
+	cfg.Scanner.ClamAVDBPath = cfg.App.ClamAVDir
+
+	if err := m.Viper.Unmarshal(cfg); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
+	}
+
+	// A relative BasePath from the file is resolved against the binary
+	// directory, not the CWD, so it stays stable.
+	if !filepath.IsAbs(cfg.App.BasePath) {
+		cfg.App.BasePath = filepath.Join(binDir, cfg.App.BasePath)
+	}
+
+	cfg.ResolvePaths()
+
+	if err := cfg.Scanner.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid scanner config: %w", err)
+	}
+
+	cfg.excludeAppDirs()
+
+	return cfg, nil
+}
+
+// excludeAppDirs adds the directories lmd-ng itself writes to the monitor
+// exclude list, preventing recursive monitoring loops and self-scans.
+func (c *Config) excludeAppDirs() {
+	appDirs := []string{
+		c.App.SignaturesDir,
+		c.App.ClamAVDir,
+		c.App.QuarantineDir,
+		c.App.LogsDir,
+		c.Scanner.SignaturePath,
+		c.Scanner.ClamAVDBPath,
+		c.Quarantine.Path,
+		filepath.Dir(c.Logging.FilePath),
+	}
+
+	for _, dir := range appDirs {
+		if dir == "" {
+			continue
+		}
+
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			continue
+		}
+
+		if !slices.Contains(c.Monitor.ExcludeDirs, absDir) {
+			c.Monitor.ExcludeDirs = append(c.Monitor.ExcludeDirs, absDir)
+		}
+	}
+}
+
+// ReloadConfig re-reads the configuration file. A config that fails to read or
+// validate leaves the running one in place.
 func (m *Manager) ReloadConfig() error {
 	if err := m.Viper.ReadInConfig(); err != nil {
 		return fmt.Errorf("failed to reload config: %w", err)
 	}
 
-	newConfig := &Config{}
-	setDefaultConfig(newConfig)
-
-	if err := m.Viper.Unmarshal(newConfig); err != nil {
-		return fmt.Errorf("failed to unmarshal reloaded config: %w", err)
-	}
-
-	if !filepath.IsAbs(newConfig.App.BasePath) {
-		newConfig.App.BasePath = filepath.Join(executableDir(), newConfig.App.BasePath)
-	}
-
-	newConfig.ResolvePaths()
-
-	// Validate scanner configuration values are within acceptable ranges
-	if err := newConfig.Scanner.Validate(); err != nil {
-		return fmt.Errorf("invalid scanner config in reloaded config: %w", err)
-	}
-
-	appDirs := []string{
-		newConfig.App.SignaturesDir,
-		newConfig.App.ClamAVDir,
-		newConfig.App.QuarantineDir,
-		filepath.Dir(newConfig.Logging.FilePath),
-	}
-
-	for _, dir := range appDirs {
-		if dir != "" {
-			absDir, err := filepath.Abs(dir)
-			if err == nil {
-				exists := false
-				for _, e := range newConfig.Monitor.ExcludeDirs {
-					if e == absDir {
-						exists = true
-						break
-					}
-				}
-
-				if !exists {
-					newConfig.Monitor.ExcludeDirs = append(newConfig.Monitor.ExcludeDirs, absDir)
-				}
-			}
-		}
+	cfg, err := m.load()
+	if err != nil {
+		return fmt.Errorf("invalid reloaded config: %w", err)
 	}
 
 	m.mu.Lock()
-	m.Config = newConfig
+	m.Config = cfg
 	m.mu.Unlock()
 
 	log.Info("Configuration reloaded successfully")

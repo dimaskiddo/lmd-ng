@@ -11,10 +11,14 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/internal/service"
 	"github.com/dimaskiddo/lmd-ng/internal/upgrade"
 )
+
+// downloadTimeout bounds the whole release download.
+const downloadTimeout = 10 * time.Minute
 
 func upgradeCmd() *cobra.Command {
 	cmd := &cobra.Command{
@@ -25,7 +29,8 @@ stopping services, replacing the binary, and restarting services.
 
 Services are managed automatically:
   - If services are installed (via 'lmd-ng service install'), they are
-    stopped, binary replaced, and restarted.
+    stopped, the binary is replaced, and they are started again. Their
+    definitions are kept as they are.
   - If services are not installed, the binary is replaced on disk and
     a warning is printed to restart any running daemon process manually.`,
 		Run: runUpgrade,
@@ -102,7 +107,10 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 
 	fmt.Println("  Downloading release...")
 
-	binaryPath, cleanup, err := u.DownloadRelease(ctx, latestTag, runtime.GOOS, runtime.GOARCH)
+	dlCtx, cancelDownload := context.WithTimeout(ctx, downloadTimeout)
+	defer cancelDownload()
+
+	binaryPath, cleanup, err := u.DownloadRelease(dlCtx, latestTag, runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		log.Error("Failed to download release", "error", err)
 		os.Exit(1)
@@ -112,37 +120,42 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 	fmt.Println("  Release downloaded successfully")
 	fmt.Println()
 
-	atpInstalled := service.IsServiceInstalled(service.ComponentATP)
-	dbsInstalled := service.IsServiceInstalled(service.ComponentDBS)
-	rtpInstalled := service.IsServiceInstalled(service.ComponentRTP)
+	// Stop order is the reverse of start order: RTP before DBS.
+	var active []service.Component
+	for _, comp := range []service.Component{service.ComponentRTP, service.ComponentDBS} {
+		if service.IsServiceInstalled(comp) {
+			active = append(active, comp)
+		}
+	}
 
-	// Order: RTP → DBS → legacy ATP. A leftover ATP service must stop last and
-	// before the binary swap so it releases the immutable flag on the executable.
-	if atpInstalled || dbsInstalled || rtpInstalled {
+	atpInstalled := service.IsServiceInstalled(service.ComponentATP)
+
+	if len(active) > 0 || atpInstalled {
 		fmt.Println("  Stopping services...")
 
-		if rtpInstalled {
-			if err := service.StopService(cfg, service.ComponentRTP); err != nil {
-				log.Warn("Failed to stop RTP service (continuing)", "error", err)
+		for _, comp := range active {
+			if err := service.StopService(comp); err != nil {
+				log.Warn("Failed to stop service (continuing)", "component", comp, "error", err)
 			} else {
-				fmt.Println("    RTP stopped")
+				fmt.Printf("    %s stopped\n", strings.ToUpper(string(comp)))
 			}
 		}
 
-		if dbsInstalled {
-			if err := service.StopService(cfg, service.ComponentDBS); err != nil {
-				log.Warn("Failed to stop DBS service (continuing)", "error", err)
-			} else {
-				fmt.Println("    DBS stopped")
-			}
-		}
-
+		// A leftover ATP service stops last, before the binary swap, so it
+		// releases the immutable flag on the executable. It is then removed
+		// and not reinstalled.
 		if atpInstalled {
 			fmt.Println("    Releasing legacy ATP file locks...")
-			if err := service.StopService(cfg, service.ComponentATP); err != nil {
+			if err := service.StopService(service.ComponentATP); err != nil {
 				log.Warn("Failed to stop legacy ATP service (continuing)", "error", err)
 			} else {
 				fmt.Println("    ATP stopped")
+			}
+
+			if err := service.UninstallService(service.ComponentATP); err != nil {
+				log.Warn("Failed to uninstall legacy ATP service (continuing)", "error", err)
+			} else {
+				fmt.Println("    ATP uninstalled")
 			}
 		}
 
@@ -151,128 +164,84 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 		fmt.Println()
 	}
 
-	// Uninstall in reverse dependency order (RTP → DBS → legacy ATP). DBS and
-	// RTP are reinstalled after the binary swap so their definitions
-	// (Arguments) match the new binary; ATP is not reinstalled.
-	if atpInstalled || dbsInstalled || rtpInstalled {
-		fmt.Println("  Uninstalling services...")
-
-		if rtpInstalled {
-			if err := service.UninstallService(cfg, service.ComponentRTP); err != nil {
-				log.Warn("Failed to uninstall RTP service (continuing)", "error", err)
-			} else {
-				fmt.Println("    RTP uninstalled")
-			}
-		}
-
-		if dbsInstalled {
-			if err := service.UninstallService(cfg, service.ComponentDBS); err != nil {
-				log.Warn("Failed to uninstall DBS service (continuing)", "error", err)
-			} else {
-				fmt.Println("    DBS uninstalled")
-			}
-		}
-
-		if atpInstalled {
-			if err := service.UninstallService(cfg, service.ComponentATP); err != nil {
-				log.Warn("Failed to uninstall legacy ATP service (continuing)", "error", err)
-			} else {
-				fmt.Println("    ATP uninstalled")
-			}
-		}
-
-		fmt.Println()
-	}
-
 	fmt.Println("  Replacing binary...")
 
 	exePath, err := os.Executable()
 	if err != nil {
 		log.Error("Failed to get executable path", "error", err)
+		startServices(cfg, active)
 		os.Exit(1)
 	}
+
 	exePath, err = filepath.EvalSymlinks(exePath)
 	if err != nil {
 		log.Error("Failed to resolve executable symlink", "error", err)
+		startServices(cfg, active)
 		os.Exit(1)
 	}
 
-	// Build service names list for Windows batch trampoline
+	// Service names for the Windows batch trampoline, in start order.
 	var serviceNames []string
-	if dbsInstalled {
-		serviceNames = append(serviceNames, "lmd-ng-dbs")
-	}
-	if rtpInstalled {
-		serviceNames = append(serviceNames, "lmd-ng-rtp")
+	for i := len(active) - 1; i >= 0; i-- {
+		serviceNames = append(serviceNames, service.ServiceName(active[i]))
 	}
 
 	if err := upgrade.ReplaceBinary(exePath, binaryPath, serviceNames); err != nil {
-		log.Error("Failed to replace binary", "error", err)
+		// The old binary is back in place; bring the services back on it.
+		log.Error("Failed to replace binary, keeping the current version", "error", err)
+		startServices(cfg, active)
 		os.Exit(1)
 	}
 
 	fmt.Println("    Binary replaced")
 	fmt.Println()
 
-	// Reinstall in dependency order (DBS → RTP) with explicit config and
-	// per-component default log paths baked into the service arguments.
-	if dbsInstalled || rtpInstalled {
-		fmt.Println("  Reinstalling services...")
-
-		cfgPath := cfgMgr.Viper.ConfigFileUsed()
-
-		if dbsInstalled {
-			if err := service.InstallService(exePath, cfgPath, defaultLogFile(cfg, "dbs"), service.ComponentDBS); err != nil {
-				log.Warn("Failed to reinstall DBS service", "error", err)
-			} else {
-				fmt.Println("    DBS reinstalled")
-			}
-		}
-
-		if rtpInstalled {
-			if err := service.InstallService(exePath, cfgPath, defaultLogFile(cfg, "rtp"), service.ComponentRTP); err != nil {
-				log.Warn("Failed to reinstall RTP service", "error", err)
-			} else {
-				fmt.Println("    RTP reinstalled")
-			}
-		}
-
-		fmt.Println()
-	}
-
-	// Order: DBS → RTP. DBS loads signatures first, then RTP connects.
-	if dbsInstalled || rtpInstalled {
-		fmt.Println("  Starting services...")
-
-		if dbsInstalled {
-			if err := service.StartService(cfg, service.ComponentDBS); err != nil {
-				log.Warn("Failed to start DBS service", "error", err)
-			} else {
-				fmt.Println("    DBS started")
-			}
-		}
-
-		if rtpInstalled {
-			// Give DBS a moment to start before RTP connects
-			time.Sleep(1 * time.Second)
-
-			if err := service.StartService(cfg, service.ComponentRTP); err != nil {
-				log.Warn("Failed to start RTP service", "error", err)
-			} else {
-				fmt.Println("    RTP started")
-			}
-		}
-
-		fmt.Println()
-	} else {
+	switch {
+	case len(active) == 0:
 		fmt.Println("  Services not installed. Restart daemon manually if running:")
 		fmt.Println("    pkill lmd-ng && lmd-ng daemon")
 		fmt.Println()
+
+	case runtime.GOOS == "windows":
+		// The running executable is locked until this process exits; the
+		// trampoline swaps it and then starts the services.
+		fmt.Println("  Services will start once the new binary is in place.")
+		fmt.Println()
+
+	default:
+		startServices(cfg, active)
+		fmt.Println()
 	}
 
-	backupPath := exePath + ".old"
 	fmt.Printf("  Upgrade complete: %s\n", exePath)
-	fmt.Printf("  Old binary saved: %s\n", backupPath)
+	if runtime.GOOS != "windows" {
+		fmt.Printf("  Old binary saved: %s\n", exePath+".old")
+	}
+}
+
+// startServices starts the given stopped services in dependency order (DBS
+// before RTP), taking the stop-ordered list the upgrade collected.
+func startServices(cfg *config.Config, stopOrder []service.Component) {
+	if len(stopOrder) == 0 {
+		return
+	}
+
+	fmt.Println("  Starting services...")
+
+	for i := len(stopOrder) - 1; i >= 0; i-- {
+		comp := stopOrder[i]
+
+		// Give DBS a moment to load before RTP connects.
+		if comp == service.ComponentRTP {
+			time.Sleep(1 * time.Second)
+		}
+
+		if err := service.StartService(comp); err != nil {
+			log.Warn("Failed to start service", "component", comp, "error", err)
+		} else {
+			fmt.Printf("    %s started\n", strings.ToUpper(string(comp)))
+		}
+	}
 }
 
 // sameCommit returns true if the embedded commit matches the release's target_commitish.

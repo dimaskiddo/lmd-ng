@@ -7,12 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/fsnotify/fsnotify"
 
 	"github.com/dimaskiddo/lmd-ng/internal/log"
-	"github.com/dimaskiddo/lmd-ng/internal/quarantine"
 	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
 
@@ -92,25 +90,7 @@ func (om *otherMonitor) addRecursive(path string) error {
 
 // handleEvent processes a single fsnotify event.
 func (om *otherMonitor) handleEvent(ctx context.Context, name string, op fsnotify.Op) {
-	// Exclude quarantine artifacts and temp files
-	if quarantine.IsQuarantineArtifact(name) {
-		return
-	}
-
-	// Exclude DBS scan temp files — only skip files actually in our temp directory
-	scanTmpDir := filepath.Join(om.parent.cfg.App.BasePath, "tmp")
-	if strings.HasPrefix(filepath.Base(name), "lmd-scan-") &&
-		strings.HasPrefix(name, scanTmpDir+string(filepath.Separator)) {
-		return
-	}
-
-	// Exclude #* temp-file artifacts early — path-based, stat-free (race-safe)
-	if util.IsOrphanTempPath(name) {
-		return
-	}
-
-	// Exclude editor/tool lock files (Emacs, GnuPG) — path-based, stat-free
-	if util.IsLockFilePath(name) {
+	if om.parent.ignoredPath(name) {
 		return
 	}
 
@@ -130,16 +110,12 @@ func (om *otherMonitor) handleEvent(ctx context.Context, name string, op fsnotif
 			if err := om.addRecursive(name); err != nil {
 				log.Error("Failed to add new directory to monitor", "path", name, "error", err)
 			}
+
+			om.parent.scanNewTree(ctx, name)
 			return
 		}
-		if op&fsnotify.Remove != 0 {
-			if err := om.watcher.Remove(name); err != nil {
-				log.Debug("Failed to remove directory watch", "path", name, "error", err)
-			} else {
-				log.Info("Directory removed, removing from monitor", "path", name, "backend", "fsnotify")
-			}
-			return
-		}
+		// A removed directory never reaches here: Lstat fails, and fsnotify
+		// drops its own watch.
 		return
 	}
 
@@ -150,18 +126,7 @@ func (om *otherMonitor) handleEvent(ctx context.Context, name string, op fsnotif
 	if op&fsnotify.Create != 0 || op&fsnotify.Write != 0 || op&fsnotify.Rename != 0 {
 		log.Info("File system event detected, triggering scan", "file", name, "event", op.String())
 
-		results, quarantined := om.parent.scanFunc(ctx, name)
-		if quarantined && len(results) > 0 {
-			if om.parent.notifier != nil {
-				om.parent.wg.Add(1)
-				go func() {
-					defer om.parent.wg.Done()
-					if err := om.parent.notifier.SendQuarantineNotification(ctx, name, results[0].SignatureName); err != nil {
-						log.Error("Failed to send quarantine notification", "error", err)
-					}
-				}()
-			}
-		}
+		om.parent.scanAndNotify(ctx, name)
 	}
 }
 
@@ -178,15 +143,7 @@ func (om *otherMonitor) Start(ctx context.Context) error {
 			if !ok {
 				return fmt.Errorf("fsnotify event channel closed")
 			}
-			om.parent.sem <- struct{}{}
-			om.parent.wg.Add(1)
-			go func() {
-				defer func() {
-					<-om.parent.sem
-					om.parent.wg.Done()
-				}()
-				om.handleEvent(ctx, event.Name, event.Op)
-			}()
+			om.parent.enqueue(ctx, func() { om.handleEvent(ctx, event.Name, event.Op) })
 
 		case err, ok := <-om.watcher.Errors:
 			if !ok {

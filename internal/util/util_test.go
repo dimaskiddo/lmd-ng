@@ -171,3 +171,37 @@ func TestIsLockFilePath_OfficeTempNotMatched(t *testing.T) {
 		t.Error("expected Office ~$ file to NOT match")
 	}
 }
+
+func TestParseSizeStringRejectsNegativeAndOverflow(t *testing.T) {
+	for _, in := range []string{"-1", "-5M", "9223372036854775807k", "9999999999G"} {
+		if v, err := ParseSizeString(in); err == nil {
+			t.Errorf("ParseSizeString(%q) = %d, want error", in, v)
+		}
+	}
+
+	if v, err := ParseSizeString("2M"); err != nil || v != 2*1024*1024 {
+		t.Errorf("ParseSizeString(2M) = %d, %v", v, err)
+	}
+}
+
+func TestHasPathPrefix(t *testing.T) {
+	cases := []struct {
+		path, prefix string
+		want         bool
+	}{
+		{"/usr/bin/ls", "/usr/bin", true},
+		{"/usr/bin/ls", "/usr/bin/", true},
+		{"/usr/bin", "/usr/bin", true},
+		{"/usr/binx/evil", "/usr/bin", false},
+		{"/usr/bin2", "/usr/bin", false},
+		{"/home/u/usr/bin/x", "/usr/bin", false},
+		{"/anything", "/", true},
+		{"/anything", "", false},
+	}
+
+	for _, c := range cases {
+		if got := HasPathPrefix(c.path, c.prefix); got != c.want {
+			t.Errorf("HasPathPrefix(%q, %q) = %v, want %v", c.path, c.prefix, got, c.want)
+		}
+	}
+}

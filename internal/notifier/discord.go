@@ -1,12 +1,10 @@
 package notifier
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
+	"strings"
 	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
@@ -53,33 +51,35 @@ func NewDiscordNotifier(cfg *config.DiscordNotificationConfig) *DiscordNotifier 
 	}
 }
 
-// SendQuarantineNotification sends a rich embed message to a Discord channel
-// indicating a file was quarantined.
-func (n *DiscordNotifier) SendQuarantineNotification(ctx context.Context, filePath, signatureName string) error {
+// discordMarkdown backslash-escapes characters Discord would render as formatting.
+var discordMarkdown = strings.NewReplacer(
+	`\`, `\\`, "*", `\*`, "_", `\_`, "~", `\~`, "`", `\`+"`", "|", `\|`, ">", `\>`,
+)
+
+// SendDetection sends a rich embed message to a Discord channel. Field values
+// stay under Discord's 1024-character limit, which otherwise rejects the alert.
+func (n *DiscordNotifier) SendDetection(ctx context.Context, d Detection) error {
 	if !n.cfg.Enabled || n.cfg.WebhookURL == "" {
 		return nil
 	}
 
-	hostname, err := os.Hostname()
-	if err != nil {
-		log.Debug("Failed to get hostname, using fallback", "error", err)
-		hostname = "Unknown"
-	}
+	host := hostname()
 
-	timestamp := time.Now().Format(time.RFC1123)
+	// A backtick cannot be escaped inside a code span, so swap it for a quote.
+	path := "`" + strings.ReplaceAll(truncate(d.FilePath, 900), "`", "'") + "`"
 
 	payload := DiscordPayload{
 		Username: "LMD-NG",
 		Embeds: []DiscordEmbed{
 			{
 				Title:       "LMD-NG Malware Alert",
-				Description: fmt.Sprintf("Malware has been detected and successfully quarantined on **%s**.", hostname),
+				Description: fmt.Sprintf("Malware has been %s on **%s**.", d.outcome(), discordMarkdown.Replace(host)),
 				Color:       15158332, // Red
 				Fields: []DiscordField{
-					{Name: "Host", Value: hostname},
-					{Name: "Time", Value: timestamp},
-					{Name: "File Path", Value: "`" + filePath + "`"},
-					{Name: "Signature", Value: signatureName},
+					{Name: "Host", Value: discordMarkdown.Replace(truncate(host, 900))},
+					{Name: "Time", Value: timestamp()},
+					{Name: "File Path", Value: path},
+					{Name: "Signature", Value: discordMarkdown.Replace(truncate(d.Signature, 900))},
 				},
 				Footer:    &DiscordFooter{Text: "Linux Malware Detect - Next Generation"},
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -87,28 +87,10 @@ func (n *DiscordNotifier) SendQuarantineNotification(ctx context.Context, filePa
 		},
 	}
 
-	payloadBytes, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Errorf("failed to marshal discord payload: %w", err)
+	if err := postJSON(ctx, "discord", n.cfg.WebhookURL, payload, http.StatusNoContent, http.StatusOK); err != nil {
+		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", n.cfg.WebhookURL, bytes.NewBuffer(payloadBytes))
-	if err != nil {
-		return fmt.Errorf("failed to create discord request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to send discord request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("discord webhook returned status: %d", resp.StatusCode)
-	}
-
-	log.Info("Quarantine notification sent to Discord successfully")
+	log.Info("Detection notification sent to Discord successfully")
 	return nil
 }

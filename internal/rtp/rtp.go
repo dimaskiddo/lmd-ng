@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -24,7 +23,6 @@ type RTP struct {
 	cfg           *config.Config
 	dbsClient     *dbs.Client
 	monitor       *monitor.Monitor
-	notifier      notifier.Notifier
 	quarantineMgr quarantine.Manager
 	walker        *scanner.Walker
 	recentScans   sync.Map
@@ -49,7 +47,6 @@ func NewRTP(cfg *config.Config, n notifier.Notifier) (*RTP, error) {
 	rtp := &RTP{
 		cfg:           cfg,
 		dbsClient:     dbsClient,
-		notifier:      n,
 		quarantineMgr: qMgr,
 		walker:        walker,
 	}
@@ -111,15 +108,23 @@ func (r *RTP) Stop() error {
 
 // scanAndAct implements the monitor.ScanFunc interface. Called for each event.
 func (r *RTP) scanAndAct(ctx context.Context, filePath string) ([]*scanner.ScanResult, bool) {
-	if lastScanVal, ok := r.recentScans.Load(filePath); ok {
-		lastScanTime := lastScanVal.(time.Time)
-		if time.Since(lastScanTime) < 500*time.Millisecond {
+	// Atomic check-and-set: concurrent events for one file must not both scan it.
+	now := time.Now()
+	for {
+		prev, loaded := r.recentScans.LoadOrStore(filePath, now)
+		if !loaded {
+			break
+		}
+
+		if now.Sub(prev.(time.Time)) < 500*time.Millisecond {
 			log.Debug("Skipping scan, file was scanned very recently", "file", filePath)
 			return nil, false
 		}
-	}
 
-	r.recentScans.Store(filePath, time.Now())
+		if r.recentScans.CompareAndSwap(filePath, prev, now) {
+			break
+		}
+	}
 
 	info, err := os.Lstat(filePath)
 	if err != nil {
@@ -148,22 +153,6 @@ func (r *RTP) scanAndAct(ctx context.Context, filePath string) ([]*scanner.ScanR
 		return nil, false
 	}
 
-	quarantined := false
-
-	if r.cfg.Quarantine.Enabled {
-		log.Info("Threat detected, quarantining file", "file", filePath, "detections", len(results))
-
-		_, qErr := r.quarantineMgr.Quarantine(ctx, filePath, results[0].SignatureName, results[0].SignatureType)
-		if qErr != nil {
-			if os.IsNotExist(qErr) || strings.Contains(qErr.Error(), "no such file or directory") {
-				log.Debug("File already handled by another process", "file", filePath)
-			} else {
-				log.Error("Failed to quarantine file", "file", filePath, "error", qErr)
-			}
-		} else {
-			quarantined = true
-		}
-	}
-
-	return results, quarantined
+	// The monitor sends the notification, so none is passed here.
+	return results, scanner.Respond(ctx, r.cfg, r.quarantineMgr, nil, filePath, results)
 }

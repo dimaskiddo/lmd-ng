@@ -9,12 +9,10 @@ import (
 	"runtime"
 
 	"github.com/spf13/cobra"
-	"github.com/spf13/viper"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/internal/protocol"
-	"github.com/dimaskiddo/lmd-ng/internal/syslimits"
 	"github.com/dimaskiddo/lmd-ng/internal/updater"
 )
 
@@ -40,45 +38,22 @@ func logConfig(lc config.LoggingConfig) *log.Config {
 }
 
 func main() {
-	var err error
-
-	// Use slog.Default() here (not internal/log) because the structured logger
-	// has not been initialized yet — log.InitLogger is called below.
-	cfgMgr, err = config.NewConfigManager(cfgFile)
-	if err != nil {
-		slog.Default().Error("failed to initialize config manager", "error", err)
-		os.Exit(1)
-	}
-
-	// Initialize the logger using the loaded configuration
-	log.InitLogger(logConfig(cfgMgr.GetConfig().Logging))
-
 	rootCmd := &cobra.Command{
 		Use:   "lmd-ng",
 		Short: "Linux Malware Detect Next Generation (LMD-NG)",
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-			if cfgFile != "" {
-				cfgMgr.Viper.SetConfigFile(cfgFile)
-				if err := cfgMgr.Viper.ReadInConfig(); err != nil {
-					if _, ok := err.(viper.ConfigFileNotFoundError); ok {
-						log.Warn("Config file not found at '%s', using default and compiled-in config values.", cfgFile)
-					} else {
-						return fmt.Errorf("failed to read config file '%s': %w", cfgFile, err)
-					}
-				}
-
-				if err := cfgMgr.Viper.Unmarshal(cfgMgr.Config); err != nil {
-					return fmt.Errorf("failed to unmarshal config: %w", err)
-				}
+			// Loaded here, not in main: --config is only known after cobra
+			// has parsed the flags.
+			var err error
+			cfgMgr, err = config.NewConfigManager(cfgFile)
+			if err != nil {
+				return fmt.Errorf("failed to load configuration: %w", err)
 			}
+
+			log.InitLogger(logConfig(cfgMgr.GetConfig().Logging))
 
 			cfg := cfgMgr.GetConfig()
 
-			// Attempt to raise the max open files limit to avoid "too many open files" errors
-			// on systems like macOS and Linux.
-			syslimits.SetMaxOpenFiles()
-
-			// Calculate and set CPU limit
 			numCPU := runtime.NumCPU()
 			cpuLimit := cfg.Scanner.CPULimit
 
@@ -124,7 +99,7 @@ func main() {
 					defer cancel()
 
 					updaterSvc := updater.NewUpdater(cfg)
-					if err := updaterSvc.Update(ctx); err != nil {
+					if _, err := updaterSvc.Update(ctx); err != nil {
 						log.Error("Initial signature update failed", "error", err)
 						return fmt.Errorf("initial signature update failed: %w", err)
 					}

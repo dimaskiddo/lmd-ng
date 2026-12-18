@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"cmp"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -29,24 +30,39 @@ const (
 
 	// certValidityYears is how long auto-generated certificates are valid.
 	certValidityYears = 10
+
+	// defaultServerName is the name in the generated server certificate and
+	// the one clients expect unless server_name overrides it.
+	defaultServerName = "lmd-ng-dbs"
 )
 
-// NewServerTLSConfig creates a TLS configuration for the DBS server with
-// mutual TLS (mTLS). The server verifies client certificates against the CA.
-func NewServerTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
+// loadKeyPairAndCA loads a certificate pair and the CA pool; role names the
+// pair in error messages.
+func loadKeyPairAndCA(certFile, keyFile, caFile, role string) (tls.Certificate, *x509.CertPool, error) {
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return nil, fmt.Errorf("failed to load server certificate: %w", err)
+		return tls.Certificate{}, nil, fmt.Errorf("failed to load %s certificate: %w", role, err)
 	}
 
 	caCert, err := os.ReadFile(caFile)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read CA certificate: %w", err)
+		return tls.Certificate{}, nil, fmt.Errorf("failed to read CA certificate: %w", err)
 	}
 
 	caPool := x509.NewCertPool()
 	if !caPool.AppendCertsFromPEM(caCert) {
-		return nil, fmt.Errorf("failed to parse CA certificate from %s", caFile)
+		return tls.Certificate{}, nil, fmt.Errorf("failed to parse CA certificate from %s", caFile)
+	}
+
+	return cert, caPool, nil
+}
+
+// NewServerTLSConfig creates a TLS configuration for the DBS server with
+// mutual TLS (mTLS). The server verifies client certificates against the CA.
+func NewServerTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
+	cert, caPool, err := loadKeyPairAndCA(certFile, keyFile, caFile, "server")
+	if err != nil {
+		return nil, err
 	}
 
 	return &tls.Config{
@@ -60,40 +76,29 @@ func NewServerTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
 // NewClientTLSConfig creates a TLS configuration for DBS clients (RTP, scan,
 // update) with mutual TLS. The client presents its certificate to the server
 // and verifies the server certificate against the CA.
-func NewClientTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+func NewClientTLSConfig(certFile, keyFile, caFile, serverName string) (*tls.Config, error) {
+	cert, caPool, err := loadKeyPairAndCA(certFile, keyFile, caFile, "client")
 	if err != nil {
-		return nil, fmt.Errorf("failed to load client certificate: %w", err)
-	}
-
-	caCert, err := os.ReadFile(caFile)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read CA certificate: %w", err)
-	}
-
-	caPool := x509.NewCertPool()
-	if !caPool.AppendCertsFromPEM(caCert) {
-		return nil, fmt.Errorf("failed to parse CA certificate from %s", caFile)
+		return nil, err
 	}
 
 	return &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		RootCAs:      caPool,
-		ServerName:   "lmd-ng-dbs",
+		ServerName:   cmp.Or(serverName, defaultServerName),
 		MinVersion:   tls.VersionTLS13,
 	}, nil
 }
 
-// EnsureCerts is an idempotent function that generates CA, server, and client
-// certificates if they don't already exist. It is called from PersistentPreRunE
-// so that TLS certificates are ready on any command invocation.
+// EnsureCerts generates any missing CA, server and client certificates. It is
+// idempotent and runs on every command, so TLS is ready on first use. An
+// existing CA is always kept: replacing it would make running processes reject
+// the certificates they are still using.
 //
-// If the user has provided custom certificate paths in the config, this function
-// skips generation and only validates that the files exist.
+// With auto_cert disabled it only validates the user-provided files.
 func EnsureCerts(cfg *config.Config) error {
 	tlsCfg := &cfg.Server.TLS
 
-	// If auto_cert is disabled, validate that user-provided certs exist
 	if !tlsCfg.AutoCert {
 		return validateCustomCerts(tlsCfg)
 	}
@@ -108,70 +113,184 @@ func EnsureCerts(cfg *config.Config) error {
 		return fmt.Errorf("failed to create certs directory %s: %w", certsDir, err)
 	}
 
-	caC := filepath.Join(certsDir, caCertFile)
-	caK := filepath.Join(certsDir, caKeyFile)
-	srvC := filepath.Join(certsDir, serverCertFile)
-	srvK := filepath.Join(certsDir, serverKeyFile)
-	cliC := filepath.Join(certsDir, clientCertFile)
-	cliK := filepath.Join(certsDir, clientKeyFile)
+	setDefaultCertPaths(tlsCfg, certsDir)
 
-	allExist := fileExists(caC) && fileExists(caK) &&
-		fileExists(srvC) && fileExists(srvK) &&
-		fileExists(cliC) && fileExists(cliK)
-
-	if allExist {
+	if !certFilesMissing(certsDir) {
 		log.Debug("TLS certificates already exist, skipping generation", "certs_dir", certsDir)
-		setDefaultCertPaths(tlsCfg, certsDir)
-		return nil
+		return tightenKeyPermissions(certsDir)
 	}
 
-	log.Info("Auto-generating TLS certificates", "certs_dir", certsDir)
-
-	caCertPEM, caKeyPEM, caPrivKey, err := generateCA()
+	// Two processes starting together on a fresh install would otherwise each
+	// generate a CA and leave a mix of files signed by different ones.
+	unlock, err := lockCertsDir(certsDir)
 	if err != nil {
-		return fmt.Errorf("failed to generate CA: %w", err)
+		return err
 	}
+	defer unlock()
 
-	if err := writeCertFiles(caC, caCertPEM, caK, caKeyPEM); err != nil {
-		return fmt.Errorf("failed to write CA files: %w", err)
-	}
+	log.Info("Generating missing TLS certificates", "certs_dir", certsDir)
 
-	caBlock, _ := pem.Decode(caCertPEM)
-	if caBlock == nil {
-		return fmt.Errorf("failed to decode generated CA certificate PEM")
-	}
-
-	caCert, err := x509.ParseCertificate(caBlock.Bytes)
+	caCert, caKey, err := loadOrCreateCA(certsDir)
 	if err != nil {
-		return fmt.Errorf("failed to parse generated CA certificate: %w", err)
+		return err
 	}
 
-	// Generate server certificate
-	srvCertPEM, srvKeyPEM, err := generateSignedCert(caCert, caPrivKey, "lmd-ng-dbs", true)
-	if err != nil {
-		return fmt.Errorf("failed to generate server certificate: %w", err)
-	}
+	for _, leaf := range []struct {
+		certFile, keyFile, commonName string
+		isServer                      bool
+	}{
+		{serverCertFile, serverKeyFile, defaultServerName, true},
+		{clientCertFile, clientKeyFile, "lmd-ng-client", false},
+	} {
+		certPath := filepath.Join(certsDir, leaf.certFile)
+		keyPath := filepath.Join(certsDir, leaf.keyFile)
 
-	if err := writeCertFiles(srvC, srvCertPEM, srvK, srvKeyPEM); err != nil {
-		return fmt.Errorf("failed to write server cert files: %w", err)
-	}
+		if fileExists(certPath) && fileExists(keyPath) {
+			continue
+		}
 
-	// Generate client certificate
-	cliCertPEM, cliKeyPEM, err := generateSignedCert(caCert, caPrivKey, "lmd-ng-client", false)
-	if err != nil {
-		return fmt.Errorf("failed to generate client certificate: %w", err)
-	}
+		certPEM, keyPEM, err := generateSignedCert(caCert, caKey, leaf.commonName, leaf.isServer)
+		if err != nil {
+			return fmt.Errorf("failed to generate %s certificate: %w", leaf.commonName, err)
+		}
 
-	if err := writeCertFiles(cliC, cliCertPEM, cliK, cliKeyPEM); err != nil {
-		return fmt.Errorf("failed to write client cert files: %w", err)
+		if err := writeCertFiles(certPath, certPEM, keyPath, keyPEM); err != nil {
+			return fmt.Errorf("failed to write %s certificate files: %w", leaf.commonName, err)
+		}
 	}
 
 	log.Info("TLS certificates generated successfully", "certs_dir", certsDir)
 
-	// Populate config paths
-	setDefaultCertPaths(tlsCfg, certsDir)
+	return tightenKeyPermissions(certsDir)
+}
+
+func certFilesMissing(certsDir string) bool {
+	for _, f := range []string{caCertFile, caKeyFile, serverCertFile, serverKeyFile, clientCertFile, clientKeyFile} {
+		if !fileExists(filepath.Join(certsDir, f)) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// tightenKeyPermissions restricts private keys that an older version or an
+// operator left readable.
+func tightenKeyPermissions(certsDir string) error {
+	for _, f := range []string{caKeyFile, serverKeyFile, clientKeyFile} {
+		path := filepath.Join(certsDir, f)
+
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() == 0o600 {
+			continue
+		}
+
+		if err := os.Chmod(path, 0o600); err != nil {
+			return fmt.Errorf("failed to restrict permissions on %s: %w", path, err)
+		}
+	}
 
 	return nil
+}
+
+// loadOrCreateCA returns the existing CA, or generates and stores one when
+// neither file exists. A half-present or unreadable CA is an error: guessing
+// would silently invalidate every certificate it signed.
+func loadOrCreateCA(certsDir string) (*x509.Certificate, *ecdsa.PrivateKey, error) {
+	certPath := filepath.Join(certsDir, caCertFile)
+	keyPath := filepath.Join(certsDir, caKeyFile)
+
+	hasCert, hasKey := fileExists(certPath), fileExists(keyPath)
+
+	if hasCert != hasKey {
+		return nil, nil, fmt.Errorf("incomplete CA in %s (need both %s and %s); remove the certs directory to regenerate everything", certsDir, caCertFile, caKeyFile)
+	}
+
+	if hasCert {
+		return loadCA(certPath, keyPath)
+	}
+
+	certPEM, keyPEM, privKey, err := generateCA()
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to generate CA: %w", err)
+	}
+
+	if err := writeCertFiles(certPath, certPEM, keyPath, keyPEM); err != nil {
+		return nil, nil, fmt.Errorf("failed to write CA files: %w", err)
+	}
+
+	block, _ := pem.Decode(certPEM)
+	caCert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to parse generated CA certificate: %w", err)
+	}
+
+	return caCert, privKey, nil
+}
+
+func loadCA(certPath, keyPath string) (*x509.Certificate, *ecdsa.PrivateKey, error) {
+	hint := "remove the certs directory to regenerate everything"
+
+	certPEM, err := os.ReadFile(certPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read CA certificate: %w", err)
+	}
+
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return nil, nil, fmt.Errorf("CA certificate %s is not valid PEM; %s", certPath, hint)
+	}
+
+	caCert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("CA certificate %s is invalid: %w; %s", certPath, err, hint)
+	}
+
+	keyPEM, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read CA key: %w", err)
+	}
+
+	keyBlock, _ := pem.Decode(keyPEM)
+	if keyBlock == nil {
+		return nil, nil, fmt.Errorf("CA key %s is not valid PEM; %s", keyPath, hint)
+	}
+
+	caKey, err := x509.ParseECPrivateKey(keyBlock.Bytes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("CA key %s is invalid: %w; %s", keyPath, err, hint)
+	}
+
+	return caCert, caKey, nil
+}
+
+// lockCertsDir takes an exclusive lock by creating a directory, which is
+// atomic on every platform. A lock older than a minute is from a crashed
+// process and is taken over.
+func lockCertsDir(certsDir string) (unlock func(), err error) {
+	lock := filepath.Join(certsDir, ".generate.lock")
+
+	for deadline := time.Now().Add(15 * time.Second); ; {
+		err := os.Mkdir(lock, 0o700)
+		if err == nil {
+			return func() { os.Remove(lock) }, nil
+		}
+
+		if !os.IsExist(err) {
+			return nil, fmt.Errorf("failed to lock certs directory: %w", err)
+		}
+
+		if info, statErr := os.Stat(lock); statErr == nil && time.Since(info.ModTime()) > time.Minute {
+			os.Remove(lock)
+			continue
+		}
+
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for another process to finish generating certificates in %s", certsDir)
+		}
+
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // ServerCertPaths returns the resolved server cert, key, and CA file paths.
@@ -202,13 +321,9 @@ func ClientCertPaths(cfg *config.Config) (certFile, keyFile, caFile string) {
 	tlsCfg := &cfg.Server.TLS
 	certsDir := tlsCfg.CertsDir
 
-	certFile = filepath.Join(certsDir, clientCertFile)
-	keyFile = filepath.Join(certsDir, clientKeyFile)
-
-	caFile = tlsCfg.CAFile
-	if caFile == "" {
-		caFile = filepath.Join(certsDir, caCertFile)
-	}
+	certFile = cmp.Or(tlsCfg.ClientCertFile, filepath.Join(certsDir, clientCertFile))
+	keyFile = cmp.Or(tlsCfg.ClientKeyFile, filepath.Join(certsDir, clientKeyFile))
+	caFile = cmp.Or(tlsCfg.CAFile, filepath.Join(certsDir, caCertFile))
 
 	return certFile, keyFile, caFile
 }
@@ -307,29 +422,68 @@ func generateSignedCert(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, commo
 	return certPEM, keyPEM, nil
 }
 
-// writeCertFiles writes a certificate and key PEM to files with restricted permissions.
+// writeCertFiles writes a certificate and key PEM. Each file is written to a
+// temp file and renamed, so a reader never sees a partial file, and the key is
+// created 0600 from the start (WriteFile would keep a looser existing mode).
 func writeCertFiles(certPath string, certPEM []byte, keyPath string, keyPEM []byte) error {
-	if err := os.WriteFile(certPath, certPEM, 0644); err != nil {
+	if err := writeFileAtomic(certPath, certPEM, 0o644); err != nil {
 		return fmt.Errorf("failed to write cert file %s: %w", certPath, err)
 	}
 
-	// Key files get restrictive permissions
-	if err := os.WriteFile(keyPath, keyPEM, 0600); err != nil {
+	if err := writeFileAtomic(keyPath, keyPEM, 0o600); err != nil {
 		return fmt.Errorf("failed to write key file %s: %w", keyPath, err)
 	}
 
 	return nil
 }
 
-// validateCustomCerts checks that user-provided certificate files exist.
-func validateCustomCerts(tlsCfg *config.TLSConfig) error {
-	if tlsCfg.CertFile == "" || tlsCfg.KeyFile == "" || tlsCfg.CAFile == "" {
-		return fmt.Errorf("auto_cert is disabled but cert_file, key_file, or ca_file is empty; provide all three or enable auto_cert")
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
 	}
 
-	for _, path := range []string{tlsCfg.CertFile, tlsCfg.KeyFile, tlsCfg.CAFile} {
-		if !fileExists(path) {
-			return fmt.Errorf("TLS certificate file not found: %s", path)
+	tmpPath := tmp.Name()
+
+	_, werr := tmp.Write(data)
+	cerr := tmp.Close()
+	if err := cmp.Or(werr, cerr); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+
+	if err := os.Chmod(tmpPath, perm); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+
+	if err := os.Rename(tmpPath, path); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+
+	return nil
+}
+
+// validateCustomCerts checks that every user-provided certificate file is set
+// and exists. Clients need their own certificate and key, so those are
+// required as well, not only the server's.
+func validateCustomCerts(tlsCfg *config.TLSConfig) error {
+	files := []struct{ name, path string }{
+		{"cert_file", tlsCfg.CertFile},
+		{"key_file", tlsCfg.KeyFile},
+		{"ca_file", tlsCfg.CAFile},
+		{"client_cert_file", tlsCfg.ClientCertFile},
+		{"client_key_file", tlsCfg.ClientKeyFile},
+	}
+
+	for _, f := range files {
+		if f.path == "" {
+			return fmt.Errorf("auto_cert is disabled but %s is empty; provide cert_file, key_file, ca_file, client_cert_file and client_key_file, or enable auto_cert", f.name)
+		}
+
+		if !fileExists(f.path) {
+			return fmt.Errorf("TLS %s not found: %s", f.name, f.path)
 		}
 	}
 

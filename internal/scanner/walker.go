@@ -22,6 +22,7 @@ type Walker struct {
 	includeRegex      *regexp.Regexp
 	excludeRegex      *regexp.Regexp
 	scanIgnore        []string
+	owner             ownerFilter
 }
 
 // NewWalker creates a new file system walker with the given configuration.
@@ -58,6 +59,16 @@ func NewWalker(cfg *config.Config) (*Walker, error) {
 	}
 
 	w.scanIgnore = normalizeScanIgnorePatterns(cfg.Scanner.ScanIgnoreFilePatterns)
+
+	// filepath.Match only reports a bad pattern when it is used; check up front
+	// so a typo is an error, not a pattern that silently never matches.
+	for _, pattern := range w.scanIgnore {
+		if _, err := filepath.Match(pattern, ""); err != nil {
+			return nil, fmt.Errorf("invalid scanner.scan_ignore_file_patterns entry %q: %w", pattern, err)
+		}
+	}
+
+	w.owner = newOwnerFilter(cfg)
 
 	return w, nil
 }
@@ -157,8 +168,8 @@ func (w *Walker) Walk(ctx context.Context, root string, fn func(path string, inf
 	})
 }
 
-// getPathDepth calculates the depth of path relative to root (e.g. root=/a,
-// path=/a/b/c -> depth=2).
+// getPathDepth returns the depth of path below root the way find(1) counts it:
+// root is 0 and its direct entries are 1 (root=/a, path=/a/b/c -> 2).
 func getPathDepth(root, path string) (int, error) {
 	relPath, err := filepath.Rel(root, path)
 	if err != nil {
@@ -169,7 +180,7 @@ func getPathDepth(root, path string) (int, error) {
 		return 0, nil
 	}
 
-	return strings.Count(relPath, string(filepath.Separator)), nil
+	return strings.Count(relPath, string(filepath.Separator)) + 1, nil
 }
 
 // ApplyFilters applies all configured filters to a single file before calling fn.
@@ -210,14 +221,14 @@ func (w *Walker) ApplyFilters(ctx context.Context, path string, info os.FileInfo
 		return nil
 	}
 
-	if applyOwnerFilters(path, info, w.cfg) {
+	if w.owner.skip(path, info) {
 		return nil
 	}
 
 	if len(w.scanIgnore) > 0 {
 		baseName := filepath.Base(path)
 		for _, pattern := range w.scanIgnore {
-			if matched, _ := filepath.Match(pattern, baseName); matched {
+			if matched, _ := filepath.Match(pattern, baseName); matched { // patterns validated in NewWalker
 				log.Debug("Skipping file (scan_ignore)", "path", path, "pattern", pattern)
 				return nil
 			}

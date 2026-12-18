@@ -4,11 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"log/slog"
-	"regexp"
 	"strconv"
 	"strings"
 )
@@ -43,8 +41,8 @@ var (
 	magicMachO64BE = []byte{0xFE, 0xED, 0xFA, 0xCF}
 )
 
-// detectFileType inspects the leading bytes to determine the NDB TargetType.
-func detectFileType(content []byte) int {
+// DetectFileType inspects the leading bytes to determine the NDB TargetType.
+func DetectFileType(content []byte) int {
 	if len(content) < 2 {
 		return NDBTargetAny
 	}
@@ -77,15 +75,14 @@ func detectFileType(content []byte) int {
 
 // NDBSignature represents a single ClamAV NDB (body/extended) signature.
 type NDBSignature struct {
-	Name       string         // Malware name
-	TargetType int            // 0=any, 1=PE, 2=OLE2, 3=HTML, 4=Mail, 5=Graphics, 6=ELF, 7=ASCII, 9=MachO
-	Offset     string         // Raw offset string: "*", "n", "EOF-n", "EP+n", etc.
-	RawHex     string         // Original hex pattern string for debugging
-	Pattern    *regexp.Regexp // Compiled regex from hex pattern (for complex patterns)
-	FixedBytes []byte         // Direct byte pattern for simple fixed-hex signatures (no wildcards)
-	IsFixed    bool           // True if the pattern is a simple fixed-byte pattern (no wildcards)
-	MinFL      int            // Minimum FLEVEL required (0 = any). Signatures with MinFL > engine FLevel are skipped.
-	MaxFL      int            // Maximum FLEVEL allowed (0 = no maximum). Signatures with MaxFL < engine FLevel are skipped.
+	Name       string // Malware name
+	TargetType int    // 0=any, 1=PE, 2=OLE2, 3=HTML, 4=Mail, 5=Graphics, 6=ELF, 7=ASCII, 9=MachO
+	Offset     string // Raw offset string as written in the database
+	MinFL      int    // Minimum FLEVEL required (-1 = any). Signatures with MinFL > engine FLevel are skipped.
+	MaxFL      int    // Maximum FLEVEL allowed (-1 = no maximum). Signatures with MaxFL < engine FLevel are skipped.
+
+	offset  ndbOffset
+	pattern *bytePattern
 }
 
 // NDBStore holds all loaded NDB body signatures.
@@ -103,14 +100,6 @@ func NewNDBStore() *NDBStore {
 // TotalCount returns the number of loaded NDB signatures.
 func (s *NDBStore) TotalCount() int {
 	return len(s.Signatures)
-}
-
-// PrepareCapacity pre-allocates the signatures slice if empty.
-// No signature count limit is imposed — append() grows the slice unboundedly.
-func (s *NDBStore) PrepareCapacity(n int) {
-	if len(s.Signatures) == 0 && n > 0 {
-		s.Signatures = make([]*NDBSignature, 0, n)
-	}
 }
 
 // LoadNDB parses body signatures from a reader (content of .ndb file).
@@ -205,7 +194,7 @@ func (s *NDBStore) Match(ctx context.Context, content []byte, fileSize int64) []
 
 	// Detect the file type once for the entire buffer so signatures can be
 	// filtered without re-reading magic bytes in the loop.
-	detectedType := detectFileType(content)
+	detectedType := DetectFileType(content)
 
 	for _, sig := range s.Signatures {
 		select {
@@ -239,453 +228,135 @@ func (s *NDBStore) Match(ctx context.Context, content []byte, fileSize int64) []
 			}
 		}
 
-		minWindow := 256
-		if sig.IsFixed {
-			minWindow = len(sig.FixedBytes)
-		}
-
-		searchContent := resolveOffsetContent(content, sig.Offset, fileSize, minWindow)
-		if searchContent == nil {
+		region, maxStart, ok := sig.offset.region(content, fileSize)
+		if !ok {
 			continue
 		}
 
-		if sig.IsFixed {
-			if bytes.Contains(searchContent, sig.FixedBytes) {
-				matches = append(matches, sig.Name)
-			}
-		} else if sig.Pattern != nil {
-			if sig.Pattern.Match(searchContent) {
-				matches = append(matches, sig.Name)
-			}
+		if sig.pattern.match(region, maxStart) {
+			matches = append(matches, sig.Name)
 		}
 	}
 
 	return matches
 }
 
-// resolveOffsetContent returns the subset of content to search based on the ClamAV offset spec.
-// minWindow is the minimum search window size for floating offsets — derived from the
-// actual pattern length when known (fixed patterns), or a safe default (256) for regex.
-func resolveOffsetContent(content []byte, offset string, fileSize int64, minWindow int) []byte {
-	if len(content) == 0 {
-		return nil
-	}
-
-	// "*" means search entire content
-	if offset == "*" || offset == "" {
-		return content
-	}
-
-	// Handle floating offset: "n,maxshift" → search from n to n+maxshift
-	if idx := strings.IndexByte(offset, ','); idx >= 0 {
-		baseStr := offset[:idx]
-		shiftStr := offset[idx+1:]
-
-		base, err := strconv.ParseInt(baseStr, 10, 64)
-		if err != nil || base < 0 {
-			return content
-		}
-
-		maxShift, err := strconv.ParseInt(shiftStr, 10, 64)
-		if err != nil || maxShift < 0 {
-			maxShift = 0
-		}
-
-		start := base
-		end := base + maxShift + int64(minWindow)
-
-		if start >= int64(len(content)) {
-			return nil
-		}
-
-		if end > int64(len(content)) {
-			end = int64(len(content))
-		}
-
-		return content[start:end]
-	}
-
-	// Handle "EOF-n" offset
-	if strings.HasPrefix(offset, "EOF-") {
-		nStr := offset[4:]
-
-		n, err := strconv.ParseInt(nStr, 10, 64)
-		if err != nil || n < 0 {
-			return content
-		}
-
-		start := int64(len(content)) - n
-		if start < 0 {
-			start = 0
-		}
-
-		return content[start:]
-	}
-
-	// Structural offsets (EP, Sx) require header parsing we do not implement.
-	if strings.HasPrefix(offset, "EP") || strings.HasPrefix(offset, "S") {
-		slog.Debug("Skipping NDB signature with unresolvable structural offset",
-			"offset", offset)
-		return nil
-	}
-
-	// Handle plain numeric offset
-	n, err := strconv.ParseInt(offset, 10, 64)
-	if err != nil {
-		return content
-	}
-
-	if n >= int64(len(content)) {
-		return nil
-	}
-
-	return content[n:]
-}
-
 // compileNDBSignature compiles a ClamAV hex pattern string into an NDBSignature.
 func compileNDBSignature(name string, targetType int, offset, hexSig string, minFL, maxFL int) (*NDBSignature, error) {
-	sig := &NDBSignature{
+	off, err := parseNDBOffset(offset)
+	if err != nil {
+		return nil, err
+	}
+
+	pattern, err := parseBytePattern(hexSig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse hex pattern: %w", err)
+	}
+
+	// Too few static bytes matches unrelated files: high false positive risk.
+	if pattern.staticBytes < minStaticBytes {
+		return nil, fmt.Errorf("hex pattern too short (%d static bytes, minimum %d)", pattern.staticBytes, minStaticBytes)
+	}
+
+	return &NDBSignature{
 		Name:       name,
 		TargetType: targetType,
 		Offset:     offset,
-		RawHex:     hexSig,
 		MinFL:      minFL,
 		MaxFL:      maxFL,
+		offset:     off,
+		pattern:    pattern,
+	}, nil
+}
+
+// minStaticBytes is the fewest fixed bytes a body signature may rely on.
+const minStaticBytes = 4
+
+type ndbOffsetKind int
+
+const (
+	offsetAny      ndbOffsetKind = iota // "*": anywhere
+	offsetExact                         // "n": match starts at byte n
+	offsetFloating                      // "n,m": match starts within [n, n+m]
+	offsetFromEOF                       // "EOF-n": match starts n bytes before the end
+)
+
+type ndbOffset struct {
+	kind  ndbOffsetKind
+	n     int64
+	shift int64
+}
+
+// parseNDBOffset parses the offsets that can be evaluated from file content
+// alone. EP+n, Sx+n and friends need PE/ELF header parsing, which this engine
+// does not do; such signatures are rejected instead of matching anywhere.
+func parseNDBOffset(spec string) (ndbOffset, error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "*" || spec == "" {
+		return ndbOffset{kind: offsetAny}, nil
 	}
 
-	// Check if this is a simple fixed hex pattern (no wildcards or special chars)
-	if isSimpleHexPattern(hexSig) {
-		decoded, err := hex.DecodeString(hexSig)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decode simple hex pattern: %w", err)
+	parse := func(s string) (int64, error) {
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("invalid offset %q", spec)
 		}
 
-		// Reject fixed patterns with fewer than 4 static bytes — too short
-		// to be specific, high false positive risk across unrelated files.
-		if len(decoded) < 4 {
-			return nil, fmt.Errorf("fixed hex pattern too short (%d bytes, minimum 4)", len(decoded))
-		}
-
-		sig.FixedBytes = decoded
-		sig.IsFixed = true
-
-		return sig, nil
+		return n, nil
 	}
 
-	// Complex pattern: compile to regex
-	regexStr, err := clamHexToRegex(hexSig)
+	if rest, ok := strings.CutPrefix(spec, "EOF-"); ok {
+		n, err := parse(rest)
+		return ndbOffset{kind: offsetFromEOF, n: n}, err
+	}
+
+	base, shift, floating := strings.Cut(spec, ",")
+
+	n, err := parse(base)
 	if err != nil {
-		return nil, fmt.Errorf("failed to convert hex pattern to regex: %w", err)
+		return ndbOffset{}, fmt.Errorf("unsupported offset %q: %w", spec, err)
 	}
 
-	// Count static bytes in the compiled regex by counting literal \xNN occurrences.
-	// Wildcards expand to character classes/quantifiers without \x, so this gives
-	// an accurate lower bound on the static content in the pattern.
-	staticByteCount := countStaticBytesInRegex(regexStr)
-	if staticByteCount < 4 {
-		return nil, fmt.Errorf("hex pattern too short (%d static bytes, minimum 4)", staticByteCount)
+	if !floating {
+		return ndbOffset{kind: offsetExact, n: n}, nil
 	}
 
-	compiled, err := regexp.Compile(regexStr)
+	m, err := parse(shift)
 	if err != nil {
-		return nil, fmt.Errorf("failed to compile regex from hex pattern: %w", err)
+		return ndbOffset{}, fmt.Errorf("unsupported offset %q: %w", spec, err)
 	}
 
-	sig.Pattern = compiled
-	return sig, nil
+	return ndbOffset{kind: offsetFloating, n: n, shift: m}, nil
 }
 
-// countStaticBytesInRegex counts literal \xNN byte matches in a compiled regex
-// string. These represent actual fixed bytes that must match — wildcards expand
-// to character classes without \x. This gives an accurate count of static
-// content for false-positive risk assessment.
-func countStaticBytesInRegex(regexStr string) int {
-	count := 0
-	i := 0
+// region returns the part of content to search and the highest offset within
+// it at which a match may start (-1 for no limit). ok is false when the offset
+// cannot be evaluated against this buffer.
+func (o ndbOffset) region(content []byte, fileSize int64) (region []byte, maxStart int, ok bool) {
+	switch o.kind {
+	case offsetAny:
+		return content, -1, true
 
-	for i < len(regexStr)-1 {
-		if regexStr[i] == '\\' && regexStr[i+1] == 'x' && i+3 < len(regexStr) {
-			// \xNN — literal byte match
-			count++
-			i += 4
-		} else {
-			i++
-		}
-	}
-
-	return count
-}
-
-// isSimpleHexPattern returns true if the hex signature contains no wildcards or
-// special ClamAV operators — just plain hex characters.
-func isSimpleHexPattern(hexSig string) bool {
-	for _, c := range hexSig {
-		if !isHexChar(byte(c)) {
-			return false
-		}
-	}
-
-	// Must also be even length for valid hex
-	return len(hexSig) > 0 && len(hexSig)%2 == 0
-}
-
-// isHexChar returns true if c is a valid hexadecimal character.
-func isHexChar(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-}
-
-// clamHexToRegex converts a ClamAV hex signature pattern to a Go regex pattern
-// that operates on raw bytes.
-func clamHexToRegex(hexSig string) (string, error) {
-	var result strings.Builder
-	i := 0
-
-	for i < len(hexSig) {
-		c := hexSig[i]
-
-		switch {
-		// Handle alternates: (aa|bb|cc)
-		case c == '(':
-			endIdx := strings.IndexByte(hexSig[i:], ')')
-			if endIdx < 0 {
-				return "", fmt.Errorf("unmatched '(' in hex pattern at position %d", i)
-			}
-
-			altContent := hexSig[i+1 : i+endIdx]
-
-			altRegex, err := compileAlternates(altContent)
-			if err != nil {
-				return "", fmt.Errorf("failed to compile alternates at position %d: %w", i, err)
-			}
-
-			result.WriteString(altRegex)
-			i += endIdx + 1
-
-		// Handle byte-count ranges: {n}, {n-m}, {-n}, {n-}
-		case c == '{':
-			endIdx := strings.IndexByte(hexSig[i:], '}')
-			if endIdx < 0 {
-				return "", fmt.Errorf("unmatched '{' in hex pattern at position %d", i)
-			}
-
-			rangeContent := hexSig[i+1 : i+endIdx]
-			rangeRegex, err := compileByteRange(rangeContent)
-			if err != nil {
-				return "", fmt.Errorf("failed to compile byte range at position %d: %w", i, err)
-			}
-
-			result.WriteString(rangeRegex)
-			i += endIdx + 1
-
-		// Handle wildcard star: any number of bytes
-		case c == '*':
-			result.WriteString("[\\x00-\\xff]*?")
-			i++
-
-		// Handle byte pairs (including ?? and nibble wildcards)
-		case isHexChar(c) || c == '?':
-			if i+1 >= len(hexSig) {
-				return "", fmt.Errorf("incomplete byte at position %d", i)
-			}
-			high := hexSig[i]
-			low := hexSig[i+1]
-
-			if high == '?' && low == '?' {
-				// ?? → any single byte
-				result.WriteString("[\\x00-\\xff]")
-			} else if high == '?' {
-				// ?a → low nibble match
-				lowVal, ok := hexDigitValue(low)
-				if !ok {
-					return "", fmt.Errorf("invalid hex char '%c' at position %d", low, i+1)
-				}
-
-				writeLowNibbleClass(&result, lowVal)
-			} else if low == '?' {
-				// a? → high nibble match
-				highVal, ok := hexDigitValue(high)
-				if !ok {
-					return "", fmt.Errorf("invalid hex char '%c' at position %d", high, i)
-				}
-
-				writeHighNibbleClass(&result, highVal)
-			} else {
-				// Normal hex byte pair
-				if !isHexChar(high) || !isHexChar(low) {
-					return "", fmt.Errorf("invalid hex chars '%c%c' at position %d", high, low, i)
-				}
-
-				byteVal, err := strconv.ParseUint(string([]byte{high, low}), 16, 8)
-				if err != nil {
-					return "", fmt.Errorf("failed to parse hex byte at position %d: %w", i, err)
-				}
-
-				result.WriteString(fmt.Sprintf("\\x%02x", byteVal))
-			}
-			i += 2
-
-		// Handle '!' (negation) — not yet supported; skip signature to avoid false positives
-		case c == '!':
-			return "", fmt.Errorf("negation operator '!' not supported in hex patterns at position %d", i)
-
-		default:
-			return "", fmt.Errorf("unexpected character '%c' at position %d", c, i)
-		}
-	}
-
-	return result.String(), nil
-}
-
-// compileAlternates converts a ClamAV alternate expression like "aa|bb|cc" into
-// a regex alternation group operating on raw bytes.
-func compileAlternates(content string) (string, error) {
-	alts := strings.Split(content, "|")
-	if len(alts) == 0 {
-		return "", fmt.Errorf("empty alternation group")
-	}
-
-	var parts []string
-	for _, alt := range alts {
-		alt = strings.TrimSpace(alt)
-		if len(alt) == 0 {
-			continue
+	case offsetExact, offsetFloating:
+		if o.n >= int64(len(content)) {
+			return nil, 0, false
 		}
 
-		// Each alternate can itself be a hex pattern (possibly with wildcards)
-		if isSimpleHexPattern(alt) {
-			// Simple hex bytes
-			decoded, err := hex.DecodeString(alt)
-			if err != nil {
-				return "", fmt.Errorf("failed to decode alternate hex '%s': %w", alt, err)
-			}
-
-			var buf strings.Builder
-			for _, b := range decoded {
-				buf.WriteString(fmt.Sprintf("\\x%02x", b))
-			}
-
-			parts = append(parts, buf.String())
-		} else {
-			// Complex alternate with wildcards — recursively convert
-			subRegex, err := clamHexToRegex(alt)
-			if err != nil {
-				return "", fmt.Errorf("failed to compile alternate pattern '%s': %w", alt, err)
-			}
-
-			parts = append(parts, subRegex)
-		}
-	}
-
-	if len(parts) == 0 {
-		return "", fmt.Errorf("no valid alternates found")
-	}
-
-	return "(?:" + strings.Join(parts, "|") + ")", nil
-}
-
-// compileByteRange converts a ClamAV byte-count range specifier to a regex quantifier.
-// Supported formats: {n}, {-n}, {n-}, {n-m}
-func compileByteRange(content string) (string, error) {
-	content = strings.TrimSpace(content)
-
-	if strings.HasPrefix(content, "-") {
-		// {-n}: 0 to n bytes
-		nStr := content[1:]
-
-		n, err := strconv.Atoi(nStr)
-		if err != nil {
-			return "", fmt.Errorf("invalid range upper bound '%s': %w", nStr, err)
+		region = content[o.n:]
+		if o.kind == offsetExact {
+			return region, 0, true
 		}
 
-		return fmt.Sprintf("[\\x00-\\xff]{0,%d}", n), nil
-	}
+		return region, int(min(o.shift, int64(len(region)))), true
 
-	if strings.HasSuffix(content, "-") {
-		// {n-}: n or more bytes (capped at n+65536 to bound regex backtracking cost)
-		nStr := content[:len(content)-1]
-
-		n, err := strconv.Atoi(nStr)
-		if err != nil {
-			return "", fmt.Errorf("invalid range lower bound '%s': %w", nStr, err)
+	case offsetFromEOF:
+		// Only the head of a large file is read, so its tail is unknown.
+		if fileSize > int64(len(content)) || o.n > int64(len(content)) {
+			return nil, 0, false
 		}
 
-		maxCap := n + 65536
-
-		return fmt.Sprintf("[\\x00-\\xff]{%d,%d}", n, maxCap), nil
+		return content[int64(len(content))-o.n:], 0, true
 	}
 
-	if dashIdx := strings.IndexByte(content, '-'); dashIdx >= 0 {
-		// {n-m}: n to m bytes
-		nStr := content[:dashIdx]
-		mStr := content[dashIdx+1:]
-
-		n, err := strconv.Atoi(nStr)
-		if err != nil {
-			return "", fmt.Errorf("invalid range lower bound '%s': %w", nStr, err)
-		}
-
-		m, err := strconv.Atoi(mStr)
-		if err != nil {
-			return "", fmt.Errorf("invalid range upper bound '%s': %w", mStr, err)
-		}
-
-		if m < n {
-			return "", fmt.Errorf("invalid range: upper bound %d < lower bound %d", m, n)
-		}
-
-		return fmt.Sprintf("[\\x00-\\xff]{%d,%d}", n, m), nil
-	}
-
-	// {n}: exactly n bytes
-	n, err := strconv.Atoi(content)
-	if err != nil {
-		return "", fmt.Errorf("invalid byte count '%s': %w", content, err)
-	}
-
-	return fmt.Sprintf("[\\x00-\\xff]{%d}", n), nil
-}
-
-// hexDigitValue converts a hex character to its numeric value (0-15).
-func hexDigitValue(c byte) (byte, bool) {
-	switch {
-	case c >= '0' && c <= '9':
-		return c - '0', true
-
-	case c >= 'a' && c <= 'f':
-		return c - 'a' + 10, true
-
-	case c >= 'A' && c <= 'F':
-		return c - 'A' + 10, true
-
-	default:
-		return 0, false
-	}
-}
-
-// writeHighNibbleClass writes a regex character class matching all bytes
-// with the given high nibble value.
-func writeHighNibbleClass(w *strings.Builder, highNibble byte) {
-	low := highNibble << 4
-	high := (highNibble << 4) | 15
-
-	w.WriteString(fmt.Sprintf("[\\x%02x-\\x%02x]", low, high))
-}
-
-// writeLowNibbleClass writes a regex character class matching all bytes
-// with the given low nibble value.
-func writeLowNibbleClass(w *strings.Builder, lowNibble byte) {
-	w.WriteString("(?:")
-
-	first := true
-	for h := byte(0); h < 16; h++ {
-		byteVal := (h << 4) | lowNibble
-		if !first {
-			w.WriteString("|")
-		}
-
-		w.WriteString(fmt.Sprintf("\\x%02x", byteVal))
-		first = false
-	}
-
-	w.WriteString(")")
+	return nil, 0, false
 }

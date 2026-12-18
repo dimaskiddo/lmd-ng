@@ -3,12 +3,12 @@ package main
 import (
 	"context"
 	"os"
-	"path/filepath"
 
 	"github.com/spf13/cobra"
 
 	"github.com/dimaskiddo/lmd-ng/internal/dbs"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
+	"github.com/dimaskiddo/lmd-ng/internal/notifier"
 	"github.com/dimaskiddo/lmd-ng/internal/quarantine"
 	"github.com/dimaskiddo/lmd-ng/internal/scanner"
 )
@@ -43,7 +43,6 @@ func scanCmd() *cobra.Command {
 				return
 			}
 
-			// Check if DBS is reachable
 			if err := dbsClient.Ping(ctx); err != nil {
 				log.Warn("DBS server not reachable, falling back to local scanning", "error", err)
 				runLocalScan(ctx, scanPath)
@@ -62,7 +61,7 @@ func scanCmd() *cobra.Command {
 
 // runDBSScan performs an on-demand scan by walking the file tree locally and
 // streaming each file to the DBS server for signature matching. Quarantine
-// is handled client-side.
+// and notification are handled client-side.
 func runDBSScan(ctx context.Context, dbsClient *dbs.Client, scanPath string) {
 	cfg := cfgMgr.GetConfig()
 
@@ -73,39 +72,12 @@ func runDBSScan(ctx context.Context, dbsClient *dbs.Client, scanPath string) {
 	}
 
 	qMgr := quarantine.NewQuarantineManager(&cfg.Quarantine)
+	n := notifier.FromConfig(&cfg.Notification)
 
-	var totalHits int
-
-	walkErr := walker.Walk(ctx, scanPath, func(filePath string, fileInfo os.FileInfo) error {
-		results, scanErr := dbsClient.ScanFile(ctx, filePath)
-		if scanErr != nil {
-			log.Error("Failed to scan file via DBS", "filepath", filePath, "error", scanErr)
-			return nil // Continue scanning other files
-		}
-
-		if len(results) == 0 {
-			return nil
-		}
-
-		totalHits += len(results)
-
-		// Client-side quarantine
-		if cfg.Quarantine.Enabled {
-			absFilePath, err := filepath.Abs(filePath)
-			if err != nil {
-				absFilePath = filePath
-			}
-
-			log.Info("Threat detected, quarantining file", "file", absFilePath, "detections", len(results))
-
-			_, qErr := qMgr.Quarantine(ctx, filePath, results[0].SignatureName, results[0].SignatureType)
-			if qErr != nil {
-				log.Error("Failed to quarantine file", "file", filePath, "error", qErr)
-			}
-		}
-
-		return nil
-	})
+	totalHits, walkErr := scanner.ScanTree(ctx, walker, scanPath, cfg.Scanner.ConcurrencyLimit, dbsClient.ScanFile,
+		func(ctx context.Context, path string, results []*scanner.ScanResult) {
+			scanner.Respond(ctx, cfg, qMgr, n, path, results)
+		})
 
 	if walkErr != nil {
 		log.Error("On-Demand scan walk failed", "error", walkErr)
@@ -125,23 +97,10 @@ func runDBSScan(ctx context.Context, dbsClient *dbs.Client, scanPath string) {
 func runLocalScan(ctx context.Context, scanPath string) {
 	cfg := cfgMgr.GetConfig()
 
-	lmdScanner, err := scanner.NewLMDSignatureScanner(cfg)
+	engines, err := buildEngines(cfg)
 	if err != nil {
-		log.Error("Failed to create LMD signature scanner", "error", err)
+		log.Error("Failed to build signature engines", "error", err)
 		os.Exit(1)
-	}
-
-	engines := []scanner.SignatureEngine{lmdScanner}
-
-	// Add ClamAV engine if enabled
-	if cfg.Scanner.ClamAVEnabled {
-		clamEngine, clamErr := scanner.NewClamAVSignatureEngine(cfg)
-		if clamErr != nil {
-			log.Error("Failed to create ClamAV signature engine", "error", clamErr)
-			os.Exit(1)
-		}
-
-		engines = append(engines, clamEngine)
 	}
 
 	walker, err := scanner.NewWalker(cfg)
@@ -150,11 +109,13 @@ func runLocalScan(ctx context.Context, scanPath string) {
 		os.Exit(1)
 	}
 
-	// Create quarantine manager for local scan quarantine support
 	qMgr := quarantine.NewQuarantineManager(&cfg.Quarantine)
+	n := notifier.FromConfig(&cfg.Notification)
 
 	coordinator := scanner.NewScanCoordinator(cfg, walker, engines)
-	results, err := coordinator.StartScan(ctx, scanPath, qMgr)
+	results, err := coordinator.StartScan(ctx, scanPath, func(ctx context.Context, path string, results []*scanner.ScanResult) {
+		scanner.Respond(ctx, cfg, qMgr, n, path, results)
+	})
 	if err != nil {
 		log.Error("On-Demand scan failed", "error", err)
 		os.Exit(1)

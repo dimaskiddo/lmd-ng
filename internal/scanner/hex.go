@@ -14,15 +14,22 @@ import (
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 )
 
+// hexSegment is a run of literal bytes at a fixed offset inside a wildcard
+// pattern.
+type hexSegment struct {
+	data   []byte
+	offset int
+}
+
 // hexSignatureEntry represents a single hex pattern signature.
 type hexSignatureEntry struct {
-	pattern       []byte
-	fixed         bool
-	hasWildcards  bool
-	wildcardPos   []int
-	wildcardCount int
-	patternStr    string
-	name          string
+	pattern []byte
+	fixed   bool
+	// segments holds the literal runs between ?? wildcards, precomputed at
+	// load time; empty for fixed patterns.
+	segments    []hexSegment
+	wildcardPos []int
+	name        string
 }
 
 // hexScanner is responsible for loading and checking hex signatures.
@@ -161,13 +168,7 @@ func compileHexSignature(patternHex, name string) (*hexSignatureEntry, error) {
 			return nil, fmt.Errorf("failed to decode hex pattern: %w", err)
 		}
 
-		return &hexSignatureEntry{
-			pattern:      decoded,
-			fixed:        true,
-			hasWildcards: false,
-			patternStr:   patternHex,
-			name:         name,
-		}, nil
+		return &hexSignatureEntry{pattern: decoded, fixed: true, name: name}, nil
 	}
 
 	pattern := make([]byte, len(patternHex)/2)
@@ -205,89 +206,71 @@ func compileHexSignature(patternHex, name string) (*hexSignatureEntry, error) {
 	}
 
 	return &hexSignatureEntry{
-		pattern:       pattern,
-		fixed:         false,
-		hasWildcards:  true,
-		wildcardPos:   wildcardPos,
-		wildcardCount: len(wildcardPos),
-		patternStr:    patternHex,
-		name:          name,
+		pattern:     pattern,
+		segments:    literalSegments(pattern, wildcardPos),
+		wildcardPos: wildcardPos,
+		name:        name,
 	}, nil
 }
 
+// literalSegments splits pattern into its runs of non-wildcard bytes.
+func literalSegments(pattern []byte, wildcardPos []int) []hexSegment {
+	isWildcard := make(map[int]bool, len(wildcardPos))
+	for _, p := range wildcardPos {
+		isWildcard[p] = true
+	}
+
+	var segments []hexSegment
+	start := -1
+
+	for i := 0; i <= len(pattern); i++ {
+		if i < len(pattern) && !isWildcard[i] {
+			if start < 0 {
+				start = i
+			}
+			continue
+		}
+
+		if start >= 0 {
+			segments = append(segments, hexSegment{data: pattern[start:i], offset: start})
+			start = -1
+		}
+	}
+
+	return segments
+}
+
 // hexWildcardMatch reports whether content contains the pattern, allowing any
-// byte at wildcard positions.
+// byte at wildcard positions. The whole pattern, wildcards included, must fit.
 func hexWildcardMatch(content []byte, sig *hexSignatureEntry) bool {
-	type segment struct {
-		data   []byte
-		offset int
-	}
+	first := sig.segments[0]
 
-	var segments []segment
-	segStart := 0
-	inSeg := true
-
-	for i := 0; i < len(sig.pattern); i++ {
-		isWildcard := false
-		for _, wp := range sig.wildcardPos {
-			if i == wp {
-				isWildcard = true
-				break
-			}
-		}
-
-		if isWildcard {
-			if inSeg && i > segStart {
-				segments = append(segments, segment{data: sig.pattern[segStart:i], offset: segStart})
-			}
-
-			inSeg = false
-		} else {
-			if !inSeg {
-				segStart = i
-				inSeg = true
-			}
-		}
-	}
-
-	if inSeg && segStart < len(sig.pattern) {
-		segments = append(segments, segment{data: sig.pattern[segStart:], offset: segStart})
-	}
-
-	if len(segments) == 0 {
-		return true
-	}
-
-	firstSeg := segments[0]
-	startPos := 0
-
-	for {
-		idx := bytes.Index(content[startPos:], firstSeg.data)
+	for from := 0; ; {
+		idx := bytes.Index(content[from:], first.data)
 		if idx < 0 {
 			return false
 		}
 
-		matchStart := startPos + idx
-		fullMatch := true
+		// Segment offsets are relative to the pattern start, so anchor the
+		// whole pattern on where the first segment was found.
+		base := from + idx - first.offset
+		from += idx + 1
 
-		for _, seg := range segments[1:] {
-			expectedPos := matchStart + seg.offset
-			if expectedPos+len(seg.data) > len(content) {
-				fullMatch = false
-				break
-			}
+		if base < 0 || base+len(sig.pattern) > len(content) {
+			continue
+		}
 
-			if !bytes.Equal(content[expectedPos:expectedPos+len(seg.data)], seg.data) {
-				fullMatch = false
+		matched := true
+		for _, seg := range sig.segments[1:] {
+			if !bytes.Equal(content[base+seg.offset:base+seg.offset+len(seg.data)], seg.data) {
+				matched = false
 				break
 			}
 		}
 
-		if fullMatch {
+		if matched {
 			return true
 		}
-
-		startPos = matchStart + 1
 	}
 }
 
@@ -296,37 +279,28 @@ func (s *hexScanner) Count() int {
 	return len(s.signatures)
 }
 
-// Check returns the names of any loaded hex signatures found in content.
+// Check returns the name of the first loaded hex signature found in content.
+// Callers report one detection per file, so scanning stops at the first hit.
 func (s *hexScanner) Check(ctx context.Context, content []byte, filePath string) []string {
-	detectedType := detectMagicType(content)
-	nativeExec := isNativeExecutable(detectedType)
-
-	var matchedSigs []string
-	for _, sig := range s.signatures {
-		select {
-		case <-ctx.Done():
-			return matchedSigs
-		default:
+	for i := range s.signatures {
+		if i%256 == 0 {
+			select {
+			case <-ctx.Done():
+				return nil
+			default:
+			}
 		}
 
-		if nativeExec && !isUnixTargetedSig(sig.name) {
-			log.Debug("Skipping non-Unix HEX signature on native executable",
-				"signature", sig.name,
-				"file", filePath,
-				"detected_type", detectedType)
-			continue
-		}
+		sig := &s.signatures[i]
 
 		if sig.fixed {
 			if bytes.Contains(content, sig.pattern) {
-				matchedSigs = append(matchedSigs, sig.name)
+				return []string{sig.name}
 			}
-		} else if sig.hasWildcards {
-			if hexWildcardMatch(content, &sig) {
-				matchedSigs = append(matchedSigs, sig.name)
-			}
+		} else if hexWildcardMatch(content, sig) {
+			return []string{sig.name}
 		}
 	}
 
-	return matchedSigs
+	return nil
 }

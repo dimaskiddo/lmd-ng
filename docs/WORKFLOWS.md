@@ -91,14 +91,13 @@ sequenceDiagram
 2. **Logger:** `log.InitLogger()` — dual output (stdout + lumberjack file) when `output: "file"`.
 3. **Ensure dirs:** Create `logs/`, `sigs/`, `quarantine/`, `clamav/` (if enabled).
 4. **Build engines:** `buildEngines(cfg)` — always create `LMDSignatureScanner` (loads LMD native: MD5 + SHA256 + HEX, plus RFXN: HDB (MD5 + SHA1 + SHA256 file-hash lookup) + MDB + NDB via `pkg/clamav`). Hash-based sub-scanners (MD5, SHA256, RFXN HDB, RFXN MDB) are always active. Heuristic sub-scanners (HEX, RFXN NDB) are gated by `enabled_heuristics` config. If `clamav_enabled: true`, also create `ClamAVSignatureEngine` (HDB + MDB always active; NDB gated by `enabled_heuristics`).
-5. **Start DBS:** `dbs.NewServer(cfg, engines)` — set `EngineFactory` for hot-reload. `server.Serve(ctx)` enters accept loop.
-6. **SIGHUP goroutine:** `handleConfigReload()` — re-read YAML, swap config atomically. Triggers `EngineFactory` to rebuild engines.
+5. **Start DBS:** `dbs.NewServer(cfg, engines)` — set `EngineFactory` so `update` can reload engines. `server.Serve(ctx)` enters accept loop.
+6. **SIGHUP:** `runWithReload()` — on SIGHUP reload and validate the config; if valid, stop the component and start it again with it, if invalid keep running on the old one.
 
 ### 2. Signature Update (`internal/updater/updater.go`)
 
 **LMD signatures:**
-1. Check internet (`util.HasInternetAccess()` — TCP dial `google.com:443`, 2s timeout)
-2. Fetch remote version from `signature_version_url`
+1. Fetch remote version from `signature_version_url`
 3. Compare with local `<sigs_dir>/maldet.sigs.ver`
 4. If different: download `.tgz` to temp file → extract entries:
    - `maldet.sigs.ver` → `<sigs_dir>/`
@@ -216,25 +215,27 @@ flowchart TD
 6. **Atomic move:** `os.Rename` to quarantine dir (fallback copy+delete for cross-device)
 7. **Lock:** `chmod 0o000`
 8. **Sidecar:** Write `.metadata.json` (permission `0o600`)
-9. **Notify:** `notifier.SendQuarantineNotification()` — Email + Telegram + Discord + Slack (all gated by `enabled` config flags, internet connectivity checked first)
+9. **Notify:** `notifier.SendDetection()` — Email + Telegram + Discord + Slack (all gated by `enabled` config flags). Sent for every detection, also when the file was not quarantined.
 
 ### 6. Scheduled Scans
 
 **UpdateScheduler** (lives with DBS):
 - Cron from `scheduler.update_interval` (default `@daily`)
-- Job: `updater.Update(ctx)` (5min timeout) → on success: `server.ReloadEngines()`
+- Job: `updater.Update(ctx)` (30min timeout) → reload engines only when signatures changed. A source that fails is reported and does not hide another source's update.
 
 **ScanScheduler** (lives with RTP):
 - Cron from `scheduler.scan_interval` (default `@every 4h`)
-- Job: iterate `monitor.paths` → `dbsClient.ScanFile` per path (2hr timeout)
-- Uses same streaming mechanism as real-time monitor
+- Job: walk each of `monitor.paths` with `scanner.ScanTree`, streaming every file to DBS (`concurrency_limit` at a time, 2hr timeout)
+- Detections go through `scanner.Respond`: quarantine when enabled, then notify
+- A run is skipped while the previous one is still going
 
 ### 7. On-Demand Scan (`cmd/lmd-ng/scan.go`)
 
 1. Parse args: `lmd-ng scan <path>`
 2. Try DBS first: `dbsClient.Ping(ctx)` (single check)
-3. If reachable: `dbsClient.ScanFile(path)` for each matched path
-4. If unreachable: fall back to `ScanCoordinator.StartScan(ctx, path, quarantineMgr)` — local scan using engines directly
+3. If reachable: `scanner.ScanTree` walks the path and streams each file via `dbsClient.ScanFile`, `concurrency_limit` at a time
+4. If unreachable: fall back to `ScanCoordinator.StartScan` — local scan using engines directly
+5. Detections in both paths go through `scanner.Respond` (quarantine when enabled, then notify)
 
 ### 8. Upgrade (`cmd/lmd-ng/upgrade.go`, `internal/upgrade/`)
 
@@ -242,14 +243,12 @@ flowchart TD
 2. **Compare:** If same version + same commit → exit (up-to-date). If same version but different commit → upgrade (newer build). `--force` skips comparison entirely.
 3. **Download:** `Upgrader.DownloadRelease(ctx, tag, goos, goarch)` → download zip to temp file → extract lmd-ng binary
 4. **Detect services:** Check if `lmd-ng-dbs` / `lmd-ng-rtp` are installed
-5. **Stop services:** Stop RTP first, then DBS (reverse dependency order)
+5. **Stop services:** Stop RTP first, then DBS (reverse dependency order). Service definitions are kept.
 6. **Wait:** 1 second for services to fully exit
-7. **Uninstall services:** Remove RTP, DBS (reverse dependency order) so definitions match the new binary
-8. **Replace binary:** Platform-specific:
-   - **Unix:** `os.Rename` old → `lmd-ng.old`, then `os.Rename` new → `lmd-ng`, `chmod 0755`. Cross-device fallback: `copyFile`
-   - **Windows:** Copy new binary as `lmd-ng.exe.new`, write `upgrade-finalize.bat` trampoline (waits 2s, moves new over old, starts services, self-deletes)
-9. **Reinstall services:** Reinstall DBS, RTP (dependency order) with explicit config + per-component default log paths baked into service arguments
-10. **Start services:** Start DBS first, then RTP (after 1s delay)
+7. **Replace binary:** Platform-specific:
+   - **Unix:** `os.Rename` old → `lmd-ng.old`, then `os.Rename` new → `lmd-ng`, `chmod 0755`. Cross-device fallback: copy to a staging file, then rename. If any step fails, `lmd-ng.old` is moved back.
+   - **Windows:** Copy new binary as `lmd-ng.exe.new`, write `upgrade-finalize.bat` (absolute paths; retries the move while the old process exits; starts services; self-deletes)
+8. **Start services:** Start DBS first, then RTP (after 1s delay). On Windows the batch file does this after the swap. If the binary replacement failed, the services are started again on the old binary and the command exits non-zero.
 
 ---
 
@@ -259,8 +258,8 @@ Manual quarantine lifecycle via CLI:
 
 1. **List:** `quarantine list` → `qm.List(ctx)` → returns entries (ID, original path, detection, mode, owner, timestamps).
 2. **Add:** `quarantine add <file>` → `qm.Quarantine(ctx, file, ...)` → move + encrypt + capture metadata + lock.
-3. **Restore:** `quarantine restore <id|path>` → `qm.Restore(ctx, qp)` → decrypt → atomic move to original path → restore POSIX attrs → remove quarantine entry.
-4. **Export:** `quarantine restore <id|path> --to <path>` → `qm.ExportTo(ctx, qp, dest)` → decrypt to custom path → write `.original-path.txt` note → **keep** the quarantine entry (evidence preserved).
+3. **Restore:** `quarantine restore <id|path> [--force]` → `qm.Restore(ctx, qp, force)` → refuse symlinked target/parent, or an existing file without `--force` → decrypt per the metadata → write through an exclusive temp file beside the target → rename into place → restore POSIX attrs → remove quarantine entry.
+4. **Export:** `quarantine restore <id|path> --to <path> [--force]` → `qm.ExportTo(ctx, qp, dest, force)` → decrypt to custom path → write `.original-path.txt` note → **keep** the quarantine entry (evidence preserved).
 5. **Remove:** `quarantine remove <id|path> --force` → `qm.Remove(ctx, qp)` → permanently delete the entry and its metadata.
 
 ---
@@ -290,13 +289,13 @@ Manual quarantine lifecycle via CLI:
 |---|---|
 | DBS unreachable from RTP | `WaitForServer` retries 30×2s, blocks startup until DBS online |
 | Service dependency missing (RTP without DBS) | Only enforced in `--service` mode; component logs error and exits non-zero so the service manager marks it failed |
-| Connection dropped mid-scan | Client retry loop: 2 attempts, pool drain and fresh dial on connection errors. File-level errors not retried. Pooled connections health-checked before reuse, idle timeout 4 minutes. |
+| Connection dropped mid-scan | Client retry loop: 2 attempts, pool drain and fresh dial on connection errors (EOF, reset, broken pipe). File-level errors and timeouts are not retried. Connections are persistent: the server serves many requests per connection (5 min idle timeout), the client health-checks pooled ones before reuse (4 min idle timeout). |
 | Lock file event (`.#` files) | Filtered at monitor layer — no stat, no scan. Zero noise |
 | Permission denied during walk | Log at Warn/Debug, `continue` to next file. Never abort scan |
 | Quarantine encryption fails | Log error, file quarantined unencrypted (fallback to `moveFile`). Scan continues |
-| SIGHUP reload fails | Log error, old config remains active. Engines unaffected |
+| SIGHUP reload fails | Config rejected, the running component and its config stay active |
 | Signature download fails | Log error, existing signatures remain. Update skipped |
-| Internet offline (notifications) | `MultiNotifier` checks `HasInternetAccess()` before dispatch. Silently drops if offline |
+| Notification provider unreachable | Each provider has its own timeout and its error is logged; the others still send. Shutdown is never blocked by a hung provider |
 | Symlink in walk path | Resolved via `filepath.EvalSymlinks` on root; symlinks resolved to true target path via recursive Lstat/Readlink chain (depth-gated by `max_symlink_depth`); skipped if depth exceeded or target not regular file |
 | Cross-device quarantine move | Falls back to copy+delete when `os.Rename` returns `EXDEV` |
 | Upgrade download fails | Log error, exit 1. No binary modified |
@@ -307,4 +306,4 @@ Manual quarantine lifecycle via CLI:
 | ClamAV engine creation failure | Logged as warning, ClamAV engine skipped. Scan continues without ClamAV signatures |
 | DBS client creation failure for scan scheduler | `os.Exit(1)` — scan scheduler cannot function without DBS client |
 | All scan engines failing | `ScanDataWithEngines` returns aggregated error via `errors.Join`. Caller receives error and aborts |
-| SIGHUP context cancellation | `handleConfigReload` goroutine returns on `ctx.Done()`, stops listening for SIGHUP |
+| SIGHUP context cancellation | `runWithReload` stops the component and returns on `ctx.Done()` |

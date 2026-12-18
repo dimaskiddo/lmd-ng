@@ -3,11 +3,10 @@ package util
 import (
 	"context"
 	"fmt"
-	"net"
+	"math"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 )
 
 func ParseSizeString(sizeStr string) (int64, error) {
@@ -45,19 +44,11 @@ func ParseSizeString(sizeStr string) (int64, error) {
 		return 0, fmt.Errorf("invalid numeric value in size string %s: %w", sizeStr, err)
 	}
 
-	return value * multiplier, nil
-}
-
-// HasInternetAccess performs a fast TCP dial to a highly available public domain
-// to determine if the system has working DNS resolution and outbound internet access.
-func HasInternetAccess() bool {
-	conn, err := net.DialTimeout("tcp", "google.com:443", 2*time.Second)
-	if err != nil {
-		return false
+	if value < 0 || value > math.MaxInt64/multiplier {
+		return 0, fmt.Errorf("size out of range: %s", sizeStr)
 	}
-	conn.Close()
 
-	return true
+	return value * multiplier, nil
 }
 
 // IsPathExcluded checks if a path falls under any of the given exclude directories.
@@ -80,4 +71,18 @@ func CheckContext(ctx context.Context) error {
 	default:
 		return nil
 	}
+}
+
+// HasPathPrefix reports whether path equals prefix or lies below it. Unlike
+// strings.HasPrefix it respects directory boundaries: /usr/binx is not under
+// /usr/bin.
+func HasPathPrefix(path, prefix string) bool {
+	if prefix == "" {
+		return false
+	}
+
+	sep := string(filepath.Separator)
+	dir := strings.TrimRight(prefix, sep) + sep
+
+	return path == strings.TrimRight(prefix, sep) || strings.HasPrefix(path, dir)
 }

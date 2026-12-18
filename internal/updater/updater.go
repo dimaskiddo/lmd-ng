@@ -2,12 +2,10 @@ package updater
 
 import (
 	"archive/tar"
-	"bufio"
 	"compress/gzip"
 	"context"
-	"crypto/md5"
-	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,65 +23,70 @@ import (
 // Updater handles downloading and applying signature database updates.
 // It supports both LMD native signatures and ClamAV CVD databases.
 type Updater struct {
-	cfg        *config.Config
+	cfg *config.Config
+
+	// httpClient has an overall timeout and serves small requests (versions,
+	// checksums). dlClient serves bulk downloads: only connection setup is
+	// time-limited, and the caller's context bounds the transfer, since a total
+	// timeout would cut off large databases such as main.cvd on slow links.
 	httpClient *http.Client
+	dlClient   *http.Client
 }
 
 // NewUpdater creates and initializes a new Updater.
 func NewUpdater(cfg *config.Config) *Updater {
-	// Configure HTTP client with timeout from config
 	timeout, err := time.ParseDuration(cfg.Updater.RemoteURITimeout)
 	if err != nil || timeout <= 0 {
 		log.Warn("Invalid remote URI timeout in config, using default 30s", "error", err)
 		timeout = 30 * time.Second
 	}
 
-	hc := &http.Client{
-		Timeout: timeout,
-	}
-
 	return &Updater{
 		cfg:        cfg,
-		httpClient: hc,
+		httpClient: &http.Client{Timeout: timeout},
+		dlClient:   util.NewDownloadClient(timeout),
 	}
 }
 
-// Update performs all configured signature updates (LMD and/or ClamAV).
-func (u *Updater) Update(ctx context.Context) error {
-	// Fast internet connectivity check
-	if !util.HasInternetAccess() {
-		log.Warn("No internet connection detected, skipping signature updates")
-		return fmt.Errorf("no internet connection")
-	}
+// updateTimeout bounds one full update run.
+const updateTimeout = 30 * time.Minute
 
-	var updated bool
+// Update performs all configured signature updates (LMD and/or ClamAV). It
+// reports whether any signatures changed, and joins the errors of every
+// source that failed, so one broken source does not hide another's update.
+func (u *Updater) Update(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
+	defer cancel()
 
-	// Update LMD native signatures
+	var changed bool
+	var errs []error
+
 	if u.cfg.Updater.AutoUpdateSignatures {
 		log.Info("Checking for LMD signature updates")
 
 		didUpdate, err := u.updateLMDSignatures(ctx)
 		if err != nil {
 			log.Error("LMD signature update failed", "error", err)
-		} else if didUpdate {
-			updated = true
+			errs = append(errs, fmt.Errorf("LMD signatures: %w", err))
 		}
+
+		changed = changed || didUpdate
 	}
 
-	// Update ClamAV databases if both update and scanner are enabled
 	if u.cfg.Updater.ClamAVUpdateEnabled && u.cfg.Scanner.ClamAVEnabled {
 		log.Info("Checking for ClamAV database updates")
 
 		didUpdate, err := u.updateClamAV(ctx)
 		if err != nil {
 			log.Error("ClamAV database update failed", "error", err)
-		} else if didUpdate {
-			updated = true
+			errs = append(errs, fmt.Errorf("ClamAV databases: %w", err))
 		}
+
+		changed = changed || didUpdate
 	}
 
-	log.Info("Update process completed", "signatures_changed", updated)
-	return nil
+	log.Info("Update process completed", "signatures_changed", changed)
+	return changed, errors.Join(errs...)
 }
 
 // updateLMDSignatures handles downloading, verifying, and extracting new LMD signatures.
@@ -156,7 +159,6 @@ func (u *Updater) updateLMDSignatures(ctx context.Context) (bool, error) {
 // It uses HTTP If-Modified-Since to avoid redundant downloads.
 // Returns true if any database was actually updated.
 func (u *Updater) updateClamAV(ctx context.Context) (bool, error) {
-	// Resolve the ClamAV database directory
 	clamDBPath := u.cfg.Scanner.ClamAVDBPath
 
 	if clamDBPath == "" {
@@ -175,6 +177,7 @@ func (u *Updater) updateClamAV(ctx context.Context) (bool, error) {
 	}
 
 	var anyUpdated bool
+	var errs []error
 
 	// Retrieve dynamic ClamAV version from GitHub API for User-Agent
 	clamAVVersion := u.getClamAVVersion(ctx)
@@ -193,6 +196,7 @@ func (u *Updater) updateClamAV(ctx context.Context) (bool, error) {
 		didUpdate, err := u.downloadClamAVDatabase(ctx, downloadURL, localPath, clamAVVersion)
 		if err != nil {
 			log.Warn("Failed to update ClamAV database, skipping", "database", dbName, "error", err)
+			errs = append(errs, fmt.Errorf("%s: %w", dbName, err))
 			continue
 		}
 
@@ -204,7 +208,7 @@ func (u *Updater) updateClamAV(ctx context.Context) (bool, error) {
 		}
 	}
 
-	return anyUpdated, nil
+	return anyUpdated, errors.Join(errs...)
 }
 
 // downloadClamAVDatabase downloads a single ClamAV database file if it has been
@@ -236,7 +240,7 @@ func (u *Updater) downloadClamAVDatabase(ctx context.Context, url, localPath, cl
 		req.Header.Set("If-Modified-Since", info.ModTime().UTC().Format(http.TimeFormat))
 	}
 
-	resp, err := u.httpClient.Do(req)
+	resp, err := u.dlClient.Do(req)
 	if err != nil {
 		return false, fmt.Errorf("failed to perform HTTP request for %s: %w", url, err)
 	}
@@ -281,17 +285,16 @@ func (u *Updater) downloadClamAVDatabase(ctx context.Context, url, localPath, cl
 		return false, fmt.Errorf("failed to close temp file %s: %w", tmpPath, err)
 	}
 
-	// Atomically replace the old file
-	if err := os.Rename(tmpPath, localPath); err != nil {
-		return false, fmt.Errorf("failed to rename temp file to %s: %w", localPath, err)
+	// Validate before replacing: a 200 response with an HTML error page must
+	// not overwrite a working database.
+	if strings.HasSuffix(localPath, ".cvd") || strings.HasSuffix(localPath, ".cld") {
+		if err := u.verifyCVDStructure(tmpPath); err != nil {
+			return false, fmt.Errorf("downloaded %s is not a valid ClamAV database: %w", url, err)
+		}
 	}
 
-	// Lightweight structural integrity check for CVD databases.
-	if strings.HasSuffix(localPath, ".cvd") {
-		if err := u.verifyCVDStructure(localPath); err != nil {
-			log.Warn("CVD structure check warning (database may be corrupt)",
-				"path", localPath, "error", err)
-		}
+	if err := os.Rename(tmpPath, localPath); err != nil {
+		return false, fmt.Errorf("failed to rename temp file to %s: %w", localPath, err)
 	}
 
 	log.Info("Downloaded ClamAV database", "url", url, "path", localPath)
@@ -358,7 +361,7 @@ func (u *Updater) downloadFile(ctx context.Context, url, outputPath string) erro
 		return fmt.Errorf("failed to create HTTP request for download %s: %w", url, err)
 	}
 
-	resp, err := u.httpClient.Do(req)
+	resp, err := u.dlClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to perform HTTP request for download %s: %w", url, err)
 	}
@@ -372,38 +375,18 @@ func (u *Updater) downloadFile(ctx context.Context, url, outputPath string) erro
 	if err != nil {
 		return fmt.Errorf("failed to create output file %s: %w", outputPath, err)
 	}
-	defer out.Close()
 
 	if _, err := io.Copy(out, resp.Body); err != nil {
+		out.Close()
 		return fmt.Errorf("failed to save downloaded file to %s: %w", outputPath, err)
+	}
+
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("failed to finish writing %s: %w", outputPath, err)
 	}
 
 	log.Info("Downloaded file", "url", url, "path", outputPath)
 	return nil
-}
-
-// downloadText fetches a small remote file and returns its contents as a string.
-func (u *Updater) downloadText(ctx context.Context, url string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return "", fmt.Errorf("failed to create request for %s: %w", url, err)
-	}
-
-	resp, err := u.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("failed to fetch %s: %w", url, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("fetch %s returned status %d", url, resp.StatusCode)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return "", fmt.Errorf("failed to read %s: %w", url, err)
-	}
-	return string(data), nil
 }
 
 // verifySignaturePackChecksum verifies the downloaded pack against the CDN checksum.
@@ -417,7 +400,7 @@ func (u *Updater) verifySignaturePackChecksum(ctx context.Context, packPath stri
 	}
 	log.Debug("Sigpack checksum located", "url", checksumURL, "hash", expected[:min(16, len(expected))]+"...")
 
-	actual, err := computeFileDigest(packPath, len(expected))
+	actual, err := util.FileDigest(packPath, len(expected))
 	if err != nil {
 		return fmt.Errorf("cannot hash signature pack: %w", err)
 	}
@@ -449,11 +432,11 @@ func (u *Updater) fetchSigpackChecksum(ctx context.Context) (url, expected strin
 		if cand == "" {
 			continue
 		}
-		data, err := u.downloadText(ctx, cand)
+		data, err := util.FetchText(ctx, u.httpClient, cand)
 		if err != nil {
 			continue // try next candidate
 		}
-		hex, ok := parseChecksumLine(data, base)
+		hex, ok := util.ChecksumFor(data, base)
 		if !ok {
 			continue
 		}
@@ -465,47 +448,6 @@ func (u *Updater) fetchSigpackChecksum(ctx context.Context) (url, expected strin
 	}
 
 	return "", "", fmt.Errorf("no checksum source available for %s", base)
-}
-
-// parseChecksumLine extracts the lowercase hex digest for a filename from GNU
-// checksum output ("<hex>  <filename>" per line). Returns ok=false when the
-// file is not listed.
-func parseChecksumLine(data, filename string) (string, bool) {
-	scanner := bufio.NewScanner(strings.NewReader(data))
-	for scanner.Scan() {
-		parts := strings.Fields(scanner.Text())
-		if len(parts) >= 2 && strings.TrimSuffix(parts[1], "\t") == filename {
-			return strings.ToLower(parts[0]), true
-		}
-	}
-	return "", false
-}
-
-// computeFileDigest hashes the file with the algorithm implied by expectedLen:
-// 64 → SHA-256, 32 → MD5. Returns the lowercase hex digest.
-func computeFileDigest(path string, expectedLen int) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-
-	switch expectedLen {
-	case 64:
-		h := sha256.New()
-		if _, err := io.Copy(h, f); err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("%x", h.Sum(nil)), nil
-	case 32:
-		h := md5.New()
-		if _, err := io.Copy(h, f); err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("%x", h.Sum(nil)), nil
-	default:
-		return "", fmt.Errorf("unsupported digest length %d", expectedLen)
-	}
 }
 
 // verifyCVDStructure performs a lightweight structural check on a ClamAV CVD
@@ -578,53 +520,73 @@ func (u *Updater) extractTarGz(archivePath, destDir string) error {
 
 		targetPath := filepath.Join(destDir, name)
 
-		switch header.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(targetPath, os.FileMode(header.Mode)); err != nil {
-				return fmt.Errorf("failed to create directory %s: %w", targetPath, err)
-			}
+		// Only regular files are extracted: a link entry could redirect a later
+		// write to an arbitrary path, and the daemon runs as root.
+		if header.Typeflag != tar.TypeReg {
+			log.Debug("Skipping non-regular tar entry", "type", header.Typeflag, "name", header.Name)
+			continue
+		}
 
-		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
-				return fmt.Errorf("failed to create directory for %s: %w", targetPath, err)
-			}
-
-			tmpPath := targetPath + ".tmp"
-			outFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, os.FileMode(header.Mode))
-			if err != nil {
-				return fmt.Errorf("failed to create temp file %s: %w", tmpPath, err)
-			}
-
-			if _, err := io.Copy(outFile, tarReader); err != nil {
-				outFile.Close()
-				os.Remove(tmpPath)
-				return fmt.Errorf("failed to write file content to %s: %w", tmpPath, err)
-			}
-
-			outFile.Sync()
-			outFile.Close()
-
-			if err := os.Rename(tmpPath, targetPath); err != nil {
-				os.Remove(tmpPath)
-				return fmt.Errorf("failed to rename temp file to %s: %w", targetPath, err)
-			}
-
-		case tar.TypeSymlink:
-			if err := os.Symlink(header.Linkname, targetPath); err != nil {
-				return fmt.Errorf("failed to create symlink %s: %w", targetPath, err)
-			}
-
-		case tar.TypeLink:
-			if err := os.Link(filepath.Join(destDir, header.Linkname), targetPath); err != nil {
-				return fmt.Errorf("failed to create hardlink %s: %w", targetPath, err)
-			}
-
-		default:
-			log.Warn("Skipping unknown tar entry type", "type", header.Typeflag, "name", header.Name)
+		if err := writeExtractedFile(targetPath, tarReader); err != nil {
+			return err
 		}
 	}
 
 	log.Info("Extracted archive", "path", archivePath, "destination", destDir)
+	return nil
+}
+
+// maxExtractedFileSize caps a single archive entry so a compression bomb
+// cannot fill the disk.
+const maxExtractedFileSize = 512 << 20
+
+// writeExtractedFile writes r to targetPath through an exclusively created
+// temp file in the same directory, then renames it into place.
+func writeExtractedFile(targetPath string, r io.Reader) error {
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("failed to create directory for %s: %w", targetPath, err)
+	}
+
+	tmp, err := os.CreateTemp(dir, filepath.Base(targetPath)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("failed to create temp file for %s: %w", targetPath, err)
+	}
+
+	tmpPath := tmp.Name()
+	fail := func(err error) error {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+
+	n, err := io.Copy(tmp, io.LimitReader(r, maxExtractedFileSize+1))
+	if err != nil {
+		return fail(fmt.Errorf("failed to write file content to %s: %w", tmpPath, err))
+	}
+
+	if n > maxExtractedFileSize {
+		return fail(fmt.Errorf("archive entry for %s exceeds %d bytes", targetPath, int64(maxExtractedFileSize)))
+	}
+
+	if err := tmp.Chmod(0o644); err != nil {
+		return fail(fmt.Errorf("failed to set permissions on %s: %w", tmpPath, err))
+	}
+
+	if err := tmp.Sync(); err != nil {
+		return fail(fmt.Errorf("failed to sync %s: %w", tmpPath, err))
+	}
+
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("failed to close %s: %w", tmpPath, err)
+	}
+
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("failed to rename temp file to %s: %w", targetPath, err)
+	}
+
 	return nil
 }
 

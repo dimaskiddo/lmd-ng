@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/dimaskiddo/lmd-ng/internal/protocol"
 	"github.com/dimaskiddo/lmd-ng/internal/quarantine"
 	"github.com/dimaskiddo/lmd-ng/internal/updater"
+	"github.com/dimaskiddo/lmd-ng/pkg/clamav"
 )
 
 func statusCmd() *cobra.Command {
@@ -186,14 +186,12 @@ func printVersionInfo(cfg *config.Config) {
 
 		fmt.Printf("    %-16s enabled\n", "ClamAV Engine:")
 
-		for _, dbName := range []string{"main.cvd", "daily.cvd", "bytecode.cvd"} {
-			cvdPath := filepath.Join(clamDBPath, dbName)
-			shortName := strings.TrimSuffix(dbName, ".cvd")
+		for _, dbName := range cfg.Updater.ClamAVDatabases {
+			shortName := strings.TrimSuffix(dbName, filepath.Ext(dbName))
 			shortName = strings.ToUpper(shortName[:1]) + shortName[1:]
 
-			ver := readCVDVersion(cvdPath)
-			if ver != "" {
-				fmt.Printf("      %-9s %s\n", shortName+":", ver)
+			if hdr, err := clamav.ReadCVDHeader(filepath.Join(clamDBPath, dbName)); err == nil {
+				fmt.Printf("      %-9s %d\n", shortName+":", hdr.Version)
 			} else {
 				fmt.Printf("      %-9s not found\n", shortName+":")
 			}
@@ -201,30 +199,6 @@ func printVersionInfo(cfg *config.Config) {
 	} else {
 		fmt.Printf("    %-16s disabled\n", "ClamAV Engine:")
 	}
-}
-
-// readCVDVersion reads the version number from the first 512 bytes of a CVD file.
-func readCVDVersion(cvdPath string) string {
-	f, err := os.Open(cvdPath)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-
-	header := make([]byte, 512)
-	n, err := f.Read(header)
-	if err != nil || n < 10 {
-		return ""
-	}
-
-	// Parse CVD header: ClamAV-VDB:buildtime:version:sigs:flevel:...
-	headerStr := strings.TrimRight(string(header), "\x00 \n\r\t")
-	parts := strings.Split(headerStr, ":")
-	if len(parts) < 4 {
-		return ""
-	}
-
-	return parts[2]
 }
 
 // boolYesNo returns "enabled" or "disabled" based on the boolean value.
@@ -237,8 +211,6 @@ func boolYesNo(b bool) string {
 
 // dbsServerAddress returns the database server address string.
 func dbsServerAddress(cfg *config.Config) string {
-	if cfg.Server.Network == "unix" || cfg.Server.Network == "" {
-		return fmt.Sprintf("unix://%s", cfg.Server.SocketPath)
-	}
-	return fmt.Sprintf("tcp://%s", cfg.Server.Address)
+	network, address := cfg.Server.Endpoint()
+	return fmt.Sprintf("%s://%s", network, address)
 }

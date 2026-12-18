@@ -4,6 +4,8 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"sync"
+	"sync/atomic"
 
 	"gopkg.in/natefinch/lumberjack.v2"
 )
@@ -19,7 +21,17 @@ type Config struct {
 	Compress   bool
 }
 
-var logger *slog.Logger = slog.Default()
+var (
+	logger atomic.Pointer[slog.Logger]
+
+	// mu guards rotator, which is replaced on re-init (config reload).
+	mu      sync.Mutex
+	rotator *lumberjack.Logger
+)
+
+func init() {
+	logger.Store(slog.Default())
+}
 
 // InitLogger initializes the structured logger with rotation, writing to the
 // configured FilePath.
@@ -35,76 +47,56 @@ func InitLoggerWithPath(logFilePath string, cfg *Config) {
 		effectivePath = cfg.FilePath
 	}
 
-	var logWriter io.Writer
+	var logWriter io.Writer = os.Stdout
+	var newRotator *lumberjack.Logger
 
 	if cfg.Output == "file" && effectivePath != "" {
-		lumberjackLogger := &lumberjack.Logger{
+		newRotator = &lumberjack.Logger{
 			Filename:   effectivePath,
 			MaxSize:    cfg.MaxSize,
 			MaxBackups: cfg.MaxBackups,
 			MaxAge:     cfg.MaxAge,
 			Compress:   cfg.Compress,
 		}
-		logWriter = io.MultiWriter(os.Stdout, lumberjackLogger)
-	} else {
-		logWriter = os.Stdout
+		logWriter = io.MultiWriter(os.Stdout, newRotator)
 	}
 
-	var level slog.Level
-	switch cfg.Level {
-	case "debug":
-		level = slog.LevelDebug
-
-	case "info":
-		level = slog.LevelInfo
-
-	case "warn":
-		level = slog.LevelWarn
-
-	case "error":
-		level = slog.LevelError
-
-	default:
+	level := slog.LevelInfo
+	if err := level.UnmarshalText([]byte(cfg.Level)); err != nil {
 		level = slog.LevelInfo
 	}
 
-	handlerOptions := &slog.HandlerOptions{
-		Level: level,
+	l := slog.New(slog.NewTextHandler(logWriter, &slog.HandlerOptions{Level: level}))
+	logger.Store(l)
+	slog.SetDefault(l)
+
+	// Close the previous file handle so repeated re-init does not leak one per reload.
+	mu.Lock()
+	old := rotator
+	rotator = newRotator
+	mu.Unlock()
+
+	if old != nil {
+		old.Close()
 	}
-
-	handler := slog.NewTextHandler(logWriter, handlerOptions)
-	logger = slog.New(handler)
-
-	slog.SetDefault(logger)
-}
-
-// GetLogger returns the initialized slog logger.
-func GetLogger() *slog.Logger {
-	return logger
 }
 
 // Debug logs a debug message.
 func Debug(msg string, args ...any) {
-	logger.Debug(msg, args...)
+	logger.Load().Debug(msg, args...)
 }
 
 // Info logs an info message.
 func Info(msg string, args ...any) {
-	logger.Info(msg, args...)
+	logger.Load().Info(msg, args...)
 }
 
 // Warn logs a warning message.
 func Warn(msg string, args ...any) {
-	logger.Warn(msg, args...)
+	logger.Load().Warn(msg, args...)
 }
 
 // Error logs an error message.
 func Error(msg string, args ...any) {
-	logger.Error(msg, args...)
-}
-
-// Fatal logs a fatal message and exits.
-func Fatal(msg string, args ...any) {
-	logger.Error(msg, args...)
-	os.Exit(1)
+	logger.Load().Error(msg, args...)
 }

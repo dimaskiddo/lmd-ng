@@ -1,6 +1,7 @@
 package quarantine
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -13,9 +14,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
-	"syscall"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
@@ -24,18 +27,39 @@ import (
 
 const (
 	filePerm = 0o000 // Read/write/execute denied for all
+
+	quarantinedSuffix = ".quarantined"
+	metadataSuffix    = ".metadata.json"
+
+	// gcmTagSize is the AES-GCM authentication tag appended to every ciphertext.
+	gcmTagSize = 16
+
+	// maxBaseNameLen keeps "<base>.<32 hex>.quarantined.metadata.json" within the
+	// 255-byte filename limit.
+	maxBaseNameLen = 255 - 1 - 32 - len(quarantinedSuffix) - len(metadataSuffix)
 )
 
-// ErrFileTooLarge is returned when a file exceeds the quarantine max_file_size.
-var ErrFileTooLarge = errors.New("file exceeds quarantine max_file_size")
+var (
+	// ErrFileTooLarge is returned when a file exceeds the quarantine max_file_size.
+	ErrFileTooLarge = errors.New("file exceeds quarantine max_file_size")
 
-// IsQuarantineArtifact returns true if the path belongs to a quarantine temp file
-// or metadata sidecar that should be ignored by the file system monitor.
-func IsQuarantineArtifact(path string) bool {
-	return strings.HasSuffix(path, ".enc.tmp") ||
-		strings.HasSuffix(path, ".dec.tmp") ||
-		strings.HasSuffix(path, ".quarantined") ||
-		strings.HasSuffix(path, ".metadata.json")
+	// ErrTargetExists is returned when a restore would overwrite an existing file.
+	ErrTargetExists = errors.New("restore target already exists (use --force to overwrite)")
+
+	// ErrUnsafeTarget is returned when a restore target is, or sits below, a symlink.
+	ErrUnsafeTarget = errors.New("refusing to restore through a symlink")
+)
+
+// IsQuarantineArtifact reports whether path lies inside the quarantine
+// directory, so the file system monitor ignores quarantine's own writes.
+// Matching by location, not by name, keeps attacker-named files scannable.
+func IsQuarantineArtifact(path, quarantineDir string) bool {
+	if quarantineDir == "" {
+		return false
+	}
+
+	dir := filepath.Clean(quarantineDir) + string(filepath.Separator)
+	return strings.HasPrefix(filepath.Clean(path), dir)
 }
 
 // Metadata stores information about a quarantined file, including the POSIX
@@ -61,6 +85,10 @@ type Metadata struct {
 	Nonce         []byte `json:"nonce,omitempty"`
 }
 
+func (m *Metadata) encrypted() bool {
+	return len(m.EncryptionKey) > 0 && len(m.Nonce) > 0
+}
+
 // ListEntry is a summary of a single quarantined file returned by List.
 type ListEntry struct {
 	ID              string
@@ -79,7 +107,7 @@ type ListEntry struct {
 // Manager defines the interface for quarantine operations.
 type Manager interface {
 	Quarantine(ctx context.Context, filePath string, detectionInfo string, detectionEngine string) (string, error)
-	Restore(ctx context.Context, quarantinePath string) (string, error)
+	Restore(ctx context.Context, quarantinePath string, force bool) (string, error)
 	List(ctx context.Context) ([]ListEntry, error)
 	ResolveByID(id string) (string, error)
 	Remove(ctx context.Context, quarantinePath string) error
@@ -88,6 +116,8 @@ type Manager interface {
 // QuarantineManager implements the Manager interface.
 type QuarantineManager struct {
 	cfg *config.QuarantineConfig
+
+	warnKeyOnce sync.Once
 }
 
 // NewQuarantineManager creates a new QuarantineManager.
@@ -101,39 +131,55 @@ func (qm *QuarantineManager) maxFileSize() (int64, error) {
 	if sizeStr == "" || sizeStr == "0" {
 		sizeStr = "20M"
 	}
-	return util.ParseSizeString(sizeStr)
+
+	max, err := util.ParseSizeString(sizeStr)
+	if err != nil {
+		return 0, fmt.Errorf("invalid quarantine max_file_size: %w", err)
+	}
+
+	return max, nil
 }
 
 // Quarantine moves a file to quarantine, captures its full POSIX metadata,
-// sets restrictive permissions, and optionally encrypts it.
+// sets restrictive permissions, and optionally encrypts it. Symlinks are
+// resolved so the real file is quarantined, not just the link.
 func (qm *QuarantineManager) Quarantine(ctx context.Context, filePath string, detectionInfo string, detectionEngine string) (string, error) {
 	if err := os.MkdirAll(qm.cfg.Path, 0o700); err != nil {
 		return "", fmt.Errorf("failed to create quarantine directory %s: %w", qm.cfg.Path, err)
 	}
 
-	// Ensure filePath is absolute so metadata remains valid regardless of CWD
-	absFilePath, err := filepath.Abs(filePath)
+	// Tightens a directory created world-readable by an older version.
+	if err := os.Chmod(qm.cfg.Path, 0o700); err != nil {
+		log.Debug("Failed to restrict quarantine directory permissions", "path", qm.cfg.Path, "error", err)
+	}
+
+	maxSize, err := qm.maxFileSize()
 	if err != nil {
-		log.Warn("Failed to resolve absolute path for quarantine metadata, using raw path", "file", filePath, "error", err)
-		absFilePath = filePath
+		return "", err
 	}
 
-	// Capture file attributes BEFORE moving (Lstat to avoid following symlinks).
-	info, err := os.Lstat(filePath)
+	resolved, err := util.ResolveSymlink(filePath, 0)
 	if err != nil {
-		return "", fmt.Errorf("failed to stat file %s before quarantine: %w", filePath, err)
+		return "", fmt.Errorf("failed to resolve %s before quarantine: %w", filePath, err)
 	}
 
-	if max, err := qm.maxFileSize(); err != nil {
-		return "", fmt.Errorf("invalid quarantine max_file_size: %w", err)
-	} else if info.Size() > max {
-		return "", fmt.Errorf("file %s is %d bytes, exceeds quarantine max_file_size (%d): %w", filePath, info.Size(), max, ErrFileTooLarge)
+	// The handle, not the path, is what gets size-checked, read and compared,
+	// so a swap after this point cannot redirect the copy.
+	src, info, err := util.OpenRegular(resolved)
+	if err != nil {
+		return "", fmt.Errorf("failed to open %s for quarantine: %w", resolved, err)
+	}
+	defer src.Close()
+
+	if info.Size() > maxSize {
+		return "", fmt.Errorf("file %s is %d bytes, exceeds quarantine max_file_size (%d): %w", resolved, info.Size(), maxSize, ErrFileTooLarge)
 	}
 
+	originalPath := canonicalPath(resolved)
 	uid, gid, username, groupName := captureOwnership(info)
 
 	metadata := Metadata{
-		OriginalPath:    absFilePath,
+		OriginalPath:    originalPath,
 		DetectionInfo:   detectionInfo,
 		DetectionEngine: detectionEngine,
 		FileMode:        uint32(info.Mode()),
@@ -147,333 +193,220 @@ func (qm *QuarantineManager) Quarantine(ctx context.Context, filePath string, de
 		QuarantinedAt:   time.Now(),
 	}
 
-	// Generate unique quarantine filename
-	uniqueIDBytes := make([]byte, 16)
-	if _, err := rand.Read(uniqueIDBytes); err != nil {
+	idBytes := make([]byte, 16)
+	if _, err := rand.Read(idBytes); err != nil {
 		return "", fmt.Errorf("failed to generate unique quarantine ID: %w", err)
 	}
 
-	uniqueID := hex.EncodeToString(uniqueIDBytes)
-	quarantineFileName := fmt.Sprintf("%s.%s.quarantined", filepath.Base(filePath), uniqueID)
-	quarantinePath := filepath.Join(qm.cfg.Path, quarantineFileName)
-	finalQuarantinePath := quarantinePath
+	quarantinePath := filepath.Join(qm.cfg.Path, fmt.Sprintf("%s.%s%s",
+		truncateName(filepath.Base(originalPath), maxBaseNameLen), hex.EncodeToString(idBytes), quarantinedSuffix))
+	metadata.QuarantinePath = quarantinePath
 
-	if qm.cfg.EnableEncryption {
-		if qm.cfg.EncryptionKey == "" {
-			return "", fmt.Errorf("quarantine encryption is enabled but encryption_key is empty in config")
-		}
-		masterKey := deriveMasterKey(qm.cfg.EncryptionKey)
-		fileKey := make([]byte, 32)
-		if _, err := rand.Read(fileKey); err != nil {
-			return "", fmt.Errorf("failed to generate file encryption key: %w", err)
-		}
-
-		encryptedFilePath, nonce, err := qm.encryptFile(filePath, fileKey)
-		if err != nil {
-			log.Error("Failed to encrypt file, quarantining unencrypted", "file", filePath, "error", err)
-
-			if moveErr := moveFile(filePath, quarantinePath); moveErr != nil {
-				return "", fmt.Errorf("failed to move file to quarantine after encryption failure: %w", moveErr)
-			}
-
-			metadata.QuarantinePath = quarantinePath
-		} else {
-			if err := moveFile(encryptedFilePath, quarantinePath); err != nil {
-				return "", fmt.Errorf("failed to move encrypted file to quarantine: %w", err)
-			}
-
-			encryptedFileKey, err := qm.encryptKeyWithMaster(fileKey, masterKey)
-			if err != nil {
-				if removeErr := os.Remove(quarantinePath); removeErr != nil {
-					log.Debug("Failed to remove quarantine file during key encrypt error cleanup", "file", quarantinePath, "error", removeErr)
-				}
-				return "", fmt.Errorf("failed to encrypt file key with master key: %w", err)
-			}
-
-			metadata.EncryptionKey = encryptedFileKey
-			metadata.Nonce = nonce
-			metadata.QuarantinePath = quarantinePath
-		}
-	} else {
-		if err := moveFile(filePath, quarantinePath); err != nil {
-			return "", fmt.Errorf("failed to move file %s to quarantine: %w", filePath, err)
-		}
-
-		metadata.QuarantinePath = quarantinePath
-	}
-
-	// Lock down the quarantined file
-	if err := os.Chmod(finalQuarantinePath, filePerm); err != nil {
-		log.Warn("Failed to set restrictive permissions on quarantined file", "file", finalQuarantinePath, "error", err)
-	}
-
-	// Write metadata sidecar
-	metadataFilePath := finalQuarantinePath + ".metadata.json"
-	metadataBytes, err := json.MarshalIndent(metadata, "", "  ")
-
+	stagedPath, err := qm.stage(src, maxSize, &metadata)
 	if err != nil {
-		if removeErr := os.Remove(finalQuarantinePath); removeErr != nil {
-			log.Debug("Failed to remove quarantine file during metadata marshal error cleanup", "file", finalQuarantinePath, "error", removeErr)
-		}
+		return "", err
+	}
+
+	if err := os.Rename(stagedPath, quarantinePath); err != nil {
+		os.Remove(stagedPath)
+		return "", fmt.Errorf("failed to place quarantined file: %w", err)
+	}
+
+	metadataPath := quarantinePath + metadataSuffix
+	rollback := func() {
+		os.Remove(quarantinePath)
+		os.Remove(metadataPath)
+	}
+
+	metadataBytes, err := json.MarshalIndent(metadata, "", "  ")
+	if err != nil {
+		rollback()
 		return "", fmt.Errorf("failed to marshal quarantine metadata: %w", err)
 	}
 
-	if err := os.WriteFile(metadataFilePath, metadataBytes, 0o600); err != nil {
-		if removeErr := os.Remove(finalQuarantinePath); removeErr != nil {
-			log.Debug("Failed to remove quarantine file during metadata write error cleanup", "file", finalQuarantinePath, "error", removeErr)
-		}
-		if removeErr := os.Remove(metadataFilePath); removeErr != nil {
-			log.Debug("Failed to remove metadata file during write error cleanup", "file", metadataFilePath, "error", removeErr)
-		}
+	if err := writeFileAtomic(metadataPath, metadataBytes, 0o600); err != nil {
+		rollback()
 		return "", fmt.Errorf("failed to write quarantine metadata file: %w", err)
 	}
 
+	if err := os.Chmod(quarantinePath, filePerm); err != nil {
+		log.Warn("Failed to set restrictive permissions on quarantined file", "file", quarantinePath, "error", err)
+	}
+
+	// The original goes last: every earlier failure leaves it untouched.
+	if err := removeIfSame(resolved, info); err != nil {
+		rollback()
+		return "", err
+	}
+
 	log.Info("File quarantined",
-		"original_path", absFilePath,
-		"quarantine_path", finalQuarantinePath,
+		"original_path", originalPath,
+		"quarantine_path", quarantinePath,
 		"detection_info", detectionInfo,
 		"detection_engine", detectionEngine,
 		"mode", metadata.FileModeStr,
 		"owner", fmt.Sprintf("%s(%d):%s(%d)", username, uid, groupName, gid),
-		"encrypted", qm.cfg.EnableEncryption)
+		"encrypted", metadata.encrypted())
 
-	return finalQuarantinePath, nil
+	return quarantinePath, nil
 }
 
-// Restore moves a quarantined file back to its original path, decrypting if
-// necessary and restoring POSIX attributes.
-func (qm *QuarantineManager) Restore(ctx context.Context, quarantinePath string) (string, error) {
-	metadataFilePath := quarantinePath + ".metadata.json"
-
-	f, err := os.Open(metadataFilePath)
-	if os.IsNotExist(err) {
-		return "", fmt.Errorf("quarantine metadata file not found for %s: %w", quarantinePath, err)
-	}
+// stage writes src (encrypted when configured) to a fresh file inside the
+// quarantine directory and returns its path. O_EXCL creation in the 0700
+// directory means no planted symlink can be followed.
+func (qm *QuarantineManager) stage(src io.Reader, maxSize int64, metadata *Metadata) (string, error) {
+	tmp, err := os.CreateTemp(qm.cfg.Path, "q-*.tmp")
 	if err != nil {
-		return "", fmt.Errorf("failed to open quarantine metadata file %s: %w", metadataFilePath, err)
-	}
-	defer f.Close()
-
-	var metadata Metadata
-	if err := json.NewDecoder(f).Decode(&metadata); err != nil {
-		return "", fmt.Errorf("failed to decode quarantine metadata: %w", err)
+		return "", fmt.Errorf("failed to create quarantine staging file: %w", err)
 	}
 
-	// Temporarily grant owner-read to open the locked file
-	if err := os.Chmod(quarantinePath, 0o400); err != nil {
-		return "", fmt.Errorf("failed to grant read permission on quarantined file before restore: %w", err)
+	tmpPath := tmp.Name()
+	fail := func(err error) (string, error) {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return "", err
 	}
 
-	lockDown := func() {
-		if chmodErr := os.Chmod(quarantinePath, filePerm); chmodErr != nil {
-			log.Warn("Failed to re-lock quarantined file after restore error", "file", quarantinePath, "error", chmodErr)
-		}
-	}
+	limited := io.LimitReader(src, maxSize+1)
 
-	fileToRestorePath := quarantinePath
-
-	if max, err := qm.maxFileSize(); err != nil {
-		lockDown()
-		return "", fmt.Errorf("invalid quarantine max_file_size: %w", err)
-	} else if info, statErr := os.Stat(quarantinePath); statErr != nil {
-		lockDown()
-		return "", fmt.Errorf("failed to stat quarantined file %s: %w", quarantinePath, statErr)
-	} else if info.Size() > max {
-		lockDown()
-		return "", fmt.Errorf("quarantined file %s is %d bytes, exceeds quarantine max_file_size (%d): %w", quarantinePath, info.Size(), max, ErrFileTooLarge)
-	}
-
-	// Ensure the parent directory of the original path exists.
-	if err := os.MkdirAll(filepath.Dir(metadata.OriginalPath), 0o755); err != nil {
-		lockDown()
-		return "", fmt.Errorf("failed to recreate parent directory for %s: %w", metadata.OriginalPath, err)
-	}
-
-	if qm.cfg.EnableEncryption && len(metadata.EncryptionKey) > 0 && len(metadata.Nonce) > 0 {
+	if qm.cfg.EnableEncryption {
 		if qm.cfg.EncryptionKey == "" {
-			lockDown()
-			return "", fmt.Errorf("quarantine encryption is enabled but encryption_key is empty in config")
+			return fail(errors.New("quarantine encryption is enabled but encryption_key is empty in config"))
 		}
 
-		masterKey := deriveMasterKey(qm.cfg.EncryptionKey)
-		fileKey, err := qm.decryptKeyWithMaster(metadata.EncryptionKey, masterKey)
+		if qm.cfg.EncryptionKey == config.DefaultEncryptionKey {
+			qm.warnKeyOnce.Do(func() {
+				log.Warn("Quarantine encryption_key is the shipped default; set a private key")
+			})
+		}
 
+		plaintext, err := io.ReadAll(limited)
 		if err != nil {
-			lockDown()
-			return "", fmt.Errorf("failed to decrypt file encryption key: %w", err)
+			return fail(fmt.Errorf("failed to read file for quarantine: %w", err))
 		}
 
-		// Decrypt into a temp file in the destination directory, then atomically
-		// move it over the original path.
-		decryptedTempPath := filepath.Join(filepath.Dir(metadata.OriginalPath), filepath.Base(quarantinePath)+".dec.tmp")
-		if err := qm.decryptFile(quarantinePath, decryptedTempPath, fileKey, metadata.Nonce); err != nil {
-			lockDown()
-			os.Remove(decryptedTempPath)
-			return "", fmt.Errorf("failed to decrypt quarantined file: %w", err)
+		if int64(len(plaintext)) > maxSize {
+			return fail(fmt.Errorf("file grew beyond quarantine max_file_size (%d): %w", maxSize, ErrFileTooLarge))
 		}
 
-		fileToRestorePath = decryptedTempPath
-	}
+		sealed, wrappedKey, nonce, sealErr := sealWithFreshKey(plaintext, deriveMasterKey(qm.cfg.EncryptionKey))
+		if sealErr != nil {
+			log.Error("Failed to encrypt file, quarantining unencrypted", "error", sealErr)
+			sealed = plaintext
+		} else {
+			metadata.EncryptionKey = wrappedKey
+			metadata.Nonce = nonce
+		}
 
-	// Move to the original path.
-	if err := moveFile(fileToRestorePath, metadata.OriginalPath); err != nil {
-		lockDown()
-		return "", fmt.Errorf("failed to move file to original path %s: %w", metadata.OriginalPath, err)
-	}
+		if _, err := tmp.Write(sealed); err != nil {
+			return fail(fmt.Errorf("failed to write quarantined data: %w", err))
+		}
+	} else {
+		n, err := io.Copy(tmp, limited)
+		if err != nil {
+			return fail(fmt.Errorf("failed to copy file into quarantine: %w", err))
+		}
 
-	restoreMode := os.FileMode(metadata.FileMode)
-	if restoreMode == 0 {
-		restoreMode = 0o644
-	}
-
-	if err := os.Chmod(metadata.OriginalPath, restoreMode); err != nil {
-		log.Warn("Failed to restore file mode", "file", metadata.OriginalPath, "mode", restoreMode, "error", err)
-	}
-
-	if metadata.UID != 0 || metadata.GID != 0 {
-		if err := applyOwnership(metadata.OriginalPath, metadata.UID, metadata.GID); err != nil {
-			log.Warn("Failed to restore file ownership (requires root) — skipping",
-				"file", metadata.OriginalPath,
-				"uid", metadata.UID,
-				"gid", metadata.GID,
-				"error", err)
+		if n > maxSize {
+			return fail(fmt.Errorf("file grew beyond quarantine max_file_size (%d): %w", maxSize, ErrFileTooLarge))
 		}
 	}
 
-	if !metadata.ModTime.IsZero() {
-		if err := os.Chtimes(metadata.OriginalPath, time.Now(), metadata.ModTime); err != nil {
-			log.Warn("Failed to restore file modification time", "file", metadata.OriginalPath, "error", err)
-		}
+	// A Sync or Close failure here means the data may not be on disk, and the
+	// original is about to be deleted.
+	if err := tmp.Sync(); err != nil {
+		return fail(fmt.Errorf("failed to sync quarantined data: %w", err))
 	}
 
-	log.Info("File restored",
-		"quarantine_path", quarantinePath,
-		"original_path", metadata.OriginalPath,
-		"mode_restored", restoreMode.String())
-
-	// Clean up quarantine artefacts
-	if err := os.Remove(quarantinePath); err != nil && !os.IsNotExist(err) {
-		log.Warn("Failed to remove quarantined file after restoration", "file", quarantinePath, "error", err)
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return "", fmt.Errorf("failed to close quarantined data: %w", err)
 	}
 
-	if err := os.Remove(metadataFilePath); err != nil && !os.IsNotExist(err) {
-		log.Warn("Failed to remove metadata file after restoration", "file", metadataFilePath, "error", err)
-	}
-
-	return metadata.OriginalPath, nil
+	return tmpPath, nil
 }
 
-// readMetadata loads the quarantine metadata sidecar for the given quarantine file.
-func readMetadata(quarantinePath string) (Metadata, error) {
-	metadataFilePath := quarantinePath + ".metadata.json"
-	f, err := os.Open(metadataFilePath)
-	if os.IsNotExist(err) {
-		return Metadata{}, fmt.Errorf("quarantine metadata file not found for %s: %w", quarantinePath, err)
+// removeIfSame deletes path only if it is still the file that was quarantined.
+func removeIfSame(path string, quarantined os.FileInfo) error {
+	current, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
 	if err != nil {
-		return Metadata{}, fmt.Errorf("failed to open quarantine metadata file %s: %w", metadataFilePath, err)
-	}
-	defer f.Close()
-
-	var metadata Metadata
-	if err := json.NewDecoder(f).Decode(&metadata); err != nil {
-		return Metadata{}, fmt.Errorf("failed to decode quarantine metadata: %w", err)
+		return fmt.Errorf("failed to stat original %s after quarantine copy: %w", path, err)
 	}
 
-	return metadata, nil
+	if !os.SameFile(quarantined, current) {
+		return fmt.Errorf("original %s changed during quarantine, leaving it in place", path)
+	}
+
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to remove original %s after quarantine copy: %w", path, err)
+	}
+
+	return nil
 }
 
-// ExportTo restores the quarantined file to destPath without removing it from
-// quarantine: the sample is made available for analysis while the original entry
-// (and its metadata) are preserved as evidence. The original path is preserved
-// by writing a .original-path.txt note beside the exported file.
-func (qm *QuarantineManager) ExportTo(ctx context.Context, quarantinePath, destPath string) (string, error) {
+// Restore puts a quarantined file back at its original path, decrypting if
+// necessary and restoring POSIX attributes. Without force it refuses to
+// overwrite an existing file; it never writes through a symlink.
+func (qm *QuarantineManager) Restore(ctx context.Context, quarantinePath string, force bool) (string, error) {
 	metadata, err := readMetadata(quarantinePath)
 	if err != nil {
 		return "", err
 	}
 
-	// Temporarily grant owner-read to open the locked file.
-	if err := os.Chmod(quarantinePath, 0o400); err != nil {
-		return "", fmt.Errorf("failed to grant read permission on quarantined file before export: %w", err)
-	}
-	lockDown := func() {
-		if chmodErr := os.Chmod(quarantinePath, filePerm); chmodErr != nil {
-			log.Warn("Failed to re-lock quarantined file after export error", "file", quarantinePath, "error", chmodErr)
-		}
+	if err := checkRestoreTarget(metadata.OriginalPath, force); err != nil {
+		return "", err
 	}
 
-	if max, err := qm.maxFileSize(); err != nil {
-		lockDown()
-		return "", fmt.Errorf("invalid quarantine max_file_size: %w", err)
-	} else if info, statErr := os.Stat(quarantinePath); statErr != nil {
-		lockDown()
-		return "", fmt.Errorf("failed to stat quarantined file %s: %w", quarantinePath, statErr)
-	} else if info.Size() > max {
-		lockDown()
-		return "", fmt.Errorf("quarantined file %s is %d bytes, exceeds quarantine max_file_size (%d): %w", quarantinePath, info.Size(), max, ErrFileTooLarge)
+	if err := qm.extract(quarantinePath, &metadata, metadata.OriginalPath, force); err != nil {
+		return "", err
 	}
 
-	// Ensure the destination parent directory exists.
+	log.Info("File restored",
+		"quarantine_path", quarantinePath,
+		"original_path", metadata.OriginalPath)
+
+	if err := os.Remove(quarantinePath); err != nil && !os.IsNotExist(err) {
+		log.Warn("Failed to remove quarantined file after restoration", "file", quarantinePath, "error", err)
+	}
+
+	if err := os.Remove(quarantinePath + metadataSuffix); err != nil && !os.IsNotExist(err) {
+		log.Warn("Failed to remove metadata file after restoration", "file", quarantinePath+metadataSuffix, "error", err)
+	}
+
+	return metadata.OriginalPath, nil
+}
+
+// ExportTo writes the quarantined file to destPath without removing it from
+// quarantine: the sample is made available for analysis while the original entry
+// (and its metadata) are preserved as evidence. The original path is preserved
+// by writing a .original-path.txt note beside the exported file.
+func (qm *QuarantineManager) ExportTo(ctx context.Context, quarantinePath, destPath string, force bool) (string, error) {
+	metadata, err := readMetadata(quarantinePath)
+	if err != nil {
+		return "", err
+	}
+
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
-		lockDown()
 		return "", fmt.Errorf("failed to create destination directory for %s: %w", destPath, err)
 	}
 
-	// Decrypt into the destination path (non-destructive to the quarantine entry).
-	if qm.cfg.EnableEncryption && len(metadata.EncryptionKey) > 0 && len(metadata.Nonce) > 0 {
-		if qm.cfg.EncryptionKey == "" {
-			lockDown()
-			return "", fmt.Errorf("quarantine encryption is enabled but encryption_key is empty in config")
-		}
-
-		masterKey := deriveMasterKey(qm.cfg.EncryptionKey)
-		fileKey, err := qm.decryptKeyWithMaster(metadata.EncryptionKey, masterKey)
-		if err != nil {
-			lockDown()
-			return "", fmt.Errorf("failed to decrypt file encryption key: %w", err)
-		}
-
-		if err := qm.decryptFile(quarantinePath, destPath, fileKey, metadata.Nonce); err != nil {
-			lockDown()
-			os.Remove(destPath)
-			return "", fmt.Errorf("failed to decrypt quarantined file: %w", err)
-		}
-	} else {
-		// Unencrypted: copy the quarantine file to the destination, leaving it intact.
-		if err := copyFile(quarantinePath, destPath); err != nil {
-			lockDown()
-			return "", fmt.Errorf("failed to copy quarantined file: %w", err)
-		}
+	if err := checkTarget(destPath, force); err != nil {
+		return "", err
 	}
 
-	// Restore POSIX attributes on the exported file.
-	restoreMode := os.FileMode(metadata.FileMode)
-	if restoreMode == 0 {
-		restoreMode = 0o644
-	}
-	if err := os.Chmod(destPath, restoreMode); err != nil {
-		log.Warn("Failed to restore file mode", "file", destPath, "mode", restoreMode, "error", err)
-	}
-	if metadata.UID != 0 || metadata.GID != 0 {
-		if err := applyOwnership(destPath, metadata.UID, metadata.GID); err != nil {
-			log.Warn("Failed to restore file ownership (requires root) — skipping",
-				"file", destPath, "uid", metadata.UID, "gid", metadata.GID, "error", err)
-		}
-	}
-	if !metadata.ModTime.IsZero() {
-		if err := os.Chtimes(destPath, time.Now(), metadata.ModTime); err != nil {
-			log.Warn("Failed to restore file modification time", "file", destPath, "error", err)
-		}
+	if err := qm.extract(quarantinePath, &metadata, destPath, force); err != nil {
+		return "", err
 	}
 
-	// Preserve the original path as a durable note beside the exported file.
-	if err := os.WriteFile(destPath+".original-path.txt", []byte(metadata.OriginalPath+"\n"), 0o600); err != nil {
-		log.Warn("Failed to write original-path note", "file", destPath+".original-path.txt", "error", err)
+	notePath := destPath + ".original-path.txt"
+	if err := checkTarget(notePath, true); err != nil {
+		log.Warn("Skipping original-path note", "file", notePath, "error", err)
+	} else if err := os.WriteFile(notePath, []byte(metadata.OriginalPath+"\n"), 0o600); err != nil {
+		log.Warn("Failed to write original-path note", "file", notePath, "error", err)
 	}
-
-	// Re-lock the quarantined file; the export keeps it in quarantine.
-	lockDown()
 
 	log.Info("File exported for analysis",
 		"quarantine_path", quarantinePath,
@@ -481,6 +414,258 @@ func (qm *QuarantineManager) ExportTo(ctx context.Context, quarantinePath, destP
 		"original_path", metadata.OriginalPath)
 
 	return destPath, nil
+}
+
+// extract writes the plaintext of a quarantined file to dest through a temp
+// file created beside it, then renames it into place. The temp file is
+// created exclusively, so nothing planted at dest or the temp name is followed.
+func (qm *QuarantineManager) extract(quarantinePath string, metadata *Metadata, dest string, force bool) error {
+	maxSize, err := qm.maxFileSize()
+	if err != nil {
+		return err
+	}
+
+	// The file is locked down (mode 000) at rest.
+	if err := os.Chmod(quarantinePath, 0o400); err != nil {
+		return fmt.Errorf("failed to grant read permission on quarantined file: %w", err)
+	}
+	defer func() {
+		if chmodErr := os.Chmod(quarantinePath, filePerm); chmodErr != nil {
+			log.Warn("Failed to re-lock quarantined file", "file", quarantinePath, "error", chmodErr)
+		}
+	}()
+
+	src, err := os.Open(quarantinePath)
+	if err != nil {
+		return fmt.Errorf("failed to open quarantined file %s: %w", quarantinePath, err)
+	}
+	defer src.Close()
+
+	info, err := src.Stat()
+	if err != nil {
+		return fmt.Errorf("failed to stat quarantined file %s: %w", quarantinePath, err)
+	}
+
+	if info.Size() > maxSize+gcmTagSize {
+		return fmt.Errorf("quarantined file %s is %d bytes, exceeds quarantine max_file_size (%d): %w", quarantinePath, info.Size(), maxSize, ErrFileTooLarge)
+	}
+
+	// Decryption follows what the metadata says, not the current config: turning
+	// encryption off must not turn existing ciphertext into "restored" garbage.
+	var plain io.Reader = src
+	if metadata.encrypted() {
+		if qm.cfg.EncryptionKey == "" {
+			return errors.New("quarantined file is encrypted but encryption_key is empty in config")
+		}
+
+		ciphertext, err := io.ReadAll(io.LimitReader(src, maxSize+gcmTagSize+1))
+		if err != nil {
+			return fmt.Errorf("failed to read ciphertext: %w", err)
+		}
+
+		opened, err := openWithWrappedKey(ciphertext, metadata.EncryptionKey, metadata.Nonce, deriveMasterKey(qm.cfg.EncryptionKey))
+		if err != nil {
+			return fmt.Errorf("failed to decrypt quarantined file: %w", err)
+		}
+
+		plain = bytes.NewReader(opened)
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(dest), ".lmd-restore-*.tmp")
+	if err != nil {
+		return fmt.Errorf("failed to create temp file beside %s: %w", dest, err)
+	}
+
+	tmpPath := tmp.Name()
+	fail := func(err error) error {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+
+	if _, err := io.Copy(tmp, plain); err != nil {
+		return fail(fmt.Errorf("failed to write restored data: %w", err))
+	}
+
+	applyFileAttrs(tmp, metadata)
+
+	if err := tmp.Sync(); err != nil {
+		return fail(fmt.Errorf("failed to sync restored data: %w", err))
+	}
+
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("failed to close restored file: %w", err)
+	}
+
+	// Check-then-rename is racy only against a local attacker who can already
+	// write in dest's directory; os.Link would be no-clobber but not portable.
+	if err := checkTarget(dest, force); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+
+	if err := os.Rename(tmpPath, dest); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("failed to move restored file to %s: %w", dest, err)
+	}
+
+	return nil
+}
+
+// checkRestoreTarget validates the original path of a restore: its parent must
+// not have become a symlink since the file was quarantined (the stored path is
+// symlink-free), and the target itself must be safe to replace.
+func checkRestoreTarget(dest string, force bool) error {
+	parent := filepath.Dir(dest)
+
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return fmt.Errorf("failed to recreate parent directory for %s: %w", dest, err)
+	}
+
+	real, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		return fmt.Errorf("failed to resolve parent directory of %s: %w", dest, err)
+	}
+
+	if !samePath(real, filepath.Clean(parent)) {
+		return fmt.Errorf("%w: %s resolves to %s", ErrUnsafeTarget, parent, real)
+	}
+
+	return checkTarget(dest, force)
+}
+
+// checkTarget rejects symlinks and directories at dest, and existing files unless force.
+func checkTarget(dest string, force bool) error {
+	info, err := os.Lstat(dest)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+
+	case err != nil:
+		return fmt.Errorf("failed to stat %s: %w", dest, err)
+
+	case info.Mode()&os.ModeSymlink != 0:
+		return fmt.Errorf("%w: %s", ErrUnsafeTarget, dest)
+
+	case info.IsDir():
+		return fmt.Errorf("restore target %s is a directory", dest)
+
+	case !force:
+		return fmt.Errorf("%w: %s", ErrTargetExists, dest)
+	}
+
+	return nil
+}
+
+func samePath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+
+	return a == b
+}
+
+// canonicalPath returns an absolute path whose directory has no symlinks, so a
+// later restore can tell a changed parent from the one that was quarantined.
+func canonicalPath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		log.Warn("Failed to resolve absolute path for quarantine metadata, using raw path", "file", path, "error", err)
+		return path
+	}
+
+	dir, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return abs
+	}
+
+	return filepath.Join(dir, filepath.Base(abs))
+}
+
+// truncateName cuts name to at most max bytes without splitting a UTF-8 rune.
+func truncateName(name string, max int) string {
+	if len(name) <= max {
+		return name
+	}
+
+	cut := max
+	for cut > 0 && !utf8.RuneStart(name[cut]) {
+		cut--
+	}
+
+	return name[:cut]
+}
+
+// writeFileAtomic writes data to path through a temp file in the same
+// directory, so readers never observe a partial file.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "*.meta.tmp")
+	if err != nil {
+		return err
+	}
+
+	tmpPath := tmp.Name()
+	fail := func(err error) error {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+
+	if _, err := tmp.Write(data); err != nil {
+		return fail(err)
+	}
+
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+
+	if err := os.Chmod(tmpPath, perm); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+
+	if err := os.Rename(tmpPath, path); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+
+	return nil
+}
+
+// readMetadata loads the quarantine metadata sidecar for the given quarantine file.
+func readMetadata(quarantinePath string) (Metadata, error) {
+	return decodeMetadata(quarantinePath + metadataSuffix)
+}
+
+func decodeMetadata(metadataFilePath string) (Metadata, error) {
+	f, err := os.Open(metadataFilePath)
+	if err != nil {
+		return Metadata{}, fmt.Errorf("failed to open quarantine metadata file %s: %w", metadataFilePath, err)
+	}
+	defer f.Close()
+
+	var metadata Metadata
+	if err := json.NewDecoder(f).Decode(&metadata); err != nil {
+		return Metadata{}, fmt.Errorf("failed to decode quarantine metadata %s: %w", metadataFilePath, err)
+	}
+
+	return metadata, nil
+}
+
+// entryID extracts the 32-hex ID from "<base>.<id>" once the suffix is trimmed.
+func entryID(name, suffix string) string {
+	base := strings.TrimSuffix(name, suffix)
+	if idx := strings.LastIndex(base, "."); idx >= 0 {
+		return base[idx+1:]
+	}
+
+	return ""
 }
 
 // List returns a summary of all quarantined files.
@@ -503,31 +688,17 @@ func (qm *QuarantineManager) List(ctx context.Context) ([]ListEntry, error) {
 		}
 
 		name := de.Name()
-		if de.IsDir() || !strings.HasSuffix(name, ".quarantined.metadata.json") {
+		if de.IsDir() || !strings.HasSuffix(name, quarantinedSuffix+metadataSuffix) {
 			continue
 		}
 
-		metadataPath := filepath.Join(qm.cfg.Path, name)
-		f, err := os.Open(metadataPath)
+		meta, err := decodeMetadata(filepath.Join(qm.cfg.Path, name))
 		if err != nil {
-			log.Warn("Failed to open quarantine metadata file, skipping", "file", metadataPath, "error", err)
+			log.Warn("Failed to read quarantine metadata, skipping", "error", err)
 			continue
 		}
 
-		var meta Metadata
-		if err := json.NewDecoder(f).Decode(&meta); err != nil {
-			f.Close()
-			log.Warn("Failed to decode quarantine metadata file, skipping", "file", metadataPath, "error", err)
-			continue
-		}
-		f.Close()
-
-		baseName := strings.TrimSuffix(name, ".quarantined.metadata.json")
-
-		id := ""
-		if idx := strings.LastIndex(baseName, "."); idx >= 0 {
-			id = baseName[idx+1:]
-		}
+		id := entryID(name, quarantinedSuffix+metadataSuffix)
 
 		shortID := id
 		if len(id) >= 8 {
@@ -541,7 +712,7 @@ func (qm *QuarantineManager) List(ctx context.Context) ([]ListEntry, error) {
 			QuarantinePath:  meta.QuarantinePath,
 			DetectionInfo:   meta.DetectionInfo,
 			DetectionEngine: meta.DetectionEngine,
-			Encrypted:       len(meta.EncryptionKey) > 0 && len(meta.Nonce) > 0,
+			Encrypted:       meta.encrypted(),
 			FileMode:        meta.FileModeStr,
 			Username:        meta.Username,
 			GroupName:       meta.GroupName,
@@ -552,11 +723,17 @@ func (qm *QuarantineManager) List(ctx context.Context) ([]ListEntry, error) {
 	return list, nil
 }
 
-// ResolveByID resolves a quarantine path from an absolute path, full ID, or short ID prefix.
+// ResolveByID resolves a quarantine path from a path inside the quarantine
+// directory, a full ID, or a short ID prefix.
 func (qm *QuarantineManager) ResolveByID(id string) (string, error) {
 	if filepath.IsAbs(id) {
 		if _, err := os.Stat(id); err == nil {
-			return id, nil
+			clean := filepath.Clean(id)
+			if filepath.Dir(clean) != filepath.Clean(qm.cfg.Path) || !strings.HasSuffix(clean, quarantinedSuffix) {
+				return "", fmt.Errorf("%s is not a quarantined file inside %s", id, qm.cfg.Path)
+			}
+
+			return clean, nil
 		}
 	}
 
@@ -576,18 +753,11 @@ func (qm *QuarantineManager) ResolveByID(id string) (string, error) {
 	var matches []string
 	for _, de := range entries {
 		name := de.Name()
-		if de.IsDir() || !strings.HasSuffix(name, ".quarantined") {
+		if de.IsDir() || !strings.HasSuffix(name, quarantinedSuffix) {
 			continue
 		}
 
-		baseName := strings.TrimSuffix(name, ".quarantined")
-
-		entryID := ""
-		if idx := strings.LastIndex(baseName, "."); idx >= 0 {
-			entryID = baseName[idx+1:]
-		}
-
-		if strings.HasPrefix(entryID, id) {
+		if strings.HasPrefix(entryID(name, quarantinedSuffix), id) {
 			matches = append(matches, filepath.Join(qm.cfg.Path, name))
 		}
 	}
@@ -606,8 +776,6 @@ func (qm *QuarantineManager) ResolveByID(id string) (string, error) {
 
 // Remove permanently deletes a quarantined file and its metadata sidecar.
 func (qm *QuarantineManager) Remove(ctx context.Context, quarantinePath string) error {
-	metadataFilePath := quarantinePath + ".metadata.json"
-
 	if _, err := os.Stat(quarantinePath); err != nil {
 		if os.IsNotExist(err) {
 			return fmt.Errorf("quarantined file not found: %s", quarantinePath)
@@ -628,252 +796,90 @@ func (qm *QuarantineManager) Remove(ctx context.Context, quarantinePath string) 
 		return fmt.Errorf("failed to remove quarantined file %s: %w", quarantinePath, err)
 	}
 
-	if err := os.Remove(metadataFilePath); err != nil && !os.IsNotExist(err) {
-		log.Warn("Failed to remove quarantine metadata file", "file", metadataFilePath, "error", err)
+	if err := os.Remove(quarantinePath + metadataSuffix); err != nil && !os.IsNotExist(err) {
+		log.Warn("Failed to remove quarantine metadata file", "file", quarantinePath+metadataSuffix, "error", err)
 	}
 
 	log.Info("Quarantined file permanently removed", "quarantine_path", quarantinePath)
 	return nil
 }
 
-func (qm *QuarantineManager) encryptFile(filePath string, key []byte) (string, []byte, error) {
-	plaintextFile, err := os.Open(filePath)
-	if err != nil {
-		return "", nil, fmt.Errorf("failed to open plaintext file %s: %w", filePath, err)
-	}
-	defer plaintextFile.Close()
-
+func newGCM(key []byte) (cipher.AEAD, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to create AES cipher: %w", err)
+		return nil, fmt.Errorf("failed to create AES cipher: %w", err)
 	}
 
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to create GCM: %w", err)
+		return nil, fmt.Errorf("failed to create GCM: %w", err)
 	}
 
-	nonce := make([]byte, gcm.NonceSize())
+	return gcm, nil
+}
+
+// sealWithFreshKey encrypts plaintext under a new random file key and returns
+// that key wrapped with masterKey.
+func sealWithFreshKey(plaintext, masterKey []byte) (sealed, wrappedKey, nonce []byte, err error) {
+	fileKey := make([]byte, 32)
+	if _, err := rand.Read(fileKey); err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to generate file encryption key: %w", err)
+	}
+
+	gcm, err := newGCM(fileKey)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	nonce = make([]byte, gcm.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return "", nil, fmt.Errorf("failed to generate nonce: %w", err)
+		return nil, nil, nil, fmt.Errorf("failed to generate nonce: %w", err)
 	}
 
-	encryptedTempFilePath := filePath + ".enc.tmp"
-
-	ciphertextFile, err := os.Create(encryptedTempFilePath)
+	masterGCM, err := newGCM(masterKey)
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to create ciphertext file: %w", err)
-	}
-	defer ciphertextFile.Close()
-
-	plaintext, err := io.ReadAll(plaintextFile)
-	if err != nil {
-		if removeErr := os.Remove(encryptedTempFilePath); removeErr != nil {
-			log.Debug("Failed to remove encrypted temp file during read error cleanup", "file", encryptedTempFilePath, "error", removeErr)
-		}
-		return "", nil, fmt.Errorf("failed to read plaintext file: %w", err)
+		return nil, nil, nil, err
 	}
 
-	sealed := gcm.Seal(nil, nonce, plaintext, nil)
-	if _, writeErr := ciphertextFile.Write(sealed); writeErr != nil {
-		if removeErr := os.Remove(encryptedTempFilePath); removeErr != nil {
-			log.Debug("Failed to remove encrypted temp file during write error cleanup", "file", encryptedTempFilePath, "error", removeErr)
-		}
-		return "", nil, fmt.Errorf("failed to write encrypted data: %w", writeErr)
+	keyNonce := make([]byte, masterGCM.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, keyNonce); err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to generate nonce for master key encryption: %w", err)
 	}
 
-	if err := os.Remove(filePath); err != nil {
-		if !os.IsNotExist(err) {
-			log.Warn("Failed to remove original file after encryption", "file", filePath, "error", err)
-		}
-	}
-
-	return encryptedTempFilePath, nonce, nil
+	return gcm.Seal(nil, nonce, plaintext, nil), masterGCM.Seal(keyNonce, keyNonce, fileKey, nil), nonce, nil
 }
 
-// decryptFile decrypts the file at filePath into destPath. The source file is
-// left intact so it can remain in quarantine when restoring elsewhere.
-func (qm *QuarantineManager) decryptFile(filePath, destPath string, key []byte, nonce []byte) error {
-	ciphertextFile, err := os.Open(filePath)
+// openWithWrappedKey unwraps the file key with masterKey and decrypts ciphertext.
+func openWithWrappedKey(ciphertext, wrappedKey, nonce, masterKey []byte) ([]byte, error) {
+	masterGCM, err := newGCM(masterKey)
 	if err != nil {
-		return fmt.Errorf("failed to open ciphertext file %s: %w", filePath, err)
-	}
-	defer ciphertextFile.Close()
-
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return fmt.Errorf("failed to create AES cipher: %w", err)
+		return nil, err
 	}
 
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return fmt.Errorf("failed to create GCM: %w", err)
+	if len(wrappedKey) < masterGCM.NonceSize() {
+		return nil, errors.New("encrypted key too short to contain nonce")
 	}
 
-	if len(nonce) != gcm.NonceSize() {
-		return fmt.Errorf("invalid nonce size: expected %d, got %d", gcm.NonceSize(), len(nonce))
-	}
-
-	plaintextFile, err := os.Create(destPath)
-	if err != nil {
-		return fmt.Errorf("failed to create plaintext file %s: %w", destPath, err)
-	}
-	defer plaintextFile.Close()
-
-	ciphertext, err := io.ReadAll(ciphertextFile)
-	if err != nil {
-		os.Remove(destPath)
-		return fmt.Errorf("failed to read ciphertext file: %w", err)
-	}
-
-	opened, openErr := gcm.Open(nil, nonce, ciphertext, nil)
-	if openErr != nil {
-		os.Remove(destPath)
-		return fmt.Errorf("failed to decrypt file: %w", openErr)
-	}
-
-	if _, writeErr := plaintextFile.Write(opened); writeErr != nil {
-		os.Remove(destPath)
-		return fmt.Errorf("failed to write decrypted data: %w", writeErr)
-	}
-
-	return nil
-}
-
-func (qm *QuarantineManager) encryptKeyWithMaster(fileKey, masterKey []byte) ([]byte, error) {
-	block, err := aes.NewCipher(masterKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create AES cipher with master key: %w", err)
-	}
-
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create GCM with master key: %w", err)
-	}
-
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return nil, fmt.Errorf("failed to generate nonce for master key encryption: %w", err)
-	}
-
-	return gcm.Seal(nonce, nonce, fileKey, nil), nil
-}
-
-func (qm *QuarantineManager) decryptKeyWithMaster(encryptedFileKeyWithNonce, masterKey []byte) ([]byte, error) {
-	block, err := aes.NewCipher(masterKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create AES cipher with master key: %w", err)
-	}
-
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create GCM with master key: %w", err)
-	}
-
-	nonceSize := gcm.NonceSize()
-	if len(encryptedFileKeyWithNonce) < nonceSize {
-		return nil, fmt.Errorf("encrypted key too short to contain nonce")
-	}
-
-	nonce := encryptedFileKeyWithNonce[:nonceSize]
-	ciphertext := encryptedFileKeyWithNonce[nonceSize:]
-
-	opened, err := gcm.Open(nil, nonce, ciphertext, nil)
+	fileKey, err := masterGCM.Open(nil, wrappedKey[:masterGCM.NonceSize()], wrappedKey[masterGCM.NonceSize():], nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decrypt file key with master key: %w", err)
 	}
 
-	return opened, nil
-}
-
-// moveFile moves src to dst atomically or via copy+delete for cross-device moves.
-func moveFile(src, dst string) error {
-	err := os.Rename(src, dst)
-	if err == nil {
-		return nil
-	}
-
-	var linkErr *os.LinkError
-	if !errors.As(err, &linkErr) {
-		return fmt.Errorf("failed to move file %s to %s: %w", src, dst, err)
-	}
-
-	if !errors.Is(linkErr.Err, syscall.EXDEV) {
-		return fmt.Errorf("failed to rename file %s to %s: %w", src, dst, err)
-	}
-
-	srcFile, err := os.Open(src)
+	gcm, err := newGCM(fileKey)
 	if err != nil {
-		return fmt.Errorf("failed to open source file for copy: %w", err)
+		return nil, err
 	}
-	defer srcFile.Close()
 
-	srcInfo, err := srcFile.Stat()
+	if len(nonce) != gcm.NonceSize() {
+		return nil, fmt.Errorf("invalid nonce size: expected %d, got %d", gcm.NonceSize(), len(nonce))
+	}
+
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
 	if err != nil {
-		return fmt.Errorf("failed to stat source file: %w", err)
+		return nil, fmt.Errorf("failed to decrypt file: %w", err)
 	}
 
-	dstFile, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, srcInfo.Mode())
-	if err != nil {
-		return fmt.Errorf("failed to create destination file: %w", err)
-	}
-	defer dstFile.Close()
-
-	if _, err := io.Copy(dstFile, srcFile); err != nil {
-		if removeErr := os.Remove(dst); removeErr != nil {
-			log.Debug("Failed to remove destination file during copy error cleanup", "file", dst, "error", removeErr)
-		}
-		return fmt.Errorf("failed to copy file content: %w", err)
-	}
-
-	if err := dstFile.Sync(); err != nil {
-		if removeErr := os.Remove(dst); removeErr != nil {
-			log.Debug("Failed to remove destination file during sync error cleanup", "file", dst, "error", removeErr)
-		}
-		return fmt.Errorf("failed to sync destination file: %w", err)
-	}
-
-	srcFile.Close()
-	dstFile.Close()
-
-	if err := os.Remove(src); err != nil {
-		log.Warn("Failed to remove source file after cross-device move", "src", src, "error", err)
-	}
-
-	return nil
-}
-
-// copyFile copies src to dst without removing the source, preserving the source
-// file mode. Used where the original file must be left intact (e.g. export).
-func copyFile(src, dst string) error {
-	srcFile, err := os.Open(src)
-	if err != nil {
-		return fmt.Errorf("failed to open source %s: %w", src, err)
-	}
-	defer srcFile.Close()
-
-	srcInfo, err := srcFile.Stat()
-	if err != nil {
-		return fmt.Errorf("failed to stat source %s: %w", src, err)
-	}
-
-	dstFile, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, srcInfo.Mode())
-	if err != nil {
-		return fmt.Errorf("failed to create destination %s: %w", dst, err)
-	}
-
-	if _, err := io.Copy(dstFile, srcFile); err != nil {
-		dstFile.Close()
-		os.Remove(dst)
-		return fmt.Errorf("failed to copy %s to %s: %w", src, dst, err)
-	}
-
-	if err := dstFile.Sync(); err != nil {
-		dstFile.Close()
-		os.Remove(dst)
-		return fmt.Errorf("failed to sync destination %s: %w", dst, err)
-	}
-	return dstFile.Close()
+	return plaintext, nil
 }
 
 // deriveMasterKey converts a passphrase to a 32-byte AES-256 key via SHA-256.

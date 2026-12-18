@@ -34,7 +34,6 @@ graph LR
         Protocol["protocol/"]
         Notifier["notifier/"]
         ServiceMgr["service/"]
-        Syslimits["syslimits/"]
         Util["util/"]
     end
 
@@ -100,7 +99,7 @@ sequenceDiagram
     DBS->>DBS: ScanDataWithEngines
     DBS->>RTP: ScanResult (matched=true)
     RTP->>Q: quarantine.Quarantine
-    RTP->>RTP: notifier.SendQuarantineNotification
+    RTP->>RTP: notifier.SendDetection
 ```
 
 | Component | Package | Role |
@@ -116,7 +115,7 @@ sequenceDiagram
 | **Scheduler** | `internal/scheduler/` | Cron-based update + scan scheduling |
 | **Notifier** | `internal/notifier/` | Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook) on quarantine events |
 | **Service** | `internal/service/` | OS service install via `kardianos/service` |
-| **Config** | `internal/config/` | YAML via Viper, path resolution, SIGHUP hot-reload |
+| **Config** | `internal/config/` | YAML via Viper, path resolution, SIGHUP reload |
 | **Log** | `internal/log/` | `log/slog` + lumberjack rotation, dual stdout+file output. `InitLoggerWithPath` splits per-component logs (DBS/RTP/scan), all sharing the same rotation config |
 
 ---
@@ -188,8 +187,11 @@ HEX → RFXN NDB. Only runs if no hash match was found in Pass 1. Short-circuits
 
 **Guards:**
 - `HashAllowlistPaths`: files under these prefixes skip hash detection (protects `/usr/bin/*`)
-- `magic.go`: ELF/Mach-O/PE detection via `isNativeExecutable` + `isUnixTargetedSig`. On ELF/Mach-O files, only signatures with Unix prefixes (`Unix.`, `Linux.`, `Osx.`, `MacOS.`, `ELF.`, `Mach-O.`) are applied; cross-platform and Windows-specific signatures are skipped.
+- PE detection (`clamav.DetectFileType`) decides whether to hash PE sections for MDB lookups. HEX signatures apply to every file type.
+- Hash engines share one MD5/SHA1/SHA256 pass per file (`sharedDigests`), so enabling ClamAV does not hash the file twice.
 - HEX and NDB heuristic sub-scanners gated by `enabled_heuristics` config. Default: `["hex"]`. Add `"ndb"` to enable NDB body-pattern matching (accepts FP risk).
+- NDB body signatures are matched on raw bytes by `pkg/clamav/bytepattern.go` (literal and masked bytes, `*` and `{n}` `{-n}` `{n-}` `{n-m}` gaps, `(aa|bbcc)` alternates). Go's `regexp` is not used: it works on UTF-8 runes, so it cannot match bytes >= 0x80 and rejects gaps above 1000. A step budget bounds the search, patterns need at least 4 static bytes, and offsets that need PE/ELF header parsing (`EP+n`, `Sx+n`) are rejected at load instead of matching anywhere. `EOF-n` offsets are only evaluated when the whole file was read.
+- PE section hashing (MDB) is bounded: sections extending past end of file are skipped, total hashed bytes stay within the file size, and zero-filled sections are capped.
 
 ### ClamAVSignatureEngine
 
@@ -221,7 +223,7 @@ Filter pipeline applied per file:
 8. Exclude regex check (if set)
 9. Include regex check (if set)
 
-Platform-specific: `walker_unix.go` (`applyOwnerFilters` — UID/GID), `walker_windows.go` (no-op).
+Platform-specific: `walker_unix.go` (`ownerFilter` — user/group names resolved to UID/GID once at construction), `walker_windows.go` (no-op). `max_depth` follows `find -maxdepth`: entries directly in the scan root are depth 1.
 
 ---
 
@@ -263,8 +265,10 @@ flowchart LR
 
 Two modes are supported by `quarantine restore <id|path>`:
 
-- **Full restore** (default): read metadata → `chmod 0o400` to open → decrypt (if encrypted) → atomic move to the **original** path → restore POSIX attributes (mode → ownership → mtime) → **delete** the quarantine file + sidecar.
-- **Export** (`--to <path>`): decrypt to a custom path for analysis → restore POSIX attributes → write a `.original-path.txt` sidecar recording the original path → **keep** the quarantine entry (evidence preserved). Used when the sample must be pulled out into a sandbox or analysis directory without losing where it came from.
+- **Full restore** (default): read metadata → refuse if the original path's parent became a symlink or the target is a symlink or an existing file (`--force` allows replacing a regular file) → `chmod 0o400` to open → decrypt according to the metadata, not the current `enable_encryption` setting → write to an exclusively created temp file beside the target, applying ownership, mode and mtime on the open handle → rename into place → **delete** the quarantine file + sidecar.
+- **Export** (`--to <path>`): same write path to a custom location for analysis, then a `.original-path.txt` sidecar recording the original path → **keep** the quarantine entry (evidence preserved). Used when the sample must be pulled out into a sandbox or analysis directory without losing where it came from.
+
+The original path is stored with its directory symlink-resolved, so a later restore can tell a changed parent from the one that was quarantined.
 
 ### Short-ID Lookup
 
@@ -298,15 +302,15 @@ Files larger than `quarantine.max_file_size` are refused with `ErrFileTooLarge` 
 4. `/usr/local/etc/lmd-ng/`
 5. `/usr/local/lmd-ng/`
 
-### Hot-Reload (SIGHUP)
+### Reload (SIGHUP)
 
-Daemon spawns goroutine listening for `syscall.SIGHUP`. On signal: re-read YAML via Viper → unmarshal into fresh `Config` → resolve paths → swap atomically. DBS server rebuilds engines via `EngineFactory`.
+On `SIGHUP` the daemon re-reads the YAML through the same `load()` used at startup (defaults → file → path resolution → validation). A config that fails to read or validate is rejected and the running component is left alone. A valid one replaces the active config, and the component (DBS, RTP, or both) is stopped and started again with it, so every setting takes effect. Windows has no SIGHUP: restart the service.
 
 ---
 
 ## 6. Notification (`internal/notifier/`)
 
-Triggered on: **quarantine events only** (file detected + encrypted + moved).
+Triggered on **every detection**: from the real-time monitor, scheduled scans and on-demand scans. The message states whether the file was quarantined or only detected (quarantine disabled or failed).
 
 | Provider | Implementation |
 |---|---|
@@ -315,7 +319,7 @@ Triggered on: **quarantine events only** (file detected + encrypted + moved).
 | **Discord** | POST to webhook URL. Rich embed with red alert color, structured fields (host, time, file path, signature), footer, timestamp. |
 | **Slack** | POST to incoming webhook URL. Block Kit layout with header, dividers, 2-column section fields, context footer. |
 
-`MultiNotifier` checks internet connectivity before dispatch. Silently drops if offline. Aggregates errors from all providers.
+`MultiNotifier` broadcasts to every enabled provider and aggregates their errors; each provider has its own timeout, so an unreachable one never blocks the others or daemon shutdown. Untrusted values (file paths, signature names) are escaped for each platform (HTML for Telegram, `& < >` for Slack, markdown for Discord), truncated to platform limits, and any URL is stripped from error text because webhook URLs and bot tokens are secrets.
 
 ---
 
@@ -365,13 +369,10 @@ flowchart LR
     B -->|"Yes / --force"| D["Download<br>zip archive"]
     D --> E["Extract<br>lmd-ng binary"]
     E --> F0["Stop services<br>(RTP→DBS)"]
-    F0 --> F1["Uninstall services<br>(RTP→DBS)"]
-    F1 --> F{"OS?"}
-    F -- Unix --> G["Atomic inode<br>swap (rename)"]
-    F -- Windows --> H["Batch trampoline<br>(copy + restart)"]
-    G --> F2["Reinstall services<br>(DBS→RTP)"]
-    H --> F2["Reinstall services<br>(DBS→RTP)"]
-    F2 --> I["Start services<br>(DBS→RTP)"]
+    F0 --> F{"OS?"}
+    F -- Unix --> G["Atomic inode swap (rename),<br>old binary restored on failure"]
+    F -- Windows --> H["Batch trampoline<br>(swap, then start services)"]
+    G --> I["Start services<br>(DBS→RTP)"]
 ```
 
 ### Components
@@ -380,8 +381,8 @@ flowchart LR
 |---|---|---|
 | `Upgrader` | `internal/upgrade/upgrade.go` | GitHub API client, download, archive extraction |
 | `copyFile` | `internal/upgrade/copy.go` | Shared cross-platform file copy (Unix fallback, Windows binary copy) |
-| `ReplaceBinary` (Unix) | `internal/upgrade/upgrade_unix.go` | Atomic `os.Rename` with cross-device fallback |
-| `ReplaceBinary` (Windows) | `internal/upgrade/upgrade_windows.go` | Batch trampoline: copy → wait → move → restart services → self-delete |
+| `ReplaceBinary` (Unix) | `internal/upgrade/upgrade_unix.go` | Atomic `os.Rename` with cross-device fallback; moves `.old` back if any step fails |
+| `ReplaceBinary` (Windows) | `internal/upgrade/upgrade_windows.go` | Batch trampoline with absolute paths: copy → retried move → start services → self-delete |
 | CLI command | `cmd/lmd-ng/upgrade.go` | `lmd-ng upgrade [--force]` — orchestrates full upgrade flow |
 
 ### Platform Differences
@@ -397,7 +398,6 @@ flowchart LR
 
 | Field | Default | Purpose |
 |---|---|---|
-| `updater.auto_upgrade_binary` | `false` | Reserved for future auto-upgrade scheduling (not yet implemented) |
 | `updater.release_api_url` | `https://api.github.com/repos/dimaskiddo/lmd-ng/releases/latest` | GitHub Releases API endpoint for version check |
 
 ### Archive Extraction

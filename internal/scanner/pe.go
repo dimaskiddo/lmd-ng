@@ -10,6 +10,9 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"strings"
+
+	"github.com/dimaskiddo/lmd-ng/internal/log"
 )
 
 const (
@@ -30,26 +33,44 @@ type PESection struct {
 	SHA256      string
 }
 
-// ParsePESections reads a PE file and returns section info with precomputed hashes.
+const (
+	// maxZeroSectionSize caps the zero-filled sections (.bss) that get hashed;
+	// a crafted header could otherwise claim gigabytes.
+	maxZeroSectionSize = 16 << 20
+
+	// maxZeroHashedBytes bounds all zero-section hashing for one file.
+	maxZeroHashedBytes = 64 << 20
+)
+
+// hashBudget limits the work one file's section headers can cause.
+type hashBudget struct {
+	rawLeft  int64 // bytes of file data left to hash: sections must not overlap their way past the file size
+	zeroLeft int64
+}
+
+// ParsePESections reads a PE file and returns section info with precomputed
+// hashes. Sections that extend past the end of the file, or that would exceed
+// the hashing budget, are returned without hashes.
 func ParsePESections(ctx context.Context, r io.ReadSeeker) ([]PESection, error) {
-	if _, err := r.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("failed to seek to DOS header: %w", err)
+	fileSize, err := r.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, fmt.Errorf("failed to determine PE size: %w", err)
 	}
 
-	var e_lfanew uint32
 	if _, err := r.Seek(peSignatureOffset, io.SeekStart); err != nil {
 		return nil, fmt.Errorf("failed to seek to e_lfanew: %w", err)
 	}
 
-	if err := binary.Read(r, binary.LittleEndian, &e_lfanew); err != nil {
+	var eLfanew uint32
+	if err := binary.Read(r, binary.LittleEndian, &eLfanew); err != nil {
 		return nil, fmt.Errorf("failed to read e_lfanew: %w", err)
 	}
 
-	if e_lfanew < 64 || e_lfanew > 1024 {
-		return nil, fmt.Errorf("invalid PE signature offset: %d", e_lfanew)
+	if eLfanew < 64 {
+		return nil, fmt.Errorf("invalid PE signature offset: %d", eLfanew)
 	}
 
-	if _, err := r.Seek(int64(e_lfanew), io.SeekStart); err != nil {
+	if _, err := r.Seek(int64(eLfanew), io.SeekStart); err != nil {
 		return nil, fmt.Errorf("failed to seek to PE signature: %w", err)
 	}
 
@@ -62,31 +83,20 @@ func ParsePESections(ctx context.Context, r io.ReadSeeker) ([]PESection, error) 
 		return nil, fmt.Errorf("invalid PE signature: %x", peSig)
 	}
 
-	coffOffset := int64(e_lfanew) + peSignatureSize
+	coffOffset := int64(eLfanew) + peSignatureSize
 
-	var machine uint16
-	var numberOfSections uint16
-	var sizeOfOptionalHeader uint16
-
+	// COFF header: machine(2) sections(2) timestamp(4) symtab(4) nsyms(4) optsize(2) chars(2).
+	var coff [coffHeaderSize]byte
 	if _, err := r.Seek(coffOffset, io.SeekStart); err != nil {
 		return nil, fmt.Errorf("failed to seek to COFF header: %w", err)
 	}
 
-	if err := binary.Read(r, binary.LittleEndian, &machine); err != nil {
-		return nil, fmt.Errorf("failed to read machine type: %w", err)
+	if _, err := io.ReadFull(r, coff[:]); err != nil {
+		return nil, fmt.Errorf("failed to read COFF header: %w", err)
 	}
 
-	if err := binary.Read(r, binary.LittleEndian, &numberOfSections); err != nil {
-		return nil, fmt.Errorf("failed to read number of sections: %w", err)
-	}
-
-	if _, err := r.Seek(12, io.SeekCurrent); err != nil {
-		return nil, fmt.Errorf("failed to skip COFF fields: %w", err)
-	}
-
-	if err := binary.Read(r, binary.LittleEndian, &sizeOfOptionalHeader); err != nil {
-		return nil, fmt.Errorf("failed to read size of optional header: %w", err)
-	}
+	numberOfSections := binary.LittleEndian.Uint16(coff[2:4])
+	sizeOfOptionalHeader := binary.LittleEndian.Uint16(coff[16:18])
 
 	if numberOfSections == 0 || numberOfSections > 96 {
 		return nil, fmt.Errorf("invalid number of sections: %d", numberOfSections)
@@ -96,14 +106,11 @@ func ParsePESections(ctx context.Context, r io.ReadSeeker) ([]PESection, error) 
 
 	sections := make([]PESection, 0, numberOfSections)
 	for i := uint16(0); i < numberOfSections; i++ {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 
-		sectionOffset := sectionsOffset + int64(i)*sectionHeaderSize
-		section, err := parseSectionHeader(r, sectionOffset)
+		section, err := parseSectionHeader(r, sectionsOffset+int64(i)*sectionHeaderSize)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse section %d: %w", i, err)
 		}
@@ -111,15 +118,19 @@ func ParsePESections(ctx context.Context, r io.ReadSeeker) ([]PESection, error) 
 		sections = append(sections, section)
 	}
 
+	budget := hashBudget{rawLeft: fileSize, zeroLeft: maxZeroHashedBytes}
+
 	for i := range sections {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 
-		if err := hashSection(ctx, r, &sections[i]); err != nil {
-			continue
+		if err := hashSection(ctx, r, &sections[i], fileSize, &budget); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+
+			log.Debug("Skipping unhashable PE section", "section", sections[i].Name, "error", err)
 		}
 	}
 
@@ -158,13 +169,7 @@ func parseSectionHeader(r io.ReadSeeker, offset int64) (PESection, error) {
 		return PESection{}, fmt.Errorf("failed to read pointer to raw data: %w", err)
 	}
 
-	name := ""
-	for _, b := range nameRaw {
-		if b == 0 {
-			break
-		}
-		name += string(b)
-	}
+	name, _, _ := strings.Cut(string(nameRaw[:]), "\x00")
 
 	return PESection{
 		Name:        name,
@@ -174,69 +179,76 @@ func parseSectionHeader(r io.ReadSeeker, offset int64) (PESection, error) {
 	}, nil
 }
 
-// zeroReader is an io.Reader that always returns zero bytes, for hashing
-// zero-filled PE sections (e.g. .bss).
-type zeroReader struct{}
-
-func (zeroReader) Read(p []byte) (int, error) {
-	for i := range p {
-		p[i] = 0
-	}
-	return len(p), nil
-}
-
-// hashSection reads section data and computes its MD5, SHA1, and SHA256 hashes.
-func hashSection(ctx context.Context, r io.ReadSeeker, section *PESection) error {
+// hashSection computes the MD5, SHA1 and SHA256 of a section's raw data, or of
+// VirtualSize zero bytes for a section with no file data (.bss).
+func hashSection(ctx context.Context, r io.ReadSeeker, section *PESection, fileSize int64, budget *hashBudget) error {
 	if section.Offset == 0 && section.Size == 0 {
-		if section.VirtualSize > 0 {
-			zeroSize := section.VirtualSize
-			if zeroSize > 128*1024*1024 {
-				zeroSize = 128 * 1024 * 1024
-			}
-
-			hashZeroSection(section, zeroSize)
+		if section.VirtualSize <= 0 {
+			return nil
 		}
 
-		return nil
+		if section.VirtualSize > maxZeroSectionSize || section.VirtualSize > budget.zeroLeft {
+			return fmt.Errorf("zero-filled section of %d bytes exceeds the hashing budget", section.VirtualSize)
+		}
+
+		budget.zeroLeft -= section.VirtualSize
+
+		return hashInto(ctx, section, io.LimitReader(zeroReader{}, section.VirtualSize))
 	}
 
 	if section.Offset == 0 {
 		return nil
 	}
 
+	if section.Offset+section.Size > fileSize {
+		return fmt.Errorf("section data [%d, %d) extends past end of file (%d bytes)", section.Offset, section.Offset+section.Size, fileSize)
+	}
+
+	if section.Size > budget.rawLeft {
+		return fmt.Errorf("section of %d bytes exceeds the remaining hashing budget (%d)", section.Size, budget.rawLeft)
+	}
+
+	budget.rawLeft -= section.Size
+
 	if _, err := r.Seek(section.Offset, io.SeekStart); err != nil {
 		return fmt.Errorf("failed to seek to section data: %w", err)
 	}
 
-	md5Hasher := md5.New()
-	sha1Hasher := sha1.New()
-	sha256Hasher := sha256.New()
+	return hashInto(ctx, section, io.LimitReader(r, section.Size))
+}
 
+// zeroReader is an io.Reader that always returns zero bytes.
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// hashInto streams src through all three hashes and stores the results,
+// checking ctx between chunks.
+func hashInto(ctx context.Context, section *PESection, src io.Reader) error {
+	md5Hasher, sha1Hasher, sha256Hasher := md5.New(), sha1.New(), sha256.New()
 	multiWriter := io.MultiWriter(md5Hasher, sha1Hasher, sha256Hasher)
 
 	buf := make([]byte, 32*1024)
-	remaining := section.Size
-	for remaining > 0 {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
-		n := int64(len(buf))
-		if remaining < n {
-			n = remaining
+		n, err := src.Read(buf)
+		if n > 0 {
+			multiWriter.Write(buf[:n])
 		}
 
-		rn, readErr := io.ReadFull(r, buf[:n])
-		if readErr != nil {
-			return fmt.Errorf("failed to read section data: %w", readErr)
-		}
-		if _, writeErr := multiWriter.Write(buf[:rn]); writeErr != nil {
-			return fmt.Errorf("failed to hash section data: %w", writeErr)
+		if err == io.EOF {
+			break
 		}
 
-		remaining -= int64(rn)
+		if err != nil {
+			return fmt.Errorf("failed to read section data: %w", err)
+		}
 	}
 
 	section.MD5 = hashToHex(md5Hasher)
@@ -244,20 +256,6 @@ func hashSection(ctx context.Context, r io.ReadSeeker, section *PESection) error
 	section.SHA256 = hashToHex(sha256Hasher)
 
 	return nil
-}
-
-// hashZeroSection hashes size zero-bytes and stores them in the section.
-func hashZeroSection(section *PESection, size int64) {
-	md5Hasher := md5.New()
-	sha1Hasher := sha1.New()
-	sha256Hasher := sha256.New()
-
-	multiWriter := io.MultiWriter(md5Hasher, sha1Hasher, sha256Hasher)
-	io.CopyN(multiWriter, zeroReader{}, size)
-
-	section.MD5 = hashToHex(md5Hasher)
-	section.SHA1 = hashToHex(sha1Hasher)
-	section.SHA256 = hashToHex(sha256Hasher)
 }
 
 // hashToHex converts a hash.Hash to a lowercase hex string.

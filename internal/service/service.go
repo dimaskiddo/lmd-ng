@@ -8,7 +8,6 @@ import (
 
 	kservice "github.com/kardianos/service"
 
-	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 )
 
@@ -62,8 +61,8 @@ func (s *LMDService) Stop(svc kservice.Service) error {
 	return nil
 }
 
-// serviceName returns the OS service name for the given component.
-func serviceName(comp Component) string {
+// ServiceName returns the OS service name for the given component.
+func ServiceName(comp Component) string {
 	return fmt.Sprintf("lmd-ng-%s", comp)
 }
 
@@ -84,25 +83,36 @@ func displayName(comp Component) string {
 // buildServiceConfig constructs the kardianos/service Config, baking the
 // component's --service, --config, and --log-file flags into Arguments.
 func buildServiceConfig(exePath string, comp Component, cfgPath, logFilePath string) *kservice.Config {
+	// The service runs with the executable's directory as its working
+	// directory, so a relative path typed by the operator would not resolve.
 	args := []string{"daemon", string(comp), "--service"}
 	if cfgPath != "" {
-		args = append(args, "--config", cfgPath)
+		args = append(args, "--config", absPath(cfgPath))
 	}
 	if logFilePath != "" {
-		args = append(args, "--log-file", logFilePath)
+		args = append(args, "--log-file", absPath(logFilePath))
 	}
 
 	cfg := &kservice.Config{
-		Name:             serviceName(comp),
+		Name:             ServiceName(comp),
 		DisplayName:      displayName(comp),
 		Description:      fmt.Sprintf("Linux Malware Detect Next Generation (LMD-NG) - %s", displayName(comp)),
 		WorkingDirectory: filepath.Dir(exePath),
 		Arguments:        args,
+		Dependencies:     serviceDependencies(comp),
 	}
 
 	applyPlatformConfig(cfg)
 
 	return cfg
+}
+
+func absPath(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+
+	return p
 }
 
 // UninstallLegacyService removes the old monolithic "lmd-ng" service. Idempotent.
@@ -164,7 +174,7 @@ func InstallService(exePath, cfgPath, logFilePath string, comp Component) error 
 	}
 
 	if isInstalled(svc) {
-		return fmt.Errorf("%w: %s", ErrServiceAlreadyInstalled, serviceName(comp))
+		return fmt.Errorf("%w: %s", ErrServiceAlreadyInstalled, ServiceName(comp))
 	}
 
 	if err = svc.Install(); err != nil {
@@ -175,7 +185,7 @@ func InstallService(exePath, cfgPath, logFilePath string, comp Component) error 
 }
 
 // UninstallService stops and removes a specific component's system service.
-func UninstallService(_ *config.Config, comp Component) error {
+func UninstallService(comp Component) error {
 	svc, err := existingService(comp)
 	if err != nil {
 		return err
@@ -198,7 +208,7 @@ func UninstallService(_ *config.Config, comp Component) error {
 }
 
 // StartService starts a specific component's system service.
-func StartService(_ *config.Config, comp Component) error {
+func StartService(comp Component) error {
 	svc, err := existingService(comp)
 	if err != nil {
 		return err
@@ -216,7 +226,7 @@ func StartService(_ *config.Config, comp Component) error {
 }
 
 // StopService stops a specific component's system service.
-func StopService(_ *config.Config, comp Component) error {
+func StopService(comp Component) error {
 	svc, err := existingService(comp)
 	if err != nil {
 		return err
@@ -234,7 +244,7 @@ func StopService(_ *config.Config, comp Component) error {
 }
 
 // RestartService restarts a specific component's system service.
-func RestartService(_ *config.Config, comp Component) error {
+func RestartService(comp Component) error {
 	svc, err := existingService(comp)
 	if err != nil {
 		return err
@@ -262,13 +272,13 @@ func isInstalled(svc kservice.Service) bool {
 // existingService returns a handle for a registered component service, or
 // ErrServiceNotInstalled when the registry has no such service.
 func existingService(comp Component) (kservice.Service, error) {
-	svc, err := kservice.New(&LMDService{}, &kservice.Config{Name: serviceName(comp)})
+	svc, err := kservice.New(&LMDService{}, &kservice.Config{Name: ServiceName(comp)})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create service handle for %s: %w", comp, err)
 	}
 
 	if !isInstalled(svc) {
-		return nil, fmt.Errorf("%w: %s", ErrServiceNotInstalled, serviceName(comp))
+		return nil, fmt.Errorf("%w: %s", ErrServiceNotInstalled, ServiceName(comp))
 	}
 
 	return svc, nil
@@ -283,12 +293,12 @@ func IsServiceInstalled(comp Component) bool {
 
 // StatusService reports the current OS service status for a component. It
 // requires elevated privileges to query.
-func StatusService(_ *config.Config, comp Component) (*kservice.Status, error) {
+func StatusService(comp Component) (*kservice.Status, error) {
 	if err := checkPrivilege(); err != nil {
 		return nil, fmt.Errorf("status service %s: %w", comp, err)
 	}
 
-	svcConfig := &kservice.Config{Name: serviceName(comp)}
+	svcConfig := &kservice.Config{Name: ServiceName(comp)}
 	svc, err := kservice.New(&LMDService{}, svcConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create service handle for %s: %w", comp, err)

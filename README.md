@@ -169,7 +169,7 @@ Each daemon component writes to its **own log file** (default `<logs_dir>/lmd-ng
 
 ### 🔍 Scanning & Updates
 *   **`lmd-ng scan <path>`**: Perform an on-demand scan. Streams data to the local DBS. Uses the main config log path by default; pass `--log-file` to redirect to a separate scan log.
-*   **`lmd-ng update`**: Update signatures and trigger a hot-reload in the running DBS.
+*   **`lmd-ng update`**: Update signatures and, when something changed, reload the engines in the running DBS.
 *   **`lmd-ng upgrade [--force]`**: Self-upgrade binary from GitHub releases. Without `--force`, exits early if already up-to-date.
 *   **`lmd-ng status`**: Display DBS reachability, signature counts, CVD versions, quarantine, RTP config.
 *   **`lmd-ng version`**: Display binary version and commit hash.
@@ -177,7 +177,7 @@ Each daemon component writes to its **own log file** (default `<logs_dir>/lmd-ng
 ### 📥 Quarantine Management
 *   **`lmd-ng quarantine list`**: List all quarantined files.
 *   **`lmd-ng quarantine add <file>`**: Manually move a suspicious file into quarantine.
-*   **`lmd-ng quarantine restore <id|path>`**: Restore a file to its original location with full attribute preservation.
+*   **`lmd-ng quarantine restore <id|path> [--force]`**: Restore a file to its original location with full attribute preservation. An existing file at the target is never overwritten without `--force`, and a symlink at the target is always refused.
 *   **`lmd-ng quarantine restore <id|path> --to <path>`**: Export the file to a custom path for analysis. The file **remains in quarantine** (evidence preserved); the original path is recorded in `<path>.original-path.txt`.
 *   **`lmd-ng quarantine remove <id|path>`**: Permanently delete a threat (requires `--force`).
 

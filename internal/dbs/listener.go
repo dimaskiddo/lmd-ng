@@ -1,12 +1,10 @@
 package dbs
 
 import (
-	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
 	"os"
-	"runtime"
 	"syscall"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
@@ -24,76 +22,48 @@ func newListener(cfg *config.Config) (net.Listener, error) {
 		return nil, fmt.Errorf("failed to create server TLS config: %w", err)
 	}
 
-	switch cfg.Server.Network {
-	case "tcp":
-		return newTCPListener(cfg.Server.Address, cfg.Server.SocketBacklog, tlsConfig)
-
-	case "unix":
-		return newUnixListener(cfg.Server.SocketPath, cfg.Server.SocketBacklog, tlsConfig)
-
-	default:
-		// Default to unix on non-Windows, tcp on Windows
-		if runtime.GOOS == "windows" {
-			return newTCPListener(cfg.Server.Address, cfg.Server.SocketBacklog, tlsConfig)
-		}
-
-		return newUnixListener(cfg.Server.SocketPath, cfg.Server.SocketBacklog, tlsConfig)
+	network, address := cfg.Server.Endpoint()
+	if network == "tcp" {
+		return newTCPListener(address, cfg.Server.SocketBacklog, tlsConfig)
 	}
+
+	return newUnixListener(address, cfg.Server.SocketBacklog, tlsConfig)
 }
 
 // newTCPListener creates a TLS-wrapped TCP listener.
 func newTCPListener(address string, backlog int, tlsConfig *tls.Config) (net.Listener, error) {
-	lc := net.ListenConfig{
-		Control: func(network, address string, c syscall.RawConn) error {
-			return c.Control(func(fd uintptr) {
-				if err := setBacklog(fd, backlog); err != nil {
-					log.Debug("Failed to set TCP socket backlog", "error", err)
-				}
-			})
-		},
-	}
-
-	rawLn, err := lc.Listen(context.Background(), "tcp", address)
+	rawLn, err := net.Listen("tcp", address)
 	if err != nil {
 		return nil, fmt.Errorf("failed to listen on TCP %s: %w", address, err)
 	}
 
-	tlsLn := tls.NewListener(rawLn, tlsConfig)
+	applyBacklog(rawLn, backlog)
 
 	log.Info("DBS server listening on TCP", "address", address, "backlog", backlog)
-	return tlsLn, nil
+	return tls.NewListener(rawLn, tlsConfig), nil
 }
 
 // newUnixListener creates a TLS-wrapped Unix domain socket listener.
 // It cleans up any stale socket file from a previous run before binding.
 func newUnixListener(socketPath string, backlog int, tlsConfig *tls.Config) (net.Listener, error) {
-	// Remove stale socket file if it exists from a previous run
-	if _, err := os.Stat(socketPath); err == nil {
-		// Attempt to connect — if we can, another instance is running
-		testConn, dialErr := net.Dial("unix", socketPath)
-		if dialErr == nil {
+	if info, err := os.Lstat(socketPath); err == nil {
+		// A mistyped socket_path must never delete a regular file.
+		if info.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("socket path %s exists and is not a socket", socketPath)
+		}
+
+		if testConn, dialErr := net.Dial("unix", socketPath); dialErr == nil {
 			testConn.Close()
 			return nil, fmt.Errorf("another DBS instance appears to be running on socket %s", socketPath)
 		}
 
-		// Stale socket — remove it
 		log.Debug("Removing stale Unix socket", "path", socketPath)
 		if err := os.Remove(socketPath); err != nil {
 			return nil, fmt.Errorf("failed to remove stale socket %s: %w", socketPath, err)
 		}
 	}
 
-	lc := net.ListenConfig{
-		Control: func(network, address string, c syscall.RawConn) error {
-			return c.Control(func(fd uintptr) {
-				if err := setBacklog(fd, backlog); err != nil {
-					log.Debug("Failed to set Unix socket backlog", "error", err)
-				}
-			})
-		},
-	}
-
-	rawLn, err := lc.Listen(context.Background(), "unix", socketPath)
+	rawLn, err := net.Listen("unix", socketPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to listen on Unix socket %s: %w", socketPath, err)
 	}
@@ -103,8 +73,33 @@ func newUnixListener(socketPath string, backlog int, tlsConfig *tls.Config) (net
 		return nil, fmt.Errorf("failed to set permissions on socket %s: %w", socketPath, err)
 	}
 
-	tlsLn := tls.NewListener(rawLn, tlsConfig)
+	applyBacklog(rawLn, backlog)
 
 	log.Info("DBS server listening on Unix socket", "path", socketPath, "backlog", backlog)
-	return tlsLn, nil
+	return tls.NewListener(rawLn, tlsConfig), nil
+}
+
+// applyBacklog re-issues listen(2) on the bound socket. It cannot run in
+// ListenConfig.Control: that hook fires before bind, and listen on an unbound
+// TCP socket auto-binds a random port, making Go's own bind fail.
+func applyBacklog(ln net.Listener, backlog int) {
+	sc, ok := ln.(syscall.Conn)
+	if !ok {
+		return
+	}
+
+	rc, err := sc.SyscallConn()
+	if err != nil {
+		log.Debug("Failed to access listener socket for backlog", "error", err)
+		return
+	}
+
+	var setErr error
+	if err := rc.Control(func(fd uintptr) { setErr = setBacklog(fd, backlog) }); err != nil {
+		setErr = err
+	}
+
+	if setErr != nil {
+		log.Debug("Failed to set socket backlog", "backlog", backlog, "error", setErr)
+	}
 }

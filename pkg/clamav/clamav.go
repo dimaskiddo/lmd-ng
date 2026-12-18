@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -49,15 +50,6 @@ func (db *ClamAVSignatureDB) TotalSignatures() int {
 	return db.HDB.TotalCount() + db.MDB.TotalCount() + db.NDB.TotalCount()
 }
 
-// CVDVersion returns the version number for the named CVD/CLD database.
-func (db *ClamAVSignatureDB) CVDVersion(dbName string) (int, bool) {
-	hdr, ok := db.CVDVersions[dbName]
-	if !ok {
-		return 0, false
-	}
-	return hdr.Version, true
-}
-
 // LoadFromDirectory loads all ClamAV signature databases from the given directory.
 // It searches for .cvd, .cld, and flat signature files (.hdb, .hsb, .ndb, .mdb, .msb).
 func LoadFromDirectory(clamAVDir string) (*ClamAVSignatureDB, error) {
@@ -67,29 +59,8 @@ func LoadFromDirectory(clamAVDir string) (*ClamAVSignatureDB, error) {
 		return nil, fmt.Errorf("ClamAV database directory does not exist: %s", clamAVDir)
 	}
 
-	cvdFiles := []string{"main.cvd", "daily.cvd", "bytecode.cvd"}
-	for _, cvdName := range cvdFiles {
-		cvdPath := filepath.Join(clamAVDir, cvdName)
-		if _, err := os.Stat(cvdPath); err == nil {
-			slog.Info("Loading ClamAV CVD file", "path", cvdPath)
-
-			if err := db.loadCVD(cvdPath); err != nil {
-				slog.Warn("Failed to load CVD file, skipping", "path", cvdPath, "error", err)
-			}
-		}
-	}
-
-	// Then, try CLD files (may be uncompressed or repackaged)
-	cldFiles := []string{"main.cld", "daily.cld", "bytecode.cld"}
-	for _, cldName := range cldFiles {
-		cldPath := filepath.Join(clamAVDir, cldName)
-		if _, err := os.Stat(cldPath); err == nil {
-			slog.Info("Loading ClamAV CLD file", "path", cldPath)
-
-			if err := db.loadCVD(cldPath); err != nil {
-				slog.Warn("Failed to load CLD file, skipping", "path", cldPath, "error", err)
-			}
-		}
+	for _, base := range []string{"main", "daily", "bytecode"} {
+		db.loadNewestContainer(clamAVDir, base)
 	}
 
 	flatExtensions := map[string]string{
@@ -141,6 +112,60 @@ func LoadFromDirectory(clamAVDir string) (*ClamAVSignatureDB, error) {
 	return db, nil
 }
 
+// loadNewestContainer loads base.cvd or base.cld, whichever is newer. freshclam
+// leaves both after an incremental update and loading both doubles the memory.
+func (db *ClamAVSignatureDB) loadNewestContainer(dir, base string) {
+	type candidate struct {
+		path    string
+		version int
+	}
+
+	var candidates []candidate
+
+	for _, ext := range []string{".cvd", ".cld"} {
+		path := filepath.Join(dir, base+ext)
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+
+		version := -1
+		if hdr, err := ReadCVDHeader(path); err == nil {
+			version = hdr.Version
+		}
+
+		candidates = append(candidates, candidate{path, version})
+	}
+
+	slices.SortStableFunc(candidates, func(a, b candidate) int { return b.version - a.version })
+
+	for _, c := range candidates {
+		slog.Info("Loading ClamAV container", "path", c.path, "version", c.version)
+
+		err := db.loadCVD(c.path)
+		if err == nil {
+			return
+		}
+
+		slog.Warn("Failed to load ClamAV container, skipping", "path", c.path, "error", err)
+	}
+}
+
+// ReadCVDHeader parses the 512-byte header of a CVD/CLD file.
+func ReadCVDHeader(path string) (*CVDHeader, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	buf := make([]byte, 512)
+	if _, err := io.ReadFull(f, buf); err != nil {
+		return nil, fmt.Errorf("failed to read CVD header from %s: %w", path, err)
+	}
+
+	return parseCVDHeader(string(buf))
+}
+
 // loadCVD loads signatures from a single .cvd or .cld container file.
 // The CVD format: 512-byte text header + tar.gz payload.
 func (db *ClamAVSignatureDB) loadCVD(filePath string) error {
@@ -169,13 +194,6 @@ func (db *ClamAVSignatureDB) loadCVD(filePath string) error {
 
 		// Retain CVD header metadata for status reporting
 		db.CVDVersions[filepath.Base(filePath)] = *cvdHeader
-
-		// Pre-allocate signature stores using known count from header
-		if cvdHeader.NumSigs > 0 {
-			db.HDB.PrepareCapacity(cvdHeader.NumSigs)
-			db.MDB.PrepareCapacity(cvdHeader.NumSigs)
-			db.NDB.PrepareCapacity(cvdHeader.NumSigs)
-		}
 	}
 
 	// The rest of the file is a tar.gz archive.

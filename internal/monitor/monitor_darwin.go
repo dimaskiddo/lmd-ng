@@ -8,12 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fsnotify/fsevents"
 
 	"github.com/dimaskiddo/lmd-ng/internal/log"
-	"github.com/dimaskiddo/lmd-ng/internal/quarantine"
 	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
 
@@ -21,8 +21,9 @@ import (
 // FSEvents natively supports recursive directory watching without requiring
 // a file descriptor per watched directory, eliminating kqueue limits entirely.
 type darwinMonitor struct {
-	parent  *Monitor
-	streams []*fsevents.EventStream
+	parent   *Monitor
+	streams  []*fsevents.EventStream
+	stopOnce sync.Once
 }
 
 func newPlatformMonitor(m *Monitor) (monitorImpl, error) {
@@ -71,21 +72,7 @@ func (dm *darwinMonitor) isExcluded(eventPath string) bool {
 
 // handleEvent processes a single FSEvents event.
 func (dm *darwinMonitor) handleEvent(ctx context.Context, path string, flags fsevents.EventFlags) {
-	if quarantine.IsQuarantineArtifact(path) {
-		return
-	}
-
-	scanTmpDir := filepath.Join(dm.parent.cfg.App.BasePath, "tmp")
-	if strings.HasPrefix(filepath.Base(path), "lmd-scan-") &&
-		strings.HasPrefix(path, scanTmpDir+string(filepath.Separator)) {
-		return
-	}
-
-	if util.IsOrphanTempPath(path) {
-		return
-	}
-
-	if util.IsLockFilePath(path) {
+	if dm.parent.ignoredPath(path) {
 		return
 	}
 
@@ -95,13 +82,12 @@ func (dm *darwinMonitor) handleEvent(ctx context.Context, path string, flags fse
 		return
 	}
 
-	// Log only events that survive all exclusion filters
 	log.Debug("Monitor event received", "path", path, "flags", fmt.Sprintf("0x%x", flags))
 
 	// Handle directory events before the general dir-skip
 	if statErr == nil && info.IsDir() {
-		if flags&fsevents.ItemRemoved != 0 {
-			log.Info("Directory removed, removing from monitor", "path", path, "backend", "fsevents")
+		if flags&(fsevents.ItemCreated|fsevents.ItemRenamed) != 0 {
+			dm.parent.scanNewTree(ctx, path)
 		}
 		return
 	}
@@ -132,18 +118,7 @@ func (dm *darwinMonitor) handleEvent(ctx context.Context, path string, flags fse
 
 		log.Info("File system event detected, triggering scan", "file", path, "event", opString)
 
-		results, quarantined := dm.parent.scanFunc(ctx, path)
-		if quarantined && len(results) > 0 {
-			if dm.parent.notifier != nil {
-				dm.parent.wg.Add(1)
-				go func() {
-					defer dm.parent.wg.Done()
-					if err := dm.parent.notifier.SendQuarantineNotification(ctx, path, results[0].SignatureName); err != nil {
-						log.Error("Failed to send quarantine notification", "error", err)
-					}
-				}()
-			}
-		}
+		dm.parent.scanAndNotify(ctx, path)
 	} else {
 		log.Debug("Monitor event skipped (non-actionable flags)", "path", path, "flags", fmt.Sprintf("0x%x", flags))
 	}
@@ -157,13 +132,29 @@ func (dm *darwinMonitor) Start(ctx context.Context) error {
 	// dispatch queue from blocking on the first callback.
 	merged := make(chan fsevents.Event, 4096)
 
+	// FSEvents never closes a stream's Events channel, so each reader must
+	// also watch ctx or it would outlive the monitor.
 	for _, es := range dm.streams {
 		dm.parent.wg.Add(1)
 		go func(events chan []fsevents.Event) {
 			defer dm.parent.wg.Done()
-			for batch := range events {
-				for _, ev := range batch {
-					merged <- ev
+			for {
+				select {
+				case batch, ok := <-events:
+					if !ok {
+						return
+					}
+
+					for _, ev := range batch {
+						select {
+						case merged <- ev:
+						case <-ctx.Done():
+							return
+						}
+					}
+
+				case <-ctx.Done():
+					return
 				}
 			}
 		}(es.Events)
@@ -184,32 +175,29 @@ func (dm *darwinMonitor) Start(ctx context.Context) error {
 	for {
 		select {
 		case ev := <-merged:
-			dm.parent.sem <- struct{}{}
-			dm.parent.wg.Add(1)
-			go func() {
-				defer func() {
-					<-dm.parent.sem
-					dm.parent.wg.Done()
-				}()
-				dm.handleEvent(ctx, ev.Path, ev.Flags)
-			}()
+			dm.parent.enqueue(ctx, func() { dm.handleEvent(ctx, ev.Path, ev.Flags) })
 
 		case <-ctx.Done():
 			log.Info("File system monitor stopped", "backend", "fsevents")
-			for _, es := range dm.streams {
-				es.Stop()
-			}
+			dm.stopStreams()
 
 			return nil
 		}
 	}
 }
 
+// stopStreams stops every FSEvents stream once; Start and Stop can both reach it.
+func (dm *darwinMonitor) stopStreams() {
+	dm.stopOnce.Do(func() {
+		for _, es := range dm.streams {
+			es.Stop()
+		}
+	})
+}
+
 // Stop stops all FSEvent streams and waits for in-flight goroutines to complete.
 func (dm *darwinMonitor) Stop() error {
-	for _, es := range dm.streams {
-		es.Stop()
-	}
+	dm.stopStreams()
 
 	dm.parent.wg.Wait()
 	return nil

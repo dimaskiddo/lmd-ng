@@ -2,13 +2,8 @@ package scanner
 
 import (
 	"context"
-	"crypto/md5"
-	"crypto/sha1"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -16,6 +11,7 @@ import (
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
+	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
 
 // ScanResult represents a single detected malware match within a file.
@@ -34,6 +30,12 @@ type SignatureEngine interface {
 	Name() string
 }
 
+// digestEngine is implemented by hash engines that can reuse whole-file
+// digests computed once for all engines.
+type digestEngine interface {
+	scanDigests(ctx context.Context, r io.ReadSeeker, filePath string, d fileDigests) ([]*ScanResult, error)
+}
+
 // HeuristicScanner is an optional interface for engines that perform pattern
 // (HEX, NDB) matching in a separate pass.
 type HeuristicScanner interface {
@@ -43,23 +45,16 @@ type HeuristicScanner interface {
 // LMDSignatureScanner implements the SignatureEngine interface for LMD native signatures.
 type LMDSignatureScanner struct {
 	cfg           *config.Config
-	md5Scanner    *md5Scanner
-	sha256Scanner *sha256Scanner
+	md5Scanner    *hashScanner
+	sha256Scanner *hashScanner
 	hexScanner    *hexScanner
 	clamavScanner *clamav.ClamAVSignatureDB
 }
 
 // NewLMDSignatureScanner creates a new LMD native signature scanner.
 func NewLMDSignatureScanner(cfg *config.Config) (*LMDSignatureScanner, error) {
-	md5S, err := newMD5Scanner(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create MD5 scanner: %w", err)
-	}
-
-	sha256S, err := newSHA256Scanner(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create SHA256 scanner: %w", err)
-	}
+	md5S := newHashScanner(cfg, "md5", 32)
+	sha256S := newHashScanner(cfg, "sha256", 64)
 
 	hexS, err := newHexScanner(cfg)
 	if err != nil {
@@ -103,174 +98,62 @@ func NewLMDSignatureScanner(cfg *config.Config) (*LMDSignatureScanner, error) {
 
 // Scan implements the SignatureEngine interface for LMDSignatureScanner.
 func (s *LMDSignatureScanner) Scan(ctx context.Context, r io.ReadSeeker, filePath string) ([]*ScanResult, error) {
-	md5Hasher := md5.New()
-	sha1Hasher := sha1.New()
-	sha256Hasher := sha256.New()
-	multiWriter := io.MultiWriter(md5Hasher, sha1Hasher, sha256Hasher)
-
-	if _, err := r.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("failed to seek reader to start for hash: %w", err)
+	d, err := computeDigests(ctx, r)
+	if err != nil {
+		return nil, err
 	}
 
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
+	return s.scanDigests(ctx, r, filePath, d)
+}
+
+func (s *LMDSignatureScanner) scanDigests(ctx context.Context, r io.ReadSeeker, filePath string, d fileDigests) ([]*ScanResult, error) {
+	if name := s.md5Scanner.Check(d.md5, filePath); name != "" {
+		return single(name, "MD5", filePath, "md5."+d.md5), nil
 	}
 
-	buf := make([]byte, 32*1024)
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-		}
-		n, readErr := r.Read(buf)
-		if n > 0 {
-			if _, wErr := multiWriter.Write(buf[:n]); wErr != nil {
-				return nil, fmt.Errorf("hash write failed: %w", wErr)
-			}
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return nil, fmt.Errorf("failed to calculate hash: %w", readErr)
-		}
+	if name := s.sha256Scanner.Check(d.sha256, filePath); name != "" {
+		return single(name, "SHA256", filePath, "sha256."+d.sha256), nil
 	}
 
-	md5Hash := hex.EncodeToString(md5Hasher.Sum(nil))
-	sha1Hash := hex.EncodeToString(sha1Hasher.Sum(nil))
-	sha256Hash := hex.EncodeToString(sha256Hasher.Sum(nil))
-
-	if sigName := s.md5Scanner.Check(md5Hash, filePath); sigName != "" {
-		return []*ScanResult{{
-			SignatureName: sigName,
-			SignatureType: "MD5",
-			FilePath:      filePath,
-			DetectionID:   fmt.Sprintf("md5.%s", md5Hash),
-		}}, nil
+	if s.clamavScanner == nil {
+		return nil, nil
 	}
 
-	if sigName := s.sha256Scanner.Check(sha256Hash, filePath); sigName != "" {
-		return []*ScanResult{{
-			SignatureName: sigName,
-			SignatureType: "SHA256",
-			FilePath:      filePath,
-			DetectionID:   fmt.Sprintf("sha256.%s", sha256Hash),
-		}}, nil
+	allowlisted := s.isPathAllowlisted(filePath)
+
+	if hit := lookupHDB(s.clamavScanner.HDB, d); hit != nil {
+		if allowlisted {
+			log.Warn("RFXN hash match suppressed by allowlist", "file", filePath, "signature", hit.name, "hash_type", hit.kind)
+			return nil, nil
+		}
+
+		return single(hit.name, "RFXN-"+strings.ToUpper(hit.kind), filePath, "rfxn."+hit.kind+"."+hit.hash), nil
 	}
 
-	if s.clamavScanner != nil {
-		var fileSize int64 = -1
-		if file, ok := r.(*os.File); ok {
-			if info, err := file.Stat(); err == nil {
-				fileSize = info.Size()
-			}
-		} else {
-			if size, err := r.Seek(0, io.SeekEnd); err == nil {
-				fileSize = size
-			}
-		}
-
-		if entry, found := s.clamavScanner.HDB.LookupMD5(md5Hash, fileSize); found {
-			if s.isPathAllowlisted(filePath) {
-				log.Warn("RFXN-MD5 match suppressed by allowlist", "file", filePath, "signature", entry.Name)
-			} else {
-				return []*ScanResult{{
-					SignatureName: entry.Name,
-					SignatureType: "RFXN-MD5",
-					FilePath:      filePath,
-					DetectionID:   fmt.Sprintf("rfxn.md5.%s", md5Hash),
-				}}, nil
-			}
-		}
-
-		if entry, found := s.clamavScanner.HDB.LookupSHA1(sha1Hash, fileSize); found {
-			if s.isPathAllowlisted(filePath) {
-				log.Warn("RFXN-SHA1 match suppressed by allowlist", "file", filePath, "signature", entry.Name)
-			} else {
-				return []*ScanResult{{
-					SignatureName: entry.Name,
-					SignatureType: "RFXN-SHA1",
-					FilePath:      filePath,
-					DetectionID:   fmt.Sprintf("rfxn.sha1.%s", sha1Hash),
-				}}, nil
-			}
-		}
-
-		if entry, found := s.clamavScanner.HDB.LookupSHA256(sha256Hash, fileSize); found {
-			if s.isPathAllowlisted(filePath) {
-				log.Warn("RFXN-SHA256 match suppressed by allowlist", "file", filePath, "signature", entry.Name)
-			} else {
-				return []*ScanResult{{
-					SignatureName: entry.Name,
-					SignatureType: "RFXN-SHA256",
-					FilePath:      filePath,
-					DetectionID:   fmt.Sprintf("rfxn.sha256.%s", sha256Hash),
-				}}, nil
-			}
-		}
+	if allowlisted {
+		return nil, nil
 	}
 
-	if s.clamavScanner != nil && s.clamavScanner.MDB.TotalCount() > 0 {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-		}
+	hit, err := lookupMDB(ctx, r, s.clamavScanner.MDB)
+	if err != nil {
+		return nil, err
+	}
 
-		if _, err := r.Seek(0, io.SeekStart); err == nil {
-			magicBuf := make([]byte, 512)
-			n, readErr := io.ReadFull(r, magicBuf)
-			if readErr != nil && readErr != io.ErrUnexpectedEOF && readErr != io.EOF {
-				log.Debug("Failed to read magic bytes for RFXN PE detection", "error", readErr)
-			}
-			if n > 0 {
-				if detectMagicType(magicBuf[:n]) == magicTypePE {
-					sections, peErr := ParsePESections(ctx, r)
-					if peErr == nil {
-						for _, section := range sections {
-							select {
-							case <-ctx.Done():
-								return nil, ctx.Err()
-							default:
-							}
-							if s.isPathAllowlisted(filePath) {
-								break
-							}
-							if entry, ok := s.clamavScanner.MDB.LookupMD5(section.MD5, section.Size); ok {
-								return []*ScanResult{{
-									SignatureName: entry.Name,
-									SignatureType: "RFXN-MDB",
-									FilePath:      filePath,
-									DetectionID:   fmt.Sprintf("rfxn.mdb.%s.%s", section.Name, section.MD5),
-								}}, nil
-							}
-							if entry, ok := s.clamavScanner.MDB.LookupSHA1(section.SHA1, section.Size); ok {
-								return []*ScanResult{{
-									SignatureName: entry.Name,
-									SignatureType: "RFXN-MDB",
-									FilePath:      filePath,
-									DetectionID:   fmt.Sprintf("rfxn.mdb.%s.%s", section.Name, section.SHA1),
-								}}, nil
-							}
-							if entry, ok := s.clamavScanner.MDB.LookupSHA256(section.SHA256, section.Size); ok {
-								return []*ScanResult{{
-									SignatureName: entry.Name,
-									SignatureType: "RFXN-MDB",
-									FilePath:      filePath,
-									DetectionID:   fmt.Sprintf("rfxn.mdb.%s.%s", section.Name, section.SHA256),
-								}}, nil
-							}
-						}
-					}
-				}
-			}
-		}
+	if hit != nil {
+		return single(hit.name, "RFXN-MDB", filePath, "rfxn.mdb."+hit.section+"."+hit.hash), nil
 	}
 
 	return nil, nil
+}
+
+// single builds a one-element result list.
+func single(name, sigType, filePath, detectionID string) []*ScanResult {
+	return []*ScanResult{{
+		SignatureName: name,
+		SignatureType: sigType,
+		FilePath:      filePath,
+		DetectionID:   detectionID,
+	}}
 }
 
 // ScanHeuristics performs heuristic pattern scanning (HEX + NDB) for the LMD
@@ -302,37 +185,16 @@ func (s *LMDSignatureScanner) ScanHeuristics(ctx context.Context, r io.ReadSeeke
 		return nil, fmt.Errorf("failed to read content for heuristic scan: %w", err)
 	}
 
-	// Determine fileSize for NDB matching
-	var fileSize int64 = -1
-	if file, ok := r.(*os.File); ok {
-		if info, err := file.Stat(); err == nil {
-			fileSize = info.Size()
-		}
-	} else {
-		if size, err := r.Seek(0, io.SeekEnd); err == nil {
-			fileSize = size
-		}
-	}
-
 	if hexOn {
 		if matches := s.hexScanner.Check(ctx, content, filePath); len(matches) > 0 {
-			return []*ScanResult{{
-				SignatureName: matches[0],
-				SignatureType: "HEX",
-				FilePath:      filePath,
-				DetectionID:   fmt.Sprintf("hex.%s", matches[0]),
-			}}, nil
+			return single(matches[0], "HEX", filePath, "hex."+matches[0]), nil
 		}
 	}
 
 	if ndbOn {
-		if matches := s.clamavScanner.NDB.Match(ctx, content, fileSize); len(matches) > 0 {
-			return []*ScanResult{{
-				SignatureName: matches[0],
-				SignatureType: "RFXN-NDB",
-				FilePath:      filePath,
-				DetectionID:   fmt.Sprintf("rfxn.ndb.%s", matches[0]),
-			}}, nil
+		// Size is read after the content so the file cursor position is irrelevant.
+		if matches := s.clamavScanner.NDB.Match(ctx, content, streamSize(r)); len(matches) > 0 {
+			return single(matches[0], "RFXN-NDB", filePath, "rfxn.ndb."+matches[0]), nil
 		}
 	}
 
@@ -381,11 +243,11 @@ func (s *LMDSignatureScanner) RFXNCount() int {
 	return total
 }
 
-// isPathAllowlisted reports whether filePath starts with a configured
-// HashAllowlistPaths prefix.
+// isPathAllowlisted reports whether filePath is under a configured
+// HashAllowlistPaths directory.
 func (s *LMDSignatureScanner) isPathAllowlisted(filePath string) bool {
 	for _, prefix := range s.cfg.Scanner.HashAllowlistPaths {
-		if strings.HasPrefix(filePath, prefix) {
+		if util.HasPathPrefix(filePath, prefix) {
 			return true
 		}
 	}
@@ -401,7 +263,6 @@ type ClamAVSignatureEngine struct {
 // NewClamAVSignatureEngine creates a new ClamAV signature scanner by loading
 // all signature databases from the configured ClamAV directory.
 func NewClamAVSignatureEngine(cfg *config.Config) (*ClamAVSignatureEngine, error) {
-	// Resolve the ClamAV DB path
 	clamDBPath := cfg.Scanner.ClamAVDBPath
 	if clamDBPath == "" {
 		clamDBPath = cfg.App.ClamAVDir
@@ -437,140 +298,26 @@ func NewClamAVSignatureEngine(cfg *config.Config) (*ClamAVSignatureEngine, error
 
 // Scan implements the SignatureEngine interface for ClamAVSignatureEngine.
 func (s *ClamAVSignatureEngine) Scan(ctx context.Context, r io.ReadSeeker, filePath string) ([]*ScanResult, error) {
-	var fileSize int64 = -1
-	if file, ok := r.(*os.File); ok {
-		if info, err := file.Stat(); err == nil {
-			fileSize = info.Size()
-		}
-	} else {
-		if size, err := r.Seek(0, io.SeekEnd); err == nil {
-			fileSize = size
-		}
+	d, err := computeDigests(ctx, r)
+	if err != nil {
+		return nil, err
 	}
 
-	if _, err := r.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("failed to seek to start for hash computation: %w", err)
+	return s.scanDigests(ctx, r, filePath, d)
+}
+
+func (s *ClamAVSignatureEngine) scanDigests(ctx context.Context, r io.ReadSeeker, filePath string, d fileDigests) ([]*ScanResult, error) {
+	if hit := lookupHDB(s.db.HDB, d); hit != nil {
+		return single(hit.name, "ClamAV-"+strings.ToUpper(hit.kind), filePath, "clamav."+hit.kind+"."+hit.hash), nil
 	}
 
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
+	hit, err := lookupMDB(ctx, r, s.db.MDB)
+	if err != nil {
+		return nil, err
 	}
 
-	md5Hasher := md5.New()
-	sha1Hasher := sha1.New()
-	sha256Hasher := sha256.New()
-	multiHashWriter := io.MultiWriter(md5Hasher, sha1Hasher, sha256Hasher)
-
-	buf := make([]byte, 32*1024)
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-		}
-		n, readErr := r.Read(buf)
-		if n > 0 {
-			if _, wErr := multiHashWriter.Write(buf[:n]); wErr != nil {
-				return nil, fmt.Errorf("hash write failed: %w", wErr)
-			}
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return nil, fmt.Errorf("failed to compute file hashes: %w", readErr)
-		}
-	}
-
-	md5Hash := hex.EncodeToString(md5Hasher.Sum(nil))
-	sha1Hash := hex.EncodeToString(sha1Hasher.Sum(nil))
-	sha256Hash := hex.EncodeToString(sha256Hasher.Sum(nil))
-
-	if entry, found := s.db.HDB.LookupMD5(md5Hash, fileSize); found {
-		return []*ScanResult{{
-			SignatureName: entry.Name,
-			SignatureType: "ClamAV-MD5",
-			FilePath:      filePath,
-			DetectionID:   fmt.Sprintf("clamav.md5.%s", md5Hash),
-		}}, nil
-	}
-
-	if entry, found := s.db.HDB.LookupSHA1(sha1Hash, fileSize); found {
-		return []*ScanResult{{
-			SignatureName: entry.Name,
-			SignatureType: "ClamAV-SHA1",
-			FilePath:      filePath,
-			DetectionID:   fmt.Sprintf("clamav.sha1.%s", sha1Hash),
-		}}, nil
-	}
-
-	if entry, found := s.db.HDB.LookupSHA256(sha256Hash, fileSize); found {
-		return []*ScanResult{{
-			SignatureName: entry.Name,
-			SignatureType: "ClamAV-SHA256",
-			FilePath:      filePath,
-			DetectionID:   fmt.Sprintf("clamav.sha256.%s", sha256Hash),
-		}}, nil
-	}
-
-	if s.db.MDB.TotalCount() > 0 {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-		}
-
-		if _, err := r.Seek(0, io.SeekStart); err == nil {
-			magicBuf := make([]byte, 512)
-			n, readErr := io.ReadFull(r, magicBuf)
-			if readErr != nil && readErr != io.ErrUnexpectedEOF && readErr != io.EOF {
-				log.Debug("Failed to read magic bytes for ClamAV PE detection", "error", readErr)
-			}
-			if n > 0 {
-				magicType := detectMagicType(magicBuf[:n])
-
-				if magicType == magicTypePE {
-					sections, err := ParsePESections(ctx, r)
-					if err == nil {
-						for _, section := range sections {
-							select {
-							case <-ctx.Done():
-								return nil, ctx.Err()
-							default:
-							}
-							if entry, ok := s.db.MDB.LookupMD5(section.MD5, section.Size); ok {
-								return []*ScanResult{{
-									SignatureName: entry.Name,
-									SignatureType: "ClamAV-MDB",
-									FilePath:      filePath,
-									DetectionID:   fmt.Sprintf("clamav.mdb.%s.%s", section.Name, section.MD5),
-								}}, nil
-							}
-
-							if entry, ok := s.db.MDB.LookupSHA1(section.SHA1, section.Size); ok {
-								return []*ScanResult{{
-									SignatureName: entry.Name,
-									SignatureType: "ClamAV-MDB",
-									FilePath:      filePath,
-									DetectionID:   fmt.Sprintf("clamav.mdb.%s.%s", section.Name, section.SHA1),
-								}}, nil
-							}
-
-							if entry, ok := s.db.MDB.LookupSHA256(section.SHA256, section.Size); ok {
-								return []*ScanResult{{
-									SignatureName: entry.Name,
-									SignatureType: "ClamAV-MDB",
-									FilePath:      filePath,
-									DetectionID:   fmt.Sprintf("clamav.mdb.%s.%s", section.Name, section.SHA256),
-								}}, nil
-							}
-						}
-					}
-				}
-			}
-		}
+	if hit != nil {
+		return single(hit.name, "ClamAV-MDB", filePath, "clamav.mdb."+hit.section+"."+hit.hash), nil
 	}
 
 	return nil, nil
@@ -583,17 +330,7 @@ func (s *ClamAVSignatureEngine) ScanHeuristics(ctx context.Context, r io.ReadSee
 		return nil, nil
 	}
 
-	// Determine file size for NDB matching
-	var fileSize int64 = -1
-	if file, ok := r.(*os.File); ok {
-		if info, err := file.Stat(); err == nil {
-			fileSize = info.Size()
-		}
-	} else {
-		if size, err := r.Seek(0, io.SeekEnd); err == nil {
-			fileSize = size
-		}
-	}
+	fileSize := streamSize(r)
 
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return nil, fmt.Errorf("failed to seek to start for NDB scan: %w", err)
@@ -616,20 +353,8 @@ func (s *ClamAVSignatureEngine) ScanHeuristics(ctx context.Context, r io.ReadSee
 	}
 
 	var results []*ScanResult
-	ndbMatches := s.db.NDB.Match(ctx, content, fileSize)
-	for _, sigName := range ndbMatches {
-		select {
-		case <-ctx.Done():
-			return results, ctx.Err()
-		default:
-		}
-
-		results = append(results, &ScanResult{
-			SignatureName: sigName,
-			SignatureType: "ClamAV-NDB",
-			FilePath:      filePath,
-			DetectionID:   fmt.Sprintf("clamav.ndb.%s", sigName),
-		})
+	for _, sigName := range s.db.NDB.Match(ctx, content, fileSize) {
+		results = append(results, single(sigName, "ClamAV-NDB", filePath, "clamav.ndb."+sigName)...)
 	}
 
 	return results, nil

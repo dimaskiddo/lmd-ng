@@ -22,7 +22,7 @@ server:
   network: "unix"                    # "unix" (default) or "tcp"
   socket_path: "./lmd-ng.sock"       # Unix socket path (used when network=unix)
   address: "127.0.0.1:7890"          # TCP listen address (used when network=tcp)
-  socket_backlog: 1024               # Listen backlog for DBS server socket
+  socket_backlog: 1024               # Listen backlog for DBS server socket (no effect on Windows)
   connection_pool_limit: 256         # Max reusable DBS client connections
   stream_buffer_limit: "10M"
   tls:
@@ -32,6 +32,11 @@ server:
     cert_file: ""                    # Server certificate (auto-generated if auto_cert=true)
     key_file: ""                     # Server key
     ca_file: ""                      # CA certificate for client verification
+    # With auto_cert: false all five files are required, because clients present
+    # a certificate too. The server certificate must name `server_name` in its SANs.
+    client_cert_file: ""             # Client certificate (RTP, scan, update, status)
+    client_key_file: ""              # Client key
+    server_name: "lmd-ng-dbs"        # Name clients expect in the server certificate
 
 quarantine:
   enabled: true
@@ -60,7 +65,7 @@ scanner:
     - "hex"                           # Possible values: "hex", "ndb"
   min_filesize: 0
   max_filesize: 20M
-  max_depth: 0
+  max_depth: 0                        # Same as find -maxdepth: 1 = only files directly in the scan root (0 = unlimited)
   max_symlink_depth: 0                # Max symlink recursion depth (0 = no limit, hard cap 255)
   hex_depth: 262144                   # Maldet default: 256KB (~98.9% pattern coverage)
   cpu_limit: 0                        # 0 = auto-detect (uses half of available CPU cores)
@@ -70,7 +75,7 @@ scanner:
   ignore_groups: []
   include_regex: ""
   exclude_regex: ""
-  hash_allowlist_paths: []            # Suppress MD5/SHA256 detections under these path prefixes
+  hash_allowlist_paths: []            # Suppress hash detections under these directories (matched on path boundaries: /usr/bin does not cover /usr/binx)
   scan_ignore_file_patterns:          # Glob patterns for filename exclusion (empty = defaults below)
     # Extension shorthand: ".log" auto-expands to "*.log"
     # --- Archives ---
@@ -112,7 +117,6 @@ scheduler:
   scan_interval: "@every 4h"
 
 updater:
-  auto_upgrade_binary: false
   auto_update_signatures: true
   remote_uri_timeout: "30s"
   signature_pack_url: "https://cdn.rfxn.com/downloads/maldet-sigpack.tgz"

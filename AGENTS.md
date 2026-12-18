@@ -34,10 +34,9 @@ Rewrite Linux Malware Detect (LMD/Maldet) from Bash into a modern Golang applica
 | **Notifier** | `Notifier` interface + MultiNotifier; Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook) |
 | **Service** | OS service install/uninstall via `kardianos/service` — `dbs` and `rtp` as separate services with a startup dependency (RTP requires DBS); every operation checks the service registry first and skips (exit 0) when not installed / already installed; verified via `StatusService` when a component starts as a service (`--service`) |
 | **Upgrade** | Binary self-upgrade — GitHub Releases API, platform-specific swap (Unix: atomic rename; Windows: batch trampoline) |
-| **Config** | Viper YAML config, path resolution, SIGHUP hot-reload |
+| **Config** | Viper YAML config, path resolution, SIGHUP reload (validated, then components restart with the new config) |
 | **Log** | `log/slog` + lumberjack rotation, dual stdout+file output |
-| **Syslimits** | ulimit management (Unix) |
-| **Util** | Helpers (size parsing, symlink resolution, internet check, temp path detection) |
+| **Util** | Helpers (size parsing, symlink resolution, temp path detection) |
 
 ## Signature Types
 
@@ -74,7 +73,7 @@ lmd-ng [--config <path>]
   quarantine
     list                  # List quarantined files
     add <file>            # Manually quarantine
-    restore <id|path> [--to P]  # Restore to original path, or export to custom path (--to) keeping evidence
+    restore <id|path> [--to P] [--force]  # Restore to original path, or export to custom path (--to) keeping evidence; refuses to overwrite without --force
     remove <id|path>      # Permanently delete (requires --force)
   version
 ```
@@ -160,8 +159,8 @@ Each daemon component has its own log file: `daemon dbs/rtp --log-file` (default
 lmd-ng/
 ├── cmd/lmd-ng/           # Entry: cobra CLI (main, daemon, scan, update, upgrade, status, service, quarantine, version)
 ├── internal/
-│   ├── config/           # Viper YAML config, path resolution, hot-reload (SIGHUP)
-│   ├── dbs/              # Database Signature Server (TCP/TLS, Unix socket, connection pool, client)
+│   ├── config/           # Viper YAML config, path resolution, SIGHUP reload
+│   ├── dbs/              # Database Signature Server (TCP/TLS, Unix socket, persistent pooled connections, client)
 │   ├── rtp/              # Real-Time Protector (FS monitor client)
 │   ├── scanner/          # Signature engines, walker, scan coordinator
 │   ├── monitor/          # Platform-specific FS events (darwin/other)
@@ -173,8 +172,7 @@ lmd-ng/
 │   ├── notifier/         # Email, Telegram, Discord, and Slack notifications
 │   ├── service/          # OS service management (kardianos/service)
 │   ├── log/              # slog wrapper + lumberjack rotation
-│   ├── util/             # Helpers (size parsing, symlink resolution, internet check)
-│   └── syslimits/        # ulimit management (Unix)
+│   └── util/             # Helpers (size parsing, symlink resolution, safe open, checksums)
 ├── pkg/clamav/           # Public ClamAV DB parser (pure Go)
 ├── docs/
 │   ├── ARCHITECTURE.md   # Module map, component internals, data flows

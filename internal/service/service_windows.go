@@ -32,3 +32,13 @@ func checkPrivilege() error {
 
 	return nil
 }
+
+// serviceDependencies lists the services the SCM must start first.
+func serviceDependencies(comp Component) []string {
+	var names []string
+	for _, dep := range Dependencies[comp] {
+		names = append(names, ServiceName(dep))
+	}
+
+	return names
+}

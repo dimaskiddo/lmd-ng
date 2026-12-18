@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,17 @@ import (
 	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
 
+const (
+	// idleTimeout must exceed the client's connectionIdleTimeout so the server
+	// never drops a connection the client still considers reusable.
+	idleTimeout = 5 * time.Minute
+
+	// chunkTimeout bounds a stalled client mid-stream.
+	chunkTimeout = 30 * time.Second
+
+	defaultStreamBufferLimit = 10 * 1024 * 1024
+)
+
 // Server is the centralized Database Signature Service. It loads signature
 // engines into memory once and handles scan requests from clients (RTP, scan CLI)
 // by receiving streamed file data and performing pattern matching.
@@ -29,7 +41,11 @@ type Server struct {
 	listener net.Listener
 	engines  []scanner.SignatureEngine
 	mu       sync.RWMutex
+	reloadMu sync.Mutex
 	wg       sync.WaitGroup
+
+	bufferLimit int64
+	maxFilesize int64
 
 	// EngineFactory rebuilds engines from signature databases on disk.
 	// Set by the caller (daemon command) at wiring time.
@@ -39,15 +55,35 @@ type Server struct {
 // NewServer creates a new DBS server. It builds signature engines from the
 // current configuration and prepares the network listener.
 func NewServer(cfg *config.Config, engines []scanner.SignatureEngine) (*Server, error) {
+	bufferLimit := int64(defaultStreamBufferLimit)
+	if cfg.Server.StreamBufferLimit != "" {
+		v, err := util.ParseSizeString(cfg.Server.StreamBufferLimit)
+		if err != nil || v <= 0 {
+			return nil, fmt.Errorf("invalid server.stream_buffer_limit %q", cfg.Server.StreamBufferLimit)
+		}
+		bufferLimit = v
+	}
+
+	var maxFilesize int64
+	if cfg.Scanner.MaxFilesize != "" {
+		v, err := util.ParseSizeString(cfg.Scanner.MaxFilesize)
+		if err != nil {
+			return nil, fmt.Errorf("invalid scanner.max_filesize %q: %w", cfg.Scanner.MaxFilesize, err)
+		}
+		maxFilesize = v
+	}
+
 	ln, err := newListener(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create listener: %w", err)
 	}
 
 	s := &Server{
-		cfg:      cfg,
-		listener: ln,
-		engines:  engines,
+		cfg:         cfg,
+		listener:    ln,
+		engines:     engines,
+		bufferLimit: bufferLimit,
+		maxFilesize: maxFilesize,
 	}
 
 	// Clean up temp files from prior unclean shutdowns
@@ -61,7 +97,6 @@ func NewServer(cfg *config.Config, engines []scanner.SignatureEngine) (*Server, 
 func (s *Server) Serve(ctx context.Context) error {
 	log.Info("DBS server started, waiting for connections")
 
-	// Close the listener when ctx is cancelled.
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -69,32 +104,33 @@ func (s *Server) Serve(ctx context.Context) error {
 		s.listener.Close()
 	}()
 
-	// Periodic cleanup of stale temp files.
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		s.startTempCleanup(ctx)
-	}()
+	var backoff time.Duration
 
 	for {
 		conn, err := s.listener.Accept()
 		if err != nil {
-			select {
-			case <-ctx.Done():
-				// Expected closure during shutdown
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				s.wg.Wait()
 				return nil
-
-			default:
-				if err == net.ErrClosed {
-					// Listener closed (e.g. by Shutdown or ctx cancellation goroutine)
-					s.wg.Wait()
-					return nil
-				}
-				log.Error("Failed to accept connection", "error", err)
-				continue
 			}
+
+			// Transient failures such as EMFILE would otherwise spin and flood the log.
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else if backoff *= 2; backoff > time.Second {
+				backoff = time.Second
+			}
+
+			log.Error("Failed to accept connection", "error", err, "retry_in", backoff)
+
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+			}
+			continue
 		}
+
+		backoff = 0
 
 		s.wg.Add(1)
 		go func() {
@@ -108,13 +144,9 @@ func (s *Server) Serve(ctx context.Context) error {
 func (s *Server) Shutdown() {
 	log.Info("DBS server shutting down")
 
+	// Closing a Unix listener also unlinks its socket file.
 	s.listener.Close()
 	s.wg.Wait()
-
-	// Clean up Unix socket file
-	if s.cfg.Server.Network == "unix" || s.cfg.Server.Network == "" {
-		os.Remove(s.cfg.Server.SocketPath)
-	}
 
 	log.Info("DBS server shut down successfully")
 }
@@ -125,6 +157,9 @@ func (s *Server) ReloadEngines() error {
 	if s.EngineFactory == nil {
 		return fmt.Errorf("engine factory not set, cannot reload engines")
 	}
+
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
 
 	log.Info("Reloading signature engines")
 
@@ -191,139 +226,105 @@ func (s *Server) cleanOrphanTempFiles() {
 	}
 }
 
-// startTempCleanup periodically removes stale lmd-scan-* temp files.
-func (s *Server) startTempCleanup(ctx context.Context) {
-	const cleanupInterval = 1 * time.Minute
-	const staleThreshold = 5 * time.Minute
-
-	ticker := time.NewTicker(cleanupInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			s.removeStaleTempFiles(staleThreshold)
-		}
-	}
-}
-
-// removeStaleTempFiles deletes lmd-scan-* files older than the given threshold.
-func (s *Server) removeStaleTempFiles(threshold time.Duration) {
-	tmpDir := filepath.Join(s.cfg.App.BasePath, "tmp")
-	entries, err := os.ReadDir(tmpDir)
-	if err != nil {
-		return
-	}
-
-	now := time.Now()
-	var cleaned int
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "lmd-scan-") {
-			continue
-		}
-
-		info, infoErr := entry.Info()
-		if infoErr != nil {
-			continue
-		}
-
-		if now.Sub(info.ModTime()) > threshold {
-			path := filepath.Join(tmpDir, entry.Name())
-			if removeErr := os.Remove(path); removeErr != nil {
-				log.Debug("Failed to remove stale temp file", "path", path, "error", removeErr)
-			} else {
-				cleaned++
-			}
-		}
-	}
-
-	if cleaned > 0 {
-		log.Info("Cleaned up stale temp files", "count", cleaned, "directory", tmpDir)
-	}
-}
-
-// handleConnection processes a single client connection. It reads the initial
-// message to determine the request type and dispatches accordingly.
+// handleConnection serves requests on one connection until the client closes
+// it, goes idle, or a request fails in a way that leaves the stream unusable.
 func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
 
-	// Set read deadline to prevent goroutine leak from stalled clients
-	conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error("Recovered from panic in connection handler", "panic", r, "stack", string(debug.Stack()))
+		}
+	}()
 
-	// Read the first frame to determine request type
-	msgType, payload, err := protocol.ReadFrame(conn)
-	if err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-			strings.Contains(err.Error(), "broken pipe") || strings.Contains(err.Error(), "connection reset by peer") {
-			log.Debug("Client disconnected before sending request", "error", err)
+	// Unblocks the idle read on shutdown so draining never waits out idleTimeout.
+	stop := context.AfterFunc(ctx, func() { conn.SetReadDeadline(time.Unix(1, 0)) })
+	defer stop()
+
+	for {
+		if err := conn.SetReadDeadline(time.Now().Add(idleTimeout)); err != nil {
 			return
 		}
 
-		log.Error("Failed to read initial frame from client", "error", err)
-		s.sendError(conn, fmt.Sprintf("failed to read frame: %v", err))
-		return
-	}
+		msgType, payload, err := protocol.ReadFrame(conn)
+		if err != nil {
+			if ctx.Err() != nil || isDisconnect(err) || isTimeout(err) {
+				log.Debug("Client connection closed", "error", err)
+				return
+			}
 
-	switch msgType {
-	case protocol.MsgScanRequest:
-		s.handleScanRequest(ctx, conn, payload)
-
-	case protocol.MsgPing:
-		if err := protocol.WriteFrame(conn, protocol.MsgPong, nil); err != nil {
-			log.Error("Failed to send pong", "error", err)
+			log.Error("Failed to read frame from client", "error", err)
+			s.sendError(conn, fmt.Sprintf("failed to read frame: %v", err))
+			return
 		}
 
+		if !s.dispatch(ctx, conn, msgType, payload) {
+			return
+		}
+	}
+}
+
+// dispatch handles one request and reports whether the connection can serve another.
+func (s *Server) dispatch(ctx context.Context, conn net.Conn, msgType byte, payload []byte) bool {
+	switch msgType {
+	case protocol.MsgScanRequest:
+		return s.handleScanRequest(ctx, conn, payload)
+
+	case protocol.MsgPing:
+		return s.reply(conn, protocol.MsgPong, nil)
+
 	case protocol.MsgReloadSignatures:
-		s.handleReloadRequest(conn)
+		return s.handleReloadRequest(conn)
 
 	case protocol.MsgStatusRequest:
-		s.handleStatusRequest(conn)
+		return s.handleStatusRequest(conn)
 
 	default:
 		log.Warn("Unknown message type received", "type", msgType)
 		s.sendError(conn, fmt.Sprintf("unknown message type: %d", msgType))
+		return false
 	}
 }
 
-// handleScanRequest processes a file scan request. It receives chunked file
-// data from the client via an io.Pipe, feeds it to the signature engines,
-// and sends the results back.
-func (s *Server) handleScanRequest(ctx context.Context, conn net.Conn, requestPayload []byte) {
+// handleScanRequest receives the streamed file data, runs the signature
+// engines on it and sends the results back. It returns true only when the
+// stream was consumed cleanly and the result frame was written.
+func (s *Server) handleScanRequest(ctx context.Context, conn net.Conn, requestPayload []byte) bool {
 	req, err := protocol.DecodeScanRequest(requestPayload)
 	if err != nil {
 		log.Error("Failed to decode scan request", "error", err)
 		s.sendError(conn, fmt.Sprintf("invalid scan request: %v", err))
-		return
+		return false
 	}
 
 	log.Debug("Scan request received", "file", req.FilePath, "size", req.FileSize)
 
-	var memoryBuffer *bytes.Buffer
-	var tempFile *os.File
-	var useTempFile bool
-
-	bufferLimit, err := util.ParseSizeString(s.cfg.Server.StreamBufferLimit)
-	if err != nil || bufferLimit <= 0 {
-		bufferLimit = 10 * 1024 * 1024 // Default to 10MB if invalid or empty
+	if req.FileSize < 0 {
+		s.sendError(conn, "invalid scan request: negative file size")
+		return false
 	}
 
-	if req.FileSize > bufferLimit {
-		useTempFile = true
+	if s.maxFilesize > 0 && req.FileSize > s.maxFilesize {
+		s.sendError(conn, fmt.Sprintf("file size %d exceeds max_filesize %d", req.FileSize, s.maxFilesize))
+		return false
+	}
 
+	var memoryBuffer bytes.Buffer
+	var tempFile *os.File
+
+	if req.FileSize > s.bufferLimit {
 		tmpDir := filepath.Join(s.cfg.App.BasePath, "tmp")
 		if mkdirErr := os.MkdirAll(tmpDir, 0o700); mkdirErr != nil {
 			log.Error("Failed to create temp directory", "path", tmpDir, "error", mkdirErr)
 			s.sendError(conn, "internal server error: temp directory creation failed")
-			return
+			return false
 		}
 
 		tempFile, err = os.CreateTemp(tmpDir, "lmd-scan-*")
 		if err != nil {
 			log.Error("Failed to create temp file for scan", "error", err)
 			s.sendError(conn, "internal server error: temp file creation failed")
-			return
+			return false
 		}
 		defer func() {
 			if closeErr := tempFile.Close(); closeErr != nil {
@@ -334,78 +335,79 @@ func (s *Server) handleScanRequest(ctx context.Context, conn net.Conn, requestPa
 			}
 		}()
 	} else {
-		memoryBuffer = &bytes.Buffer{}
-		if req.FileSize > 0 {
-			memoryBuffer.Grow(int(req.FileSize))
-		}
+		memoryBuffer.Grow(int(req.FileSize))
 	}
 
+	var received int64
+
+stream:
 	for {
-		// Check for shutdown before blocking on network read
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			log.Debug("Scan interrupted by shutdown", "file", req.FilePath)
 			s.sendError(conn, "server shutting down")
-			return
-		default:
+			return false
 		}
 
-		// Set per-read deadline to prevent goroutine leak from stalled clients
-		conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		conn.SetReadDeadline(time.Now().Add(chunkTimeout))
 
 		msgType, chunk, readErr := protocol.ReadFrame(conn)
 		if readErr != nil {
 			log.Error("Failed to read chunk", "error", readErr)
 			s.sendError(conn, "failed to read stream")
-			return
+			return false
 		}
 
 		switch msgType {
 		case protocol.MsgScanChunk:
-			if useTempFile {
+			received += int64(len(chunk))
+			if received > req.FileSize {
+				log.Error("Client streamed more data than declared", "file", req.FilePath, "declared", req.FileSize)
+				s.sendError(conn, "stream exceeds declared file size")
+				return false
+			}
+
+			if tempFile != nil {
 				if _, writeErr := tempFile.Write(chunk); writeErr != nil {
 					log.Error("Failed to write to temp file", "error", writeErr)
 					s.sendError(conn, "internal server error: write failed")
-					return
+					return false
 				}
 			} else {
 				memoryBuffer.Write(chunk)
 			}
 
 		case protocol.MsgScanEnd:
-			// Stream received completely, break out of loop
-			goto ScanPhase
+			break stream
 
 		default:
 			log.Error("Unexpected message type during scan", "type", msgType)
 			s.sendError(conn, "unexpected message type")
-			return
+			return false
 		}
 	}
 
-ScanPhase:
-	var seekableReader io.ReadSeeker
-	if useTempFile {
+	var data io.ReadSeeker
+	if tempFile != nil {
 		if _, err := tempFile.Seek(0, io.SeekStart); err != nil {
 			log.Error("Failed to seek temp file", "error", err)
 			s.sendError(conn, "internal server error: seek failed")
-			return
+			return false
 		}
-		seekableReader = tempFile
+		data = tempFile
 	} else {
-		seekableReader = bytes.NewReader(memoryBuffer.Bytes())
+		data = bytes.NewReader(memoryBuffer.Bytes())
 	}
 
-	// Run signature engines on the seekable reader via shared scan function
-	engines := s.getEngines()
-	allResults, scanErr := scanner.ScanDataWithEngines(ctx, engines, seekableReader, req.FilePath)
+	// Scanning can outlast the idle timeout; the next frame read resets it.
+	conn.SetReadDeadline(time.Time{})
+
+	allResults, scanErr := scanner.ScanDataWithEngines(ctx, s.getEngines(), data, req.FilePath)
 	if scanErr != nil {
 		log.Error("Scan failed", "file", req.FilePath, "error", scanErr)
 		s.sendError(conn, fmt.Sprintf("scan failed: %v", scanErr))
-		return
+		return false
 	}
 
-	// Build and send the result message
 	resultMsg := &protocol.ScanResultMessage{
 		Matched: len(allResults) > 0,
 		Results: make([]protocol.ScanResultEntry, len(allResults)),
@@ -417,42 +419,33 @@ ScanPhase:
 			SignatureType: r.SignatureType,
 			DetectionID:   r.DetectionID,
 		}
+
+		log.Info("MALWARE DETECTED (DBS)",
+			"file", r.FilePath,
+			"signature", r.SignatureName,
+			"type", r.SignatureType,
+			"detection_id", r.DetectionID)
 	}
 
-	resultPayload := protocol.EncodeScanResult(resultMsg)
-	if err := protocol.WriteFrame(conn, protocol.MsgScanResult, resultPayload); err != nil {
-		log.Error("Failed to send scan result", "file", req.FilePath, "error", err)
-	}
-
-	if len(allResults) > 0 {
-		for _, r := range allResults {
-			log.Info("MALWARE DETECTED (DBS)",
-				"file", r.FilePath,
-				"signature", r.SignatureName,
-				"type", r.SignatureType,
-				"detection_id", r.DetectionID)
-		}
-	}
+	return s.reply(conn, protocol.MsgScanResult, protocol.EncodeScanResult(resultMsg))
 }
 
 // handleReloadRequest processes a signature reload request from a client
 // (typically sent by `lmd-ng update` after writing new signatures to disk).
-func (s *Server) handleReloadRequest(conn net.Conn) {
+func (s *Server) handleReloadRequest(conn net.Conn) bool {
 	log.Info("Signature reload request received from client")
 
 	if err := s.ReloadEngines(); err != nil {
 		log.Error("Failed to reload engines", "error", err)
 		s.sendError(conn, fmt.Sprintf("reload failed: %v", err))
-		return
+		return false
 	}
 
-	if err := protocol.WriteFrame(conn, protocol.MsgReloadAck, nil); err != nil {
-		log.Error("Failed to send reload acknowledgment", "error", err)
-	}
+	return s.reply(conn, protocol.MsgReloadAck, nil)
 }
 
 // handleStatusRequest aggregates engine statistics and returns them to the client.
-func (s *Server) handleStatusRequest(conn net.Conn) {
+func (s *Server) handleStatusRequest(conn net.Conn) bool {
 	engines := s.getEngines()
 
 	data := &protocol.StatusData{
@@ -488,22 +481,27 @@ func (s *Server) handleStatusRequest(conn net.Conn) {
 	if err != nil {
 		log.Error("Failed to encode status data", "error", err)
 		s.sendError(conn, "internal server error: failed to encode status")
-		return
+		return false
 	}
 
-	if err := protocol.WriteFrame(conn, protocol.MsgStatusResponse, payload); err != nil {
-		log.Error("Failed to send status response", "error", err)
+	return s.reply(conn, protocol.MsgStatusResponse, payload)
+}
+
+// reply writes one frame and reports whether it was delivered.
+func (s *Server) reply(conn net.Conn, msgType byte, payload []byte) bool {
+	if err := protocol.WriteFrame(conn, msgType, payload); err != nil {
+		if isDisconnect(err) {
+			log.Debug("Client disconnected before reply", "type", msgType, "error", err)
+		} else {
+			log.Error("Failed to send reply", "type", msgType, "error", err)
+		}
+		return false
 	}
+
+	return true
 }
 
 // sendError sends an error message back to the client.
 func (s *Server) sendError(conn net.Conn, errMsg string) {
-	if err := protocol.WriteFrame(conn, protocol.MsgError, []byte(errMsg)); err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-			strings.Contains(err.Error(), "broken pipe") || strings.Contains(err.Error(), "connection reset by peer") {
-			log.Debug("Failed to send error to client (client disconnected)", "error", err)
-		} else {
-			log.Error("Failed to send error to client", "error", err)
-		}
-	}
+	s.reply(conn, protocol.MsgError, []byte(errMsg))
 }

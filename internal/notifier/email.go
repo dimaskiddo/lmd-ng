@@ -6,8 +6,9 @@ import (
 	"crypto/tls"
 	"fmt"
 	"html/template"
+	"net"
 	"net/smtp"
-	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,7 +16,7 @@ import (
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 )
 
-// emailHTMLTemplate is the HTML template for quarantine notification emails.
+// emailHTMLTemplate is the HTML template for detection notification emails.
 // Parsed once at EmailNotifier construction time.
 const emailHTMLTemplate = `
 <!DOCTYPE html>
@@ -34,7 +35,7 @@ const emailHTMLTemplate = `
 <body>
 <div class="container">
 	<h2>LMD-NG Malware Alert</h2>
-	<p>Malware has been detected and successfully quarantined on <strong>{{.Hostname}}</strong>.</p>
+	<p>Malware has been {{.Outcome}} on <strong>{{.Hostname}}</strong>.</p>
 	<table>
 		<tr><th>Host</th><td>{{.Hostname}}</td></tr>
 		<tr><th>Time</th><td>{{.Timestamp}}</td></tr>
@@ -69,36 +70,38 @@ func NewEmailNotifier(cfg *config.EmailNotificationConfig) *EmailNotifier {
 	}
 }
 
-// SendQuarantineNotification sends an HTML email notification indicating a file was quarantined.
-func (n *EmailNotifier) SendQuarantineNotification(ctx context.Context, filePath, signatureName string) error {
+const (
+	smtpDialTimeout = 10 * time.Second
+
+	// smtpSessionTimeout bounds the whole exchange so a hung server cannot
+	// block shutdown, which waits for in-flight notifications.
+	smtpSessionTimeout = 60 * time.Second
+)
+
+// SendDetection sends an HTML email notification for a detection.
+func (n *EmailNotifier) SendDetection(ctx context.Context, d Detection) error {
 	if !n.cfg.Enabled || len(n.cfg.Recipients) == 0 {
 		return nil
 	}
 
-	// Early context cancellation check
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
-	hostname, err := os.Hostname()
-	if err != nil {
-		log.Debug("Failed to get hostname, using fallback", "error", err)
-		hostname = "Unknown"
-	}
+	host := hostname()
 
-	// Prepare data for the template
 	data := struct {
 		Hostname      string
 		Timestamp     string
 		FilePath      string
 		SignatureName string
+		Outcome       string
 	}{
-		Hostname:      hostname,
-		Timestamp:     time.Now().Format(time.RFC1123),
-		FilePath:      filePath,
-		SignatureName: signatureName,
+		Hostname:      host,
+		Timestamp:     timestamp(),
+		FilePath:      d.FilePath,
+		SignatureName: d.Signature,
+		Outcome:       d.outcome(),
 	}
 
 	var body bytes.Buffer
@@ -106,77 +109,94 @@ func (n *EmailNotifier) SendQuarantineNotification(ctx context.Context, filePath
 		return fmt.Errorf("failed to execute email template: %w", err)
 	}
 
+	verb := "Detected"
+	if d.Quarantined {
+		verb = "Quarantined"
+	}
+
 	mime := "MIME-version: 1.0;\nContent-Type: text/html; charset=\"UTF-8\";\n\n"
-	subject := fmt.Sprintf("Subject: [LMD-NG Alert] Malware Quarantined on %s\r\n", hostname)
+	subject := fmt.Sprintf("Subject: [LMD-NG Alert] Malware %s on %s\r\n", verb, host)
 	toHeader := fmt.Sprintf("To: %s\r\n", strings.Join(n.cfg.Recipients, ","))
 	fromHeader := fmt.Sprintf("From: %s\r\n", n.cfg.Sender)
 	msg := []byte(subject + fromHeader + toHeader + mime + body.String())
-	addr := fmt.Sprintf("%s:%d", n.cfg.SMTPHost, n.cfg.SMTPPort)
 
-	var auth smtp.Auth
-	if n.cfg.SMTPUsername != "" {
-		auth = smtp.PlainAuth("", n.cfg.SMTPUsername, n.cfg.SMTPPassword, n.cfg.SMTPHost)
+	if err := n.send(ctx, msg); err != nil {
+		return err
 	}
 
-	// Send email based on SSL/TLS setting
+	log.Info("Detection notification email sent successfully", "recipients", len(n.cfg.Recipients))
+	return nil
+}
+
+// send delivers msg over implicit TLS or plain SMTP with opportunistic
+// STARTTLS (the same negotiation smtp.SendMail does), under one deadline.
+func (n *EmailNotifier) send(ctx context.Context, msg []byte) error {
+	addr := net.JoinHostPort(n.cfg.SMTPHost, strconv.Itoa(n.cfg.SMTPPort))
+	tlsConfig := &tls.Config{ServerName: n.cfg.SMTPHost}
+
+	var conn net.Conn
+	var err error
+
 	if n.cfg.SMTPUseSSLTLS {
-		tlsconfig := &tls.Config{
-			ServerName: n.cfg.SMTPHost,
-		}
-
-		dialer := &tls.Dialer{Config: tlsconfig}
-		conn, err := dialer.DialContext(ctx, "tcp", addr)
-		if err != nil {
-			return fmt.Errorf("failed to connect to SMTP server with TLS: %w", err)
-		}
-		defer conn.Close()
-
-		c, err := smtp.NewClient(conn, n.cfg.SMTPHost)
-		if err != nil {
-			return fmt.Errorf("failed to create SMTP client: %w", err)
-		}
-
-		if auth != nil {
-			if ok, _ := c.Extension("AUTH"); ok {
-				if err = c.Auth(auth); err != nil {
-					return fmt.Errorf("failed to authenticate: %w", err)
-				}
-			}
-		}
-
-		if err = c.Mail(n.cfg.Sender); err != nil {
-			return fmt.Errorf("failed to set sender: %w", err)
-		}
-
-		for _, recipient := range n.cfg.Recipients {
-			if err = c.Rcpt(recipient); err != nil {
-				return fmt.Errorf("failed to set recipient: %w", err)
-			}
-		}
-
-		w, err := c.Data()
-		if err != nil {
-			return fmt.Errorf("failed to send DATA command: %w", err)
-		}
-
-		_, err = w.Write(msg)
-		if err != nil {
-			return fmt.Errorf("failed to write email body: %w", err)
-		}
-
-		err = w.Close()
-		if err != nil {
-			return fmt.Errorf("failed to close data writer: %w", err)
-		}
-
-		c.Quit() // best-effort: the SMTP connection closes on disconnect regardless
+		conn, err = (&tls.Dialer{NetDialer: &net.Dialer{Timeout: smtpDialTimeout}, Config: tlsConfig}).DialContext(ctx, "tcp", addr)
 	} else {
-		err := smtp.SendMail(addr, auth, n.cfg.Sender, n.cfg.Recipients, msg)
-		if err != nil {
-			return fmt.Errorf("failed to send email via standard SMTP: %w", err)
+		conn, err = (&net.Dialer{Timeout: smtpDialTimeout}).DialContext(ctx, "tcp", addr)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to connect to SMTP server %s: %w", addr, err)
+	}
+
+	conn.SetDeadline(time.Now().Add(smtpSessionTimeout))
+	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Unix(1, 0)) })
+	defer stop()
+
+	c, err := smtp.NewClient(conn, n.cfg.SMTPHost)
+	if err != nil {
+		conn.Close()
+		return fmt.Errorf("failed to create SMTP client: %w", err)
+	}
+	defer c.Close()
+
+	if !n.cfg.SMTPUseSSLTLS {
+		if ok, _ := c.Extension("STARTTLS"); ok {
+			if err := c.StartTLS(tlsConfig); err != nil {
+				return fmt.Errorf("failed to start TLS: %w", err)
+			}
 		}
 	}
 
-	log.Info("Quarantine notification email sent successfully", "recipients", len(n.cfg.Recipients))
+	if n.cfg.SMTPUsername != "" {
+		if ok, _ := c.Extension("AUTH"); ok {
+			auth := smtp.PlainAuth("", n.cfg.SMTPUsername, n.cfg.SMTPPassword, n.cfg.SMTPHost)
+			if err := c.Auth(auth); err != nil {
+				return fmt.Errorf("failed to authenticate: %w", err)
+			}
+		}
+	}
+
+	if err := c.Mail(n.cfg.Sender); err != nil {
+		return fmt.Errorf("failed to set sender: %w", err)
+	}
+
+	for _, recipient := range n.cfg.Recipients {
+		if err := c.Rcpt(recipient); err != nil {
+			return fmt.Errorf("failed to set recipient: %w", err)
+		}
+	}
+
+	w, err := c.Data()
+	if err != nil {
+		return fmt.Errorf("failed to send DATA command: %w", err)
+	}
+
+	if _, err := w.Write(msg); err != nil {
+		return fmt.Errorf("failed to write email body: %w", err)
+	}
+
+	if err := w.Close(); err != nil {
+		return fmt.Errorf("failed to close data writer: %w", err)
+	}
+
+	c.Quit() // best-effort: the connection is closed on return regardless
 	return nil
 }
