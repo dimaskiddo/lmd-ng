@@ -21,7 +21,6 @@ graph LR
     end
 
     subgraph internal["internal/"]
-        ATP["atp/"]
         Config["config/"]
         Log["log/"]
         DBS["dbs/"]
@@ -46,13 +45,11 @@ graph LR
     Config --> Daemon
     Config --> Scan
     Config --> Update
-    Config --> ATP
     Log --> Daemon
     Log --> DBS
     Log --> RTP
     Log --> Scanner
     Log --> Monitor
-    Log --> ATP
 
     Daemon --> DBS
     Daemon --> RTP
@@ -60,8 +57,6 @@ graph LR
     Daemon --> Scheduler
     Daemon --> Notifier
     Daemon --> QuarantineMgr
-    Daemon --> ATP
-    ATP --> Notifier
 
     DBS --> Protocol
     DBS --> Scanner
@@ -110,7 +105,6 @@ sequenceDiagram
 
 | Component | Package | Role |
 |---|---|---|
-| **ATP** | `internal/atp/` | Anti-Tamper Protection — locks critical files via OS-level immutable/deny mechanisms. Linux: `chattr +i` + fanotify FAN_DENY + inotify detection. macOS: `chflags SF_IMMUTABLE` + periodic recheck. Windows: deny-write DACL + audit SACL + exclusive handles. |
 | **DBS** | `internal/dbs/` | Signature server — holds engines, accepts scan requests, returns results |
 | **RTP** | `internal/rtp/` | FS monitor — watches paths, streams changes to DBS, handles quarantine locally |
 | **Scanner** | `internal/scanner/` | Engine interface + LMD/ClamAV scanners + walker + coordinator |
@@ -123,7 +117,7 @@ sequenceDiagram
 | **Notifier** | `internal/notifier/` | Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook) on quarantine events |
 | **Service** | `internal/service/` | OS service install via `kardianos/service` |
 | **Config** | `internal/config/` | YAML via Viper, path resolution, SIGHUP hot-reload |
-| **Log** | `internal/log/` | `log/slog` + lumberjack rotation, dual stdout+file output. `InitLoggerWithPath` splits per-component logs (ATP/DBS/RTP/scan), all sharing the same rotation config |
+| **Log** | `internal/log/` | `log/slog` + lumberjack rotation, dual stdout+file output. `InitLoggerWithPath` splits per-component logs (DBS/RTP/scan), all sharing the same rotation config |
 
 ---
 
@@ -151,63 +145,7 @@ Binary wire format: `[1-byte type][4-byte length BE][payload]`
 
 ---
 
-## 3. ATP — Anti-Tamper Protection (`internal/atp/`)
-
-Prevents malware from modifying or deleting LMD-NG's own files (binary, config, signatures, TLS certs, quarantine).
-
-```mermaid
-sequenceDiagram
-    participant Daemon as Daemon (cmd/lmd-ng)
-    participant ATP
-    participant FS as File System
-    participant DBS as DBS Server
-    participant RTP as RTP Client
-
-    Note over Daemon,ATP: STARTUP — ATP locks files first
-    Daemon->>ATP: NewProtector(cfg)
-    Daemon->>ATP: Protect(ctx)
-    ATP->>FS: applyProtection(files) (immutable/deny)
-    ATP-->>Daemon: control channel (unlock/lock/shutdown)
-
-    Note over DBS,RTP: DBS/RTP start only after files are locked
-    Daemon->>DBS: Serve(ctx)
-    Daemon->>RTP: Start(ctx)
-
-    Note over ATP,FS: RUNTIME — monitor + detect + re-apply
-    ATP->>FS: fanotify / inotify / recheck
-    FS-->>ATP: tamper event (write/attr/rename)
-    ATP->>ATP: re-apply protection / alert
-
-    Note over Daemon,ATP: SHUTDOWN — ATP releases LAST
-    Daemon->>RTP: Stop()
-    Daemon->>DBS: Shutdown()
-    Daemon->>ATP: control "shutdown"
-    ATP->>FS: removeProtection(files)
-```
-
-### Startup Order
-
-ATP starts FIRST to lock files before DBS loads signatures. On shutdown, ATP releases LAST so files remain protected for as long as any LMD-NG service is running. Order: ATP → DBS → RTP at startup; RTP → DBS → ATP at shutdown.
-
-### Platform Layers
-
-| Platform | Static protection | Active blocking | Detection |
-|---|---|---|---|
-| **Linux** | `FS_IMMUTABLE_FL` inode flag (pure Go ioctl, `chattr +i` equivalent) | fanotify `FAN_OPEN_PERM` listener denies write opens on protected inodes | inotify watcher re-applies cleared flags; periodic recheck |
-| **macOS** | `chflags SF_IMMUTABLE` via raw syscall (pure Go) | — | Periodic recheck |
-| **Windows** | Deny-write DACL + audit SACL via `SetNamedSecurityInfo` | Exclusive file handles (`dwShareMode=0`) via `CreateFile` | Periodic recheck |
-
-### Self-Upgrade
-
-ATP supports unlock/lock via control channel. Before binary replacement during upgrade, `ReleaseAll()` clears immutable flags and fanotify marks. After replacement, protections are re-applied.
-
-### Config
-
-ATP is always-on — no config toggles. Protected files are auto-derived: binary (via `os.Executable`), config (all standard locations), signatures dir, TLS certs dir, quarantine dir, and ClamAV DBs (only when `clamav_enabled: true`).
-
----
-
-## 4. Scanner (`internal/scanner/`)
+## 3. Scanner (`internal/scanner/`)
 
 ### SignatureEngine Interface
 
@@ -287,7 +225,7 @@ Platform-specific: `walker_unix.go` (`applyOwnerFilters` — UID/GID), `walker_w
 
 ---
 
-## 5. Quarantine (`internal/quarantine/quarantine.go`)
+## 4. Quarantine (`internal/quarantine/quarantine.go`)
 
 ### Flow
 
@@ -334,7 +272,7 @@ Minimum 4 characters. Scans `*.quarantined` files, extracts hex ID after last `.
 
 ---
 
-## 6. Configuration (`internal/config/`)
+## 5. Configuration (`internal/config/`)
 
 ### Config Sections
 
@@ -366,7 +304,7 @@ Daemon spawns goroutine listening for `syscall.SIGHUP`. On signal: re-read YAML 
 
 ---
 
-## 7. Notification (`internal/notifier/`)
+## 6. Notification (`internal/notifier/`)
 
 Triggered on: **quarantine events only** (file detected + encrypted + moved).
 
@@ -381,19 +319,22 @@ Triggered on: **quarantine events only** (file detected + encrypted + moved).
 
 ---
 
-## 8. Service (`internal/service/`)
+## 7. Service (`internal/service/`)
 
 ### Components
 
 | Service Name | Component | Description | Requires Running |
 |---|---|---|---|
-| `lmd-ng-atp` | `atp` | Anti-Tamper Protection | — |
-| `lmd-ng-dbs` | `dbs` | Database Signature Server | `atp` |
-| `lmd-ng-rtp` | `rtp` | Real-Time Protector | `atp`, `dbs` |
+| `lmd-ng-dbs` | `dbs` | Database Signature Server | — |
+| `lmd-ng-rtp` | `rtp` | Real-Time Protector | `dbs` |
 
 ### Startup Dependencies
 
-When a component starts as an OS service (`daemon <comp> --service`), it verifies its required services are running before proceeding (`service.StatusService`). DBS requires ATP; RTP requires ATP+DBS. A missing/stopped dependency aborts startup with an error. Combined `lmd-ng daemon` starts all components in-process, so dependencies are satisfied by construction and no inter-service check runs.
+When a component starts as an OS service (`daemon <comp> --service`), it verifies its required services are running before proceeding (`service.StatusService`). RTP requires DBS. A missing/stopped dependency aborts startup with an error. Combined `lmd-ng daemon` starts all components in-process, so dependencies are satisfied by construction and no inter-service check runs.
+
+### Registry Check
+
+Every service operation queries the OS service registry (`svc.Status()`, `ErrNotInstalled`) before acting. `uninstall`/`start`/`stop`/`restart` on a missing service return `ErrServiceNotInstalled`, and `install` on an existing one returns `ErrServiceAlreadyInstalled`; the CLI reports it and continues to the next component with exit code 0. The lookup runs before the privilege check, so a non-root user still gets "not installed".
 
 ### Install Flow
 
@@ -411,7 +352,7 @@ The config path and the component's default log file path are baked into the ser
 
 ---
 
-## 9. Upgrade (`internal/upgrade/`)
+## 8. Upgrade (`internal/upgrade/`)
 
 Platform-aware self-upgrade via GitHub Releases API.
 
@@ -423,14 +364,14 @@ flowchart LR
     B -- No --> C["Exit<br>(up-to-date)"]
     B -->|"Yes / --force"| D["Download<br>zip archive"]
     D --> E["Extract<br>lmd-ng binary"]
-    E --> F0["Stop services<br>(RTP→DBS→ATP)"]
-    F0 --> F1["Uninstall services<br>(RTP→DBS→ATP)"]
+    E --> F0["Stop services<br>(RTP→DBS)"]
+    F0 --> F1["Uninstall services<br>(RTP→DBS)"]
     F1 --> F{"OS?"}
     F -- Unix --> G["Atomic inode<br>swap (rename)"]
     F -- Windows --> H["Batch trampoline<br>(copy + restart)"]
-    G --> F2["Reinstall services<br>(ATP→DBS→RTP)"]
-    H --> F2["Reinstall services<br>(ATP→DBS→RTP)"]
-    F2 --> I["Start services<br>(ATP→DBS→RTP)"]
+    G --> F2["Reinstall services<br>(DBS→RTP)"]
+    H --> F2["Reinstall services<br>(DBS→RTP)"]
+    F2 --> I["Start services<br>(DBS→RTP)"]
 ```
 
 ### Components
@@ -473,7 +414,7 @@ flowchart LR
 
 ---
 
-## 10. Cross-Platform Concerns
+## 9. Cross-Platform Concerns
 
 | Concern | Solution |
 |---|---|
@@ -486,7 +427,7 @@ flowchart LR
 
 ---
 
-## 11. Key Design Decisions
+## 10. Key Design Decisions
 
 1. **No `os/exec` in core** — file traversal via `filepath.WalkDir`, monitoring via `fsnotify`/`fsevents`, signatures via Go `crypto` + `pkg/clamav`
 2. **DBS/RTP split** — signature engine runs as server, monitor as client. Enables multi-host deployments, shared signature database

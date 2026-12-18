@@ -16,8 +16,8 @@ import (
 type Component string
 
 const (
-	// ComponentATP is the Anti-Tamper Protection daemon. It locks LMD-NG's
-	// critical files against modification/deletion and runs as lmd-ng-atp.
+	// ComponentATP is the removed Anti-Tamper Protection daemon. Kept only so
+	// leftover lmd-ng-atp services can still be stopped and uninstalled.
 	ComponentATP Component = "atp"
 
 	// ComponentDBS is the Database Signature Service (server).
@@ -31,18 +31,18 @@ const (
 	legacyServiceName = "lmd-ng"
 )
 
-// DependencyOrder lists components in startup order: ATP first (locks critical
-// files), then DBS (loads signatures), then RTP (connects to DBS).
-var DependencyOrder = []Component{ComponentATP, ComponentDBS, ComponentRTP}
-
 // Dependencies maps each component to the set of services that must be running
-// before it can start. ATP protects files first; DBS requires the files it
-// reads (signatures, TLS certs) to be locked; RTP requires a live DBS server.
+// before it can start. RTP requires a live DBS server.
 var Dependencies = map[Component][]Component{
-	ComponentATP: {},
-	ComponentDBS: {ComponentATP},
-	ComponentRTP: {ComponentATP, ComponentDBS},
+	ComponentDBS: {},
+	ComponentRTP: {ComponentDBS},
 }
+
+// ErrServiceNotInstalled is returned when the target service is not registered with the OS.
+var ErrServiceNotInstalled = errors.New("service is not installed")
+
+// ErrServiceAlreadyInstalled is returned when installing a service that is already registered.
+var ErrServiceAlreadyInstalled = errors.New("service is already installed")
 
 // ErrInsufficientPrivilege is returned when the caller does not have the
 // required elevated privileges to install or uninstall a system service.
@@ -70,9 +70,6 @@ func serviceName(comp Component) string {
 // displayName returns a human-readable display name for the given component.
 func displayName(comp Component) string {
 	switch comp {
-	case ComponentATP:
-		return "LMD-NG Anti-Tamper Protection"
-
 	case ComponentDBS:
 		return "LMD-NG Database Signature Service"
 
@@ -105,14 +102,6 @@ func buildServiceConfig(exePath string, comp Component, cfgPath, logFilePath str
 
 	applyPlatformConfig(cfg)
 
-	// Restart ATP promptly so protected files are never left unwatched.
-	if comp == ComponentATP {
-		if cfg.Option == nil {
-			cfg.Option = kservice.KeyValue{}
-		}
-		cfg.Option["WatchdogSec"] = 60
-	}
-
 	return cfg
 }
 
@@ -129,16 +118,12 @@ func UninstallLegacyService() error {
 		return fmt.Errorf("failed to create legacy service handle: %w", err)
 	}
 
-	// Check if the legacy service exists by attempting to query its status.
-	// If it doesn't exist, the Status() call will fail — that's fine.
-	status, err := svc.Status()
-	if err != nil {
-		// Service doesn't exist or can't be queried — nothing to migrate
+	if !isInstalled(svc) {
 		log.Debug("Legacy service not found, no migration needed", "service", legacyServiceName)
 		return nil
 	}
 
-	log.Info("Migrating legacy monolithic service", "service", legacyServiceName, "status", status)
+	log.Info("Migrating legacy monolithic service", "service", legacyServiceName)
 
 	// Stop the legacy service (best-effort)
 	if err := svc.Stop(); err != nil {
@@ -178,6 +163,10 @@ func InstallService(exePath, cfgPath, logFilePath string, comp Component) error 
 		return fmt.Errorf("failed to create service handle for %s: %w", comp, err)
 	}
 
+	if isInstalled(svc) {
+		return fmt.Errorf("%w: %s", ErrServiceAlreadyInstalled, serviceName(comp))
+	}
+
 	if err = svc.Install(); err != nil {
 		return fmt.Errorf("failed to install service %s: %w", comp, err)
 	}
@@ -187,15 +176,13 @@ func InstallService(exePath, cfgPath, logFilePath string, comp Component) error 
 
 // UninstallService stops and removes a specific component's system service.
 func UninstallService(_ *config.Config, comp Component) error {
-	if err := checkPrivilege(); err != nil {
-		return fmt.Errorf("uninstall service %s: %w", comp, err)
+	svc, err := existingService(comp)
+	if err != nil {
+		return err
 	}
 
-	svcConfig := &kservice.Config{Name: serviceName(comp)}
-
-	svc, err := kservice.New(&LMDService{}, svcConfig)
-	if err != nil {
-		return fmt.Errorf("failed to create service handle for %s: %w", comp, err)
+	if err := checkPrivilege(); err != nil {
+		return fmt.Errorf("uninstall service %s: %w", comp, err)
 	}
 
 	// Stop is best-effort; a stopped service can still be uninstalled cleanly.
@@ -212,14 +199,13 @@ func UninstallService(_ *config.Config, comp Component) error {
 
 // StartService starts a specific component's system service.
 func StartService(_ *config.Config, comp Component) error {
-	if err := checkPrivilege(); err != nil {
-		return fmt.Errorf("start service %s: %w", comp, err)
+	svc, err := existingService(comp)
+	if err != nil {
+		return err
 	}
 
-	svcConfig := &kservice.Config{Name: serviceName(comp)}
-	svc, err := kservice.New(&LMDService{}, svcConfig)
-	if err != nil {
-		return fmt.Errorf("failed to create service handle for %s: %w", comp, err)
+	if err := checkPrivilege(); err != nil {
+		return fmt.Errorf("start service %s: %w", comp, err)
 	}
 
 	if err = svc.Start(); err != nil {
@@ -231,14 +217,13 @@ func StartService(_ *config.Config, comp Component) error {
 
 // StopService stops a specific component's system service.
 func StopService(_ *config.Config, comp Component) error {
-	if err := checkPrivilege(); err != nil {
-		return fmt.Errorf("stop service %s: %w", comp, err)
+	svc, err := existingService(comp)
+	if err != nil {
+		return err
 	}
 
-	svcConfig := &kservice.Config{Name: serviceName(comp)}
-	svc, err := kservice.New(&LMDService{}, svcConfig)
-	if err != nil {
-		return fmt.Errorf("failed to create service handle for %s: %w", comp, err)
+	if err := checkPrivilege(); err != nil {
+		return fmt.Errorf("stop service %s: %w", comp, err)
 	}
 
 	if err = svc.Stop(); err != nil {
@@ -250,14 +235,13 @@ func StopService(_ *config.Config, comp Component) error {
 
 // RestartService restarts a specific component's system service.
 func RestartService(_ *config.Config, comp Component) error {
-	if err := checkPrivilege(); err != nil {
-		return fmt.Errorf("restart service %s: %w", comp, err)
+	svc, err := existingService(comp)
+	if err != nil {
+		return err
 	}
 
-	svcConfig := &kservice.Config{Name: serviceName(comp)}
-	svc, err := kservice.New(&LMDService{}, svcConfig)
-	if err != nil {
-		return fmt.Errorf("failed to create service handle for %s: %w", comp, err)
+	if err := checkPrivilege(); err != nil {
+		return fmt.Errorf("restart service %s: %w", comp, err)
 	}
 
 	if err = svc.Restart(); err != nil {
@@ -267,17 +251,33 @@ func RestartService(_ *config.Config, comp Component) error {
 	return nil
 }
 
+// isInstalled reports whether the OS service registry knows the service. Any
+// Status error other than ErrNotInstalled (e.g. systemd "failed state") still
+// means the service is registered.
+func isInstalled(svc kservice.Service) bool {
+	_, err := svc.Status()
+	return !errors.Is(err, kservice.ErrNotInstalled)
+}
+
+// existingService returns a handle for a registered component service, or
+// ErrServiceNotInstalled when the registry has no such service.
+func existingService(comp Component) (kservice.Service, error) {
+	svc, err := kservice.New(&LMDService{}, &kservice.Config{Name: serviceName(comp)})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create service handle for %s: %w", comp, err)
+	}
+
+	if !isInstalled(svc) {
+		return nil, fmt.Errorf("%w: %s", ErrServiceNotInstalled, serviceName(comp))
+	}
+
+	return svc, nil
+}
+
 // IsServiceInstalled checks whether an OS service with the given component
 // name is currently installed. It does not require elevated privileges.
 func IsServiceInstalled(comp Component) bool {
-	svcConfig := &kservice.Config{Name: serviceName(comp)}
-
-	svc, err := kservice.New(&LMDService{}, svcConfig)
-	if err != nil {
-		return false
-	}
-
-	_, err = svc.Status()
+	_, err := existingService(comp)
 	return err == nil
 }
 

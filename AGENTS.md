@@ -23,7 +23,6 @@ Rewrite Linux Malware Detect (LMD/Maldet) from Bash into a modern Golang applica
 
 | Component | Role |
 |---|---|
-| **ATP** | Anti-Tamper Protection — locks critical files (binary, config, signatures, TLS certs, quarantine) against modification/deletion. Linux: chattr +i + fanotify FAN_DENY; macOS: chflags SF_IMMUTABLE; Windows: DACL + exclusive handles |
 | **DBS** | Database Signature Server — TCP/TLS daemon holding signature engines in memory, streams scan requests from clients |
 | **RTP** | Real-Time Protector — file system monitor client, streams changed files to DBS for matching, handles quarantine locally |
 | **Scanner** | Core engine: `SignatureEngine` interface + optional `HeuristicScanner`, two-pass orchestrator `ScanDataWithEngines` (Pass 1: hash-only `Scan`; Pass 2: heuristic `ScanHeuristics`). `LMDSignatureScanner` (LMD native MD5/SHA256/HEX + RFXN HDB/MDB/NDB), `ClamAVSignatureEngine` (ClamAV CVD HDB/MDB/NDB), `Walker`, `ScanCoordinator` |
@@ -33,7 +32,7 @@ Rewrite Linux Malware Detect (LMD/Maldet) from Bash into a modern Golang applica
 | **Quarantine** | AES-256-GCM encryption, POSIX metadata capture/restore, short-ID lookup |
 | **Protocol** | Custom binary wire protocol: `[1-byte type][4-byte length][payload]` over TLS |
 | **Notifier** | `Notifier` interface + MultiNotifier; Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook) |
-| **Service** | OS service install/uninstall via `kardianos/service` — `atp`, `dbs`, and `rtp` as separate services with startup dependencies (DBS requires ATP; RTP requires ATP+DBS), verified via `StatusService` when a component starts as a service (`--service`) |
+| **Service** | OS service install/uninstall via `kardianos/service` — `dbs` and `rtp` as separate services with a startup dependency (RTP requires DBS); every operation checks the service registry first and skips (exit 0) when not installed / already installed; verified via `StatusService` when a component starts as a service (`--service`) |
 | **Upgrade** | Binary self-upgrade — GitHub Releases API, platform-specific swap (Unix: atomic rename; Windows: batch trampoline) |
 | **Config** | Viper YAML config, path resolution, SIGHUP hot-reload |
 | **Log** | `log/slog` + lumberjack rotation, dual stdout+file output |
@@ -60,8 +59,7 @@ Scan runs in two passes. Pass 1 (hash-based, deterministic) runs all engines' `S
 
 ```
 lmd-ng [--config <path>]
-  daemon                  # Start ATP + DBS + RTP in single process (ATP starts first)
-    atp [--log-file P]    # Start only Anti-Tamper Protection daemon (own log)
+  daemon                  # Start DBS + RTP in single process
     dbs [--log-file P]    # Start only DBS server (own log)
     rtp [--log-file P]    # Start only RTP client (own log)
   scan <path> [--log-file P]  # On-demand scan (DBS-first, local fallback)
@@ -69,9 +67,10 @@ lmd-ng [--config <path>]
   upgrade [--force]       # Self-upgrade binary from GitHub releases
   status                  # Display DBS status, signature counts, versions, quarantine, RTP, scheduler
   service
-    install [atp|dbs|rtp] [--log-file P]  # Install as OS service
-    uninstall [atp|dbs|rtp]   # Remove OS service
-    start/stop/restart    # [atp|dbs|rtp]
+    install [dbs|rtp] [--log-file P]  # Install as OS service
+    uninstall [dbs|rtp]   # Remove OS service
+    start/restart [dbs|rtp]
+    stop [dbs|rtp]
   quarantine
     list                  # List quarantined files
     add <file>            # Manually quarantine
@@ -80,7 +79,7 @@ lmd-ng [--config <path>]
   version
 ```
 
-Each daemon component has its own log file: `daemon atp/dbs/rtp --log-file` (default `<logs_dir>/lmd-ng-<component>.log`). `scan` defaults to the config `logging.filepath` and only writes a separate file with `--log-file`. `service install` bakes the config path, the component's log file, and the internal `--service` flag into the service definition. When run as a service, startup verifies dependencies (DBS needs ATP, RTP needs ATP+DBS) and fails otherwise.
+Each daemon component has its own log file: `daemon dbs/rtp --log-file` (default `<logs_dir>/lmd-ng-<component>.log`). `scan` defaults to the config `logging.filepath` and only writes a separate file with `--log-file`. `service install` bakes the config path, the component's log file, and the internal `--service` flag into the service definition. When run as a service, startup verifies dependencies (RTP needs DBS) and fails otherwise.
 
 ---
 
@@ -112,7 +111,7 @@ Each daemon component has its own log file: `daemon atp/dbs/rtp --log-file` (def
 ### Logging
 - `log/slog` only. No `fmt.Println` or `log.Fatal` in core packages.
 - `lumberjack` for rotation. Rotation params bound to config.
-- Per-component log files: `InitLoggerWithPath` splits ATP/DBS/RTP/scan logs; every logger shares the same rotation config (`max_size`, `max_backups`, `max_age`, `compress`) from `config.yaml`, only the filename differs.
+- Per-component log files: `InitLoggerWithPath` splits DBS/RTP/scan logs; every logger shares the same rotation config (`max_size`, `max_backups`, `max_age`, `compress`) from `config.yaml`, only the filename differs.
 
 ### Context & Concurrency
 - `context.Context` as first param for long-running functions. Scan methods check `ctx.Done()` intra-pass (hash computation, PE section parsing, heuristic scanning).
@@ -162,7 +161,6 @@ lmd-ng/
 ├── cmd/lmd-ng/           # Entry: cobra CLI (main, daemon, scan, update, upgrade, status, service, quarantine, version)
 ├── internal/
 │   ├── config/           # Viper YAML config, path resolution, hot-reload (SIGHUP)
-│   ├── atp/              # Anti-Tamper Protection (Linux chattr+fanotify, macOS chflags, Windows DACL)
 │   ├── dbs/              # Database Signature Server (TCP/TLS, Unix socket, connection pool, client)
 │   ├── rtp/              # Real-Time Protector (FS monitor client)
 │   ├── scanner/          # Signature engines, walker, scan coordinator

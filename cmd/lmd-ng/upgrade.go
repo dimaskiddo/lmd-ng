@@ -116,10 +116,8 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 	dbsInstalled := service.IsServiceInstalled(service.ComponentDBS)
 	rtpInstalled := service.IsServiceInstalled(service.ComponentRTP)
 
-	// Order: RTP → DBS → ATP. ATP releases its file locks last so protected
-	// files stay immutable for as long as any LMD-NG service is running. It
-	// must be stopped before the binary replacement so the immutable flag on
-	// the running executable can be cleared.
+	// Order: RTP → DBS → legacy ATP. A leftover ATP service must stop last and
+	// before the binary swap so it releases the immutable flag on the executable.
 	if atpInstalled || dbsInstalled || rtpInstalled {
 		fmt.Println("  Stopping services...")
 
@@ -140,9 +138,9 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 		}
 
 		if atpInstalled {
-			fmt.Println("    Releasing ATP file locks...")
+			fmt.Println("    Releasing legacy ATP file locks...")
 			if err := service.StopService(cfg, service.ComponentATP); err != nil {
-				log.Warn("Failed to stop ATP service (continuing)", "error", err)
+				log.Warn("Failed to stop legacy ATP service (continuing)", "error", err)
 			} else {
 				fmt.Println("    ATP stopped")
 			}
@@ -153,9 +151,9 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 		fmt.Println()
 	}
 
-	// Uninstall in reverse dependency order (RTP → DBS → ATP). The services
-	// are reinstalled after the binary swap so their definitions (Arguments)
-	// are refreshed to match the new binary.
+	// Uninstall in reverse dependency order (RTP → DBS → legacy ATP). DBS and
+	// RTP are reinstalled after the binary swap so their definitions
+	// (Arguments) match the new binary; ATP is not reinstalled.
 	if atpInstalled || dbsInstalled || rtpInstalled {
 		fmt.Println("  Uninstalling services...")
 
@@ -177,7 +175,7 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 
 		if atpInstalled {
 			if err := service.UninstallService(cfg, service.ComponentATP); err != nil {
-				log.Warn("Failed to uninstall ATP service (continuing)", "error", err)
+				log.Warn("Failed to uninstall legacy ATP service (continuing)", "error", err)
 			} else {
 				fmt.Println("    ATP uninstalled")
 			}
@@ -216,20 +214,12 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 	fmt.Println("    Binary replaced")
 	fmt.Println()
 
-	// Reinstall in dependency order (ATP → DBS → RTP) with explicit config and
+	// Reinstall in dependency order (DBS → RTP) with explicit config and
 	// per-component default log paths baked into the service arguments.
-	if atpInstalled || dbsInstalled || rtpInstalled {
+	if dbsInstalled || rtpInstalled {
 		fmt.Println("  Reinstalling services...")
 
 		cfgPath := cfgMgr.Viper.ConfigFileUsed()
-
-		if atpInstalled {
-			if err := service.InstallService(exePath, cfgPath, defaultLogFile(cfg, "atp"), service.ComponentATP); err != nil {
-				log.Warn("Failed to reinstall ATP service", "error", err)
-			} else {
-				fmt.Println("    ATP reinstalled")
-			}
-		}
 
 		if dbsInstalled {
 			if err := service.InstallService(exePath, cfgPath, defaultLogFile(cfg, "dbs"), service.ComponentDBS); err != nil {
@@ -250,19 +240,9 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 		fmt.Println()
 	}
 
-	// Order: ATP → DBS → RTP. ATP locks files first, then DBS reads
-	// signatures, then RTP connects.
-	if atpInstalled || dbsInstalled || rtpInstalled {
+	// Order: DBS → RTP. DBS loads signatures first, then RTP connects.
+	if dbsInstalled || rtpInstalled {
 		fmt.Println("  Starting services...")
-
-		if atpInstalled {
-			fmt.Println("    Re-locking ATP file protection...")
-			if err := service.StartService(cfg, service.ComponentATP); err != nil {
-				log.Warn("Failed to start ATP service", "error", err)
-			} else {
-				fmt.Println("    ATP started")
-			}
-		}
 
 		if dbsInstalled {
 			if err := service.StartService(cfg, service.ComponentDBS); err != nil {

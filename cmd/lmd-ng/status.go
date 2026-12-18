@@ -10,7 +10,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/dimaskiddo/lmd-ng/internal/atp"
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/dbs"
 	"github.com/dimaskiddo/lmd-ng/internal/protocol"
@@ -42,13 +41,6 @@ func runStatus(cmd *cobra.Command, args []string) {
 	fmt.Printf("  %-18s %s\n", "Base Path:", cfg.App.BasePath)
 	fmt.Printf("  %-18s %s\n", "Log Level:", cfg.Logging.Level)
 
-	atpStatus := "inactive"
-	if atp.SelfExeDeleted() {
-		atpStatus = "active (binary inode replaced!)"
-	} else if isTPProtected(cfg) {
-		atpStatus = "active"
-	}
-	fmt.Printf("  %-18s %s\n", "Anti-Tamper:", atpStatus)
 	fmt.Println()
 
 	dbsAddress := dbsServerAddress(cfg)
@@ -135,42 +127,6 @@ func runStatus(cmd *cobra.Command, args []string) {
 	} else {
 		fmt.Printf("    %-16s never\n", "Last Update:")
 	}
-}
-
-// isTPProtected reports whether ATP protection is currently active. The
-// immutable flag must be set on a protected file AND the ATP process must be
-// running (PID file) — flags alone are ambiguous after a crash.
-func isTPProtected(cfg *config.Config) bool {
-	flagSet := false
-	certFile, _, _ := protocol.ServerCertPaths(cfg)
-	if certFile != "" {
-		flagSet = atp.IsImmuneSet(certFile)
-	}
-	if !flagSet {
-		exe, err := os.Executable()
-		if err != nil {
-			return false
-		}
-		flagSet = atp.IsImmuneSet(exe)
-	}
-	if !flagSet {
-		return false
-	}
-
-	pidFile := filepath.Join(cfg.App.BasePath, "lmd-ng-atp.pid")
-	data, err := os.ReadFile(pidFile)
-	if err != nil {
-		return false
-	}
-	pid := strings.TrimSpace(string(data))
-	if pid == "" {
-		return false
-	}
-
-	// /proc/<pid> exists iff the ATP process is alive. Avoids signaling a
-	// recycled PID.
-	_, err = os.Stat(filepath.Join("/proc", pid))
-	return err == nil
 }
 
 // printSignatureStats prints engine signature counts from DBS status data.

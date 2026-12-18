@@ -12,9 +12,6 @@ import (
 // notifications.
 type Notifier interface {
 	SendQuarantineNotification(ctx context.Context, filePath, signatureName string) error
-
-	// SendAlert broadcasts a high-priority alert (e.g. integrity/tamper failure).
-	SendAlert(ctx context.Context, title, message string) error
 }
 
 // MultiNotifier holds multiple Notifier implementations and broadcasts to all of them.
@@ -45,32 +42,6 @@ func (m *MultiNotifier) SendQuarantineNotification(ctx context.Context, filePath
 
 	for _, n := range m.notifiers {
 		if err := n.SendQuarantineNotification(ctx, filePath, signatureName); err != nil {
-			errs = append(errs, err)
-		}
-	}
-
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-
-	return nil
-}
-
-// SendAlert broadcasts a high-priority alert to all configured notifiers.
-func (m *MultiNotifier) SendAlert(ctx context.Context, title, message string) error {
-	if len(m.notifiers) == 0 {
-		return nil
-	}
-
-	if !util.HasInternetAccess() {
-		log.Debug("No internet connection detected, dropping alert notification", "title", title)
-		return nil
-	}
-
-	var errs []error
-
-	for _, n := range m.notifiers {
-		if err := n.SendAlert(ctx, title, message); err != nil {
 			errs = append(errs, err)
 		}
 	}

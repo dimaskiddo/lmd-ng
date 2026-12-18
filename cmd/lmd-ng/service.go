@@ -22,22 +22,31 @@ Service install and uninstall operations require elevated privileges:
   - Windows       : run from an Administrator command prompt
 
 Components:
-  atp   Anti-Tamper Protection (file locking)
   dbs   Database Signature Service (server)
   rtp   Real-Time Protector (client)
+  atp   Removed Anti-Tamper Protection; accepted by stop/uninstall only, to
+        clean up a leftover service
 
-If no component is specified, the command acts on all three components.
-For install/start: ATP, then DBS, then RTP.
-For stop/uninstall: RTP, then DBS, then ATP.`,
+If no component is specified, the command acts on all installed components.
+For install/start/restart: DBS, then RTP.
+For stop/uninstall: RTP, then DBS, then a leftover ATP service if present.
+
+A component that is not installed (or, for install, already installed) is
+reported and skipped.`,
 	}
 
+	activeArgs := cobra.MatchAll(cobra.MaximumNArgs(1), cobra.OnlyValidArgs)
+	activeComponents := []string{string(service.ComponentDBS), string(service.ComponentRTP)}
+	removeComponents := append([]string{string(service.ComponentATP)}, activeComponents...)
+
 	installCmd := &cobra.Command{
-		Use:   "install [atp|dbs|rtp]",
-		Short: "Install LMD-NG as System Service",
-		Args:  cobra.MaximumNArgs(1),
+		Use:       "install [dbs|rtp]",
+		Short:     "Install LMD-NG as System Service",
+		Args:      activeArgs,
+		ValidArgs: activeComponents,
 		Run: func(cmd *cobra.Command, args []string) {
 			cfg := cfgMgr.GetConfig()
-			components := resolveComponents(args, false) // install order: ATP first
+			components := resolveComponents(args, false) // install order: dbs first
 
 			// Resolve the config file path to bake into the service arguments,
 			// so each service starts with the same explicit config.
@@ -71,9 +80,10 @@ For stop/uninstall: RTP, then DBS, then ATP.`,
 	serviceCmd.AddCommand(installCmd)
 
 	serviceCmd.AddCommand(&cobra.Command{
-		Use:   "uninstall [atp|dbs|rtp]",
-		Short: "Stop and Remove the LMD-NG from System Service",
-		Args:  cobra.MaximumNArgs(1),
+		Use:       "uninstall [atp|dbs|rtp]",
+		Short:     "Stop and Remove the LMD-NG from System Service",
+		Args:      activeArgs,
+		ValidArgs: removeComponents,
 		Run: func(cmd *cobra.Command, args []string) {
 			cfg := cfgMgr.GetConfig()
 			components := resolveComponents(args, true) // uninstall order: rtp first
@@ -86,6 +96,9 @@ For stop/uninstall: RTP, then DBS, then ATP.`,
 
 			for _, comp := range components {
 				if err := service.UninstallService(cfg, comp); err != nil {
+					if skipService(err, comp) {
+						continue
+					}
 					handleServiceError(err, "uninstall", comp)
 					return
 				}
@@ -96,15 +109,19 @@ For stop/uninstall: RTP, then DBS, then ATP.`,
 	})
 
 	serviceCmd.AddCommand(&cobra.Command{
-		Use:   "start [atp|dbs|rtp]",
-		Short: "Start LMD-NG System Service",
-		Args:  cobra.MaximumNArgs(1),
+		Use:       "start [dbs|rtp]",
+		Short:     "Start LMD-NG System Service",
+		Args:      activeArgs,
+		ValidArgs: activeComponents,
 		Run: func(cmd *cobra.Command, args []string) {
 			cfg := cfgMgr.GetConfig()
 			components := resolveComponents(args, false) // start order: dbs first
 
 			for _, comp := range components {
 				if err := service.StartService(cfg, comp); err != nil {
+					if skipService(err, comp) {
+						continue
+					}
 					handleServiceError(err, "start", comp)
 					return
 				}
@@ -115,15 +132,19 @@ For stop/uninstall: RTP, then DBS, then ATP.`,
 	})
 
 	serviceCmd.AddCommand(&cobra.Command{
-		Use:   "stop [atp|dbs|rtp]",
-		Short: "Stop LMD-NG System Service",
-		Args:  cobra.MaximumNArgs(1),
+		Use:       "stop [atp|dbs|rtp]",
+		Short:     "Stop LMD-NG System Service",
+		Args:      activeArgs,
+		ValidArgs: removeComponents,
 		Run: func(cmd *cobra.Command, args []string) {
 			cfg := cfgMgr.GetConfig()
 			components := resolveComponents(args, true) // stop order: rtp first
 
 			for _, comp := range components {
 				if err := service.StopService(cfg, comp); err != nil {
+					if skipService(err, comp) {
+						continue
+					}
 					handleServiceError(err, "stop", comp)
 					return
 				}
@@ -134,15 +155,19 @@ For stop/uninstall: RTP, then DBS, then ATP.`,
 	})
 
 	serviceCmd.AddCommand(&cobra.Command{
-		Use:   "restart [atp|dbs|rtp]",
-		Short: "Restart LMD-NG System Service",
-		Args:  cobra.MaximumNArgs(1),
+		Use:       "restart [dbs|rtp]",
+		Short:     "Restart LMD-NG System Service",
+		Args:      activeArgs,
+		ValidArgs: activeComponents,
 		Run: func(cmd *cobra.Command, args []string) {
 			cfg := cfgMgr.GetConfig()
 			components := resolveComponents(args, false) // restart order: dbs first
 
 			for _, comp := range components {
 				if err := service.RestartService(cfg, comp); err != nil {
+					if skipService(err, comp) {
+						continue
+					}
 					handleServiceError(err, "restart", comp)
 					return
 				}
@@ -155,26 +180,40 @@ For stop/uninstall: RTP, then DBS, then ATP.`,
 	return serviceCmd
 }
 
-// resolveComponents returns the list of components to operate on based on the
-// CLI args. If no component is specified, returns all components in the
-// appropriate order.
-//
-// install/start order: ATP → DBS → RTP — ATP locks files first so protected
-// files are never writable while services operate on them.
-//
-// stop/uninstall order (reverseOrder=true): RTP → DBS → ATP — RTP (client)
-// stops before DBS (server), and ATP releases its file locks last so files
-// remain protected for as long as any LMD-NG service is running.
+// resolveComponents returns the components to operate on. With no argument it
+// returns every active component (dbs, rtp); reverse order (stop/uninstall)
+// puts rtp first and appends a leftover legacy ATP service when one exists.
 func resolveComponents(args []string, reverseOrder bool) []service.Component {
 	if len(args) == 1 {
 		return []service.Component{service.Component(args[0])}
 	}
 
 	if reverseOrder {
-		return []service.Component{service.ComponentRTP, service.ComponentDBS, service.ComponentATP}
+		components := []service.Component{service.ComponentRTP, service.ComponentDBS}
+		if service.IsServiceInstalled(service.ComponentATP) {
+			components = append(components, service.ComponentATP)
+		}
+
+		return components
 	}
 
-	return []service.Component{service.ComponentATP, service.ComponentDBS, service.ComponentRTP}
+	return []service.Component{service.ComponentDBS, service.ComponentRTP}
+}
+
+// skipService reports and swallows registry-state errors so the caller moves
+// on to the next component instead of failing.
+func skipService(err error, comp service.Component) bool {
+	switch {
+	case errors.Is(err, service.ErrServiceNotInstalled):
+		log.Info("Service is not installed, skipping", "component", comp)
+		return true
+
+	case errors.Is(err, service.ErrServiceAlreadyInstalled):
+		log.Info("Service is already installed, skipping", "component", comp)
+		return true
+	}
+
+	return false
 }
 
 // handleServiceError handles service management errors with appropriate

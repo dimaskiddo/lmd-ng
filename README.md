@@ -111,12 +111,10 @@ chmod +x lmd-ng
 ./lmd-ng update
 
 # Install services (requires sudo)
-sudo ./lmd-ng service install atp
 sudo ./lmd-ng service install dbs
 sudo ./lmd-ng service install rtp
 
 # Start services one-by-one
-sudo ./lmd-ng service start atp
 sudo ./lmd-ng service start dbs
 sudo ./lmd-ng service start rtp
 ```
@@ -128,12 +126,10 @@ sudo ./lmd-ng service start rtp
 .\lmd-ng.exe update
 
 # Install services
-.\lmd-ng.exe service install atp
 .\lmd-ng.exe service install dbs
 .\lmd-ng.exe service install rtp
 
 # Start services one-by-one
-.\lmd-ng.exe service start atp
 .\lmd-ng.exe service start dbs
 .\lmd-ng.exe service start rtp
 ```
@@ -165,8 +161,7 @@ make build
 LMD-NG is managed via a CLI:
 
 ### 💂‍♂️ Daemon Services
-*   **`lmd-ng daemon`**: Start **ATP** (Anti-Tamper Protection), **DBS** (Server), and **RTP** (Client) in one process. ATP starts first to lock files before DBS loads signatures.
-*   **`lmd-ng daemon atp`**: Start only the Anti-Tamper Protection daemon (locks critical files against tampering).
+*   **`lmd-ng daemon`**: Start **DBS** (Server) and **RTP** (Client) in one process.
 *   **`lmd-ng daemon dbs`**: Start only the Database Signature Service.
 *   **`lmd-ng daemon rtp`**: Start only the Real-Time Protector (monitors file system).
 
@@ -193,7 +188,6 @@ Each component writes to its own file for easier debugging. All logs rotate with
 | Component | Default path |
 |---|---|
 | Combined daemon | `<logs_dir>/lmd-ng.log` (config `logging.filepath`) |
-| ATP | `<logs_dir>/lmd-ng-atp.log` |
 | DBS | `<logs_dir>/lmd-ng-dbs.log` |
 | RTP | `<logs_dir>/lmd-ng-rtp.log` |
 | On-demand scan | config `logging.filepath` (or `--log-file`) |
@@ -203,23 +197,22 @@ Each component writes to its own file for easier debugging. All logs rotate with
 ### ⚙️ Service Management
 Manage LMD-NG components as background services (Systemd, Launchd, or Windows Services). Operations require elevated privileges.
 
-Services are installed with startup **dependencies** baked in: `dbs` requires `atp`, and `rtp` requires both `atp` and `dbs`. Starting a service whose dependency is not running fails with a clear error. `service install` also bakes in the config path and a per-component log file (override with `--log-file`).
+Services are installed with a startup **dependency** baked in: `rtp` requires `dbs`. Starting `rtp` while `dbs` is not running fails with a clear error. `service install` also bakes in the config path and a per-component log file (override with `--log-file`).
 
 *   **Install Services**:
-    *   `lmd-ng service install`: Register **ATP**, **DBS**, and **RTP** services.
-    *   `lmd-ng service install atp`: Register only the Anti-Tamper Protection daemon.
+    *   `lmd-ng service install`: Register **DBS** and **RTP** services.
     *   `lmd-ng service install dbs`: Register only the Database Signature Service (server).
     *   `lmd-ng service install rtp`: Register only the Real-Time Protector (client).
     *   `lmd-ng service install dbs --log-file /var/log/lmd-ng/dbs.log`: Install with an explicit log path.
 *   **Control Services**:
-    *   `lmd-ng service start [atp|dbs|rtp]`: Start services. If no component is specified, **ATP is started first**, followed by **DBS**, then **RTP**.
-    *   `lmd-ng service stop [atp|dbs|rtp]`: Stop services. If no component is specified, **RTP is stopped first**, followed by **DBS**, then **ATP** (ATP releases last).
-    *   `lmd-ng service restart [atp|dbs|rtp]`: Restart services. If no component is specified, **ATP is restarted first**, followed by **DBS**, then **RTP**.
+    *   `lmd-ng service start [dbs|rtp]`: Start services. If no component is specified, **DBS is started first**, then **RTP**.
+    *   `lmd-ng service stop [dbs|rtp]`: Stop services. If no component is specified, **RTP is stopped first**, then **DBS**.
+    *   `lmd-ng service restart [dbs|rtp]`: Restart services. If no component is specified, **DBS is restarted first**, then **RTP**.
 *   **Uninstall Services**:
-    *   `lmd-ng service uninstall`: Stop and remove **ATP**, **DBS**, and **RTP** services. **RTP is uninstalled first**, followed by **DBS**, then **ATP**.
-    *   `lmd-ng service uninstall atp`: Stop and remove the Anti-Tamper Protection daemon.
+    *   `lmd-ng service uninstall`: Stop and remove **DBS** and **RTP** services. **RTP is uninstalled first**, followed by **DBS**.
     *   `lmd-ng service uninstall dbs`: Stop and remove only the Database Signature Service (server).
     *   `lmd-ng service uninstall rtp`: Stop and remove only the Real-Time Protector (client).
+*   **Registry check**: every service command queries the OS service registry first. A component that is not installed (or, for `install`, already installed) is reported and skipped with exit code 0.
 
 ---
 

@@ -1,6 +1,8 @@
 module github.com/dimaskiddo/lmd-ng
 
-go 1.25.5
+go 1.26.0
+
+toolchain go1.26.10
 
 require (
 	github.com/fsnotify/fsevents v0.2.0

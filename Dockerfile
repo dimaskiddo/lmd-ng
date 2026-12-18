@@ -1,6 +1,6 @@
 # Builder Image
 # ---------------------------------------------------
-FROM golang:1.25-alpine AS go-builder
+FROM golang:1.26.10-alpine AS go-builder
 
 ARG VERSION=dev
 ARG COMMIT=none

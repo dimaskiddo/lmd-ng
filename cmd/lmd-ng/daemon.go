@@ -12,7 +12,6 @@ import (
 	kservice "github.com/kardianos/service"
 	"github.com/spf13/cobra"
 
-	"github.com/dimaskiddo/lmd-ng/internal/atp"
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/dbs"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
@@ -78,22 +77,6 @@ Subcommands:
 				defer wg.Done()
 				handleConfigReload(ctx)
 			}()
-
-			var atpControl chan string
-			protector := atp.NewProtector(cfg)
-			protector.SetAlertFunc(func(title, msg string) {
-				if err := buildMultiNotifier(cfg).SendAlert(ctx, title, msg); err != nil {
-					log.Warn("Failed to send tamper alert", "error", err)
-				}
-			})
-			control, atpErr := protector.Protect(ctx)
-			if atpErr != nil {
-				log.Error("ATP: failed to start", "error", atpErr)
-				log.Warn("ATP: continuing without active tamper protection")
-			} else {
-				atpControl = control
-				log.Info("ATP: active tamper protection enabled")
-			}
 
 			engines, err := buildEngines(cfg)
 			if err != nil {
@@ -192,12 +175,6 @@ Subcommands:
 			scanSched.Stop()
 			updateSched.Stop()
 			server.Shutdown()
-
-			// Shut down ATP last so files stay protected until services stop.
-			if atpControl != nil {
-				protector.Done()
-				atpControl <- "shutdown"
-			}
 			wg.Wait()
 		},
 	}
@@ -233,7 +210,7 @@ Signature reload is triggered via socket command from 'lmd-ng update'.`,
 			}
 			log.InitLoggerWithPath(lp, logConfig(cfg.Logging))
 
-			// When run as an OS service, fail if ATP is not running.
+			// When run as an OS service, fail if a required service is not running.
 			if svcMode, _ := cmd.Flags().GetBool("service"); svcMode {
 				if err := verifyDependencies(cfg, service.ComponentDBS); err != nil {
 					log.Error("DBS dependency check failed", "error", err)
@@ -324,7 +301,7 @@ quarantine locally. The DBS server must be running before starting RTP.`,
 			}
 			log.InitLoggerWithPath(lp, logConfig(cfg.Logging))
 
-			// When run as an OS service, fail if ATP or DBS is not running.
+			// When run as an OS service, fail if DBS is not running.
 			if svcMode, _ := cmd.Flags().GetBool("service"); svcMode {
 				if err := verifyDependencies(cfg, service.ComponentRTP); err != nil {
 					log.Error("RTP dependency check failed", "error", err)
@@ -409,73 +386,27 @@ quarantine locally. The DBS server must be running before starting RTP.`,
 	return cmd
 }
 
+// atpCmd is a hidden stub so a leftover lmd-ng-atp service created by an older
+// release exits cleanly instead of failing on unknown arguments.
 func atpCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "atp",
-		Short: "Start the Anti-Tamper Protection daemon",
-		Long: `Start the Anti-Tamper Protection (ATP) daemon.
-
-ATP locks LMD-NG's critical files against modification/deletion by malware.
-On Linux: chattr +i immutable flags + fanotify FAN_DENY permission listener.
-On macOS: chflags SF_IMMUTABLE. On Windows: deny-write DACL + exclusive handles.
-Runs standalone or alongside DBS and RTP as part of 'lmd-ng daemon'.`,
+		Use:    "atp",
+		Short:  "Removed: Anti-Tamper Protection",
+		Hidden: true,
 		Run: func(cmd *cobra.Command, args []string) {
-			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-			defer stop()
-
 			cfg := cfgMgr.GetConfig()
 
-			// ATP uses its own log file (default <logs_dir>/lmd-ng-atp.log).
 			lp, _ := cmd.Flags().GetString("log-file")
 			if lp == "" {
 				lp = defaultLogFile(cfg, "atp")
 			}
 			log.InitLoggerWithPath(lp, logConfig(cfg.Logging))
 
-			// When run as an OS service, verify ATP (no dependencies).
-			if svcMode, _ := cmd.Flags().GetBool("service"); svcMode {
-				if err := verifyDependencies(cfg, service.ComponentATP); err != nil {
-					log.Error("ATP dependency check failed", "error", err)
-					os.Exit(1)
-				}
-			}
-
-			var wg sync.WaitGroup
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				handleConfigReload(ctx)
-			}()
-
-			protector := atp.NewProtector(cfg)
-			protector.SetAlertFunc(func(title, msg string) {
-				if err := buildMultiNotifier(cfg).SendAlert(ctx, title, msg); err != nil {
-					log.Warn("Failed to send tamper alert", "error", err)
-				}
-			})
-			controlCh, err := protector.Protect(ctx)
-			if err != nil {
-				log.Error("ATP: failed to start protection", "error", err)
-				// Fall through — keep the daemon alive so systemd can act on
-				// the logged error (restart policy). Protection goroutines
-				// continue to monitor even without immutable flags.
-				<-ctx.Done()
-				return
-			}
-
-			log.Info("LMD-NG ATP (Anti-Tamper Protection) started")
-			<-ctx.Done()
-
-			log.Info("LMD-NG ATP shutting down...")
-			protector.Done()
-			if controlCh != nil {
-				controlCh <- "shutdown"
-			}
-			wg.Wait()
+			log.Warn("ATP (Anti-Tamper Protection) has been removed; run 'lmd-ng service uninstall atp' to remove this leftover service")
 		},
 	}
 
-	cmd.Flags().String("log-file", "", "Log file path (default: <logs_dir>/lmd-ng-atp.log)")
+	cmd.Flags().String("log-file", "", "Log file path")
 	cmd.Flags().Bool("service", false, "Running as OS service (internal)")
 
 	return cmd
@@ -524,24 +455,6 @@ func statusName(status *kservice.Status) string {
 	default:
 		return "unknown"
 	}
-}
-
-// buildMultiNotifier constructs a MultiNotifier from the current config.
-func buildMultiNotifier(cfg *config.Config) *notifier.MultiNotifier {
-	var notifiers []notifier.Notifier
-	if cfg.Notification.Email.Enabled {
-		notifiers = append(notifiers, notifier.NewEmailNotifier(&cfg.Notification.Email))
-	}
-	if cfg.Notification.Telegram.Enabled {
-		notifiers = append(notifiers, notifier.NewTelegramNotifier(&cfg.Notification.Telegram))
-	}
-	if cfg.Notification.Discord.Enabled {
-		notifiers = append(notifiers, notifier.NewDiscordNotifier(&cfg.Notification.Discord))
-	}
-	if cfg.Notification.Slack.Enabled {
-		notifiers = append(notifiers, notifier.NewSlackNotifier(&cfg.Notification.Slack))
-	}
-	return notifier.NewMultiNotifier(notifiers...)
 }
 
 func handleConfigReload(ctx context.Context) {

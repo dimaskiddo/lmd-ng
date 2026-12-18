@@ -24,8 +24,7 @@ flowchart TD
     subgraph S1["1. Boot"]
         Boot[load config] --> InitLog[init logger]
         InitLog --> EnsureDirs[ensure directories]
-        EnsureDirs --> StartATP[start ATP — lock critical files]
-        StartATP --> BuildEngines[build signature engines]
+        EnsureDirs --> BuildEngines[build signature engines]
         BuildEngines --> StartDBS[start DBS server]
     end
 
@@ -77,37 +76,23 @@ flowchart TD
 ```mermaid
 sequenceDiagram
     participant Daemon as Daemon
-    participant ATP
     participant FS as File System
     participant DBS
     participant RTP
 
-    Daemon->>ATP: Protect(ctx)
-    ATP->>FS: lock critical files (immutable/deny)
-    ATP-->>Daemon: control channel
     Daemon->>DBS: Serve(ctx)
     Daemon->>RTP: Start(ctx)
-    Note over ATP,FS: monitor + re-apply on tamper
     Daemon->>RTP: Stop()
     Daemon->>DBS: Shutdown()
-    Daemon->>ATP: "shutdown"
-    ATP->>FS: release locks (last)
 ```
 
-0. **Dependency check (service mode only):** When a component starts as an OS service (`daemon <comp> --service`), it verifies its required services are running before proceeding — DBS requires ATP, RTP requires ATP+DBS. Fails with an error (and the service manager marks it failed) if a dependency is not running.
-1. **ATP:** `atp.NewProtector(cfg)` — lock critical files before any other service touches them.
-   - Linux: set the immutable inode flag, start the fanotify deny listener + inotify tamper monitor.
-   - macOS: set the immutable flag, start periodic recheck.
-   - Windows: apply deny-write ACL + audit + exclusive handles, start periodic recheck.
-   - Self-exe check: verify the running binary's inode hasn't been replaced.
-   - Returns control channel for unlock/lock/shutdown. Shuts down LAST after RTP and DBS stop.
-   - Fails non-fatally — logs warning and continues without active tamper protection.
-2. **Config:** `config.NewConfigManager()` — search binary dir → `/etc/lmd-ng/` → `/usr/local/etc/lmd-ng/` → `/usr/local/lmd-ng/`. Resolve all paths relative to binary's directory.
-3. **Logger:** `log.InitLogger()` — dual output (stdout + lumberjack file) when `output: "file"`.
-4. **Ensure dirs:** Create `logs/`, `sigs/`, `quarantine/`, `clamav/` (if enabled).
-5. **Build engines:** `buildEngines(cfg)` — always create `LMDSignatureScanner` (loads LMD native: MD5 + SHA256 + HEX, plus RFXN: HDB (MD5 + SHA1 + SHA256 file-hash lookup) + MDB + NDB via `pkg/clamav`). Hash-based sub-scanners (MD5, SHA256, RFXN HDB, RFXN MDB) are always active. Heuristic sub-scanners (HEX, RFXN NDB) are gated by `enabled_heuristics` config. If `clamav_enabled: true`, also create `ClamAVSignatureEngine` (HDB + MDB always active; NDB gated by `enabled_heuristics`).
-6. **Start DBS:** `dbs.NewServer(cfg, engines)` — set `EngineFactory` for hot-reload. `server.Serve(ctx)` enters accept loop.
-7. **SIGHUP goroutine:** `handleConfigReload()` — re-read YAML, swap config atomically. Triggers `EngineFactory` to rebuild engines.
+0. **Dependency check (service mode only):** When a component starts as an OS service (`daemon <comp> --service`), it verifies its required services are running before proceeding — RTP requires DBS. Fails with an error (and the service manager marks it failed) if a dependency is not running.
+1. **Config:** `config.NewConfigManager()` — search binary dir → `/etc/lmd-ng/` → `/usr/local/etc/lmd-ng/` → `/usr/local/lmd-ng/`. Resolve all paths relative to binary's directory.
+2. **Logger:** `log.InitLogger()` — dual output (stdout + lumberjack file) when `output: "file"`.
+3. **Ensure dirs:** Create `logs/`, `sigs/`, `quarantine/`, `clamav/` (if enabled).
+4. **Build engines:** `buildEngines(cfg)` — always create `LMDSignatureScanner` (loads LMD native: MD5 + SHA256 + HEX, plus RFXN: HDB (MD5 + SHA1 + SHA256 file-hash lookup) + MDB + NDB via `pkg/clamav`). Hash-based sub-scanners (MD5, SHA256, RFXN HDB, RFXN MDB) are always active. Heuristic sub-scanners (HEX, RFXN NDB) are gated by `enabled_heuristics` config. If `clamav_enabled: true`, also create `ClamAVSignatureEngine` (HDB + MDB always active; NDB gated by `enabled_heuristics`).
+5. **Start DBS:** `dbs.NewServer(cfg, engines)` — set `EngineFactory` for hot-reload. `server.Serve(ctx)` enters accept loop.
+6. **SIGHUP goroutine:** `handleConfigReload()` — re-read YAML, swap config atomically. Triggers `EngineFactory` to rebuild engines.
 
 ### 2. Signature Update (`internal/updater/updater.go`)
 
@@ -256,15 +241,15 @@ flowchart TD
 1. **Version check:** `Upgrader.LatestVersion(ctx)` → GitHub Releases API → returns `(tag, commitish)`. Commit SHA resolved from tag via Commits API, falls back to `target_commitish` if resolution fails.
 2. **Compare:** If same version + same commit → exit (up-to-date). If same version but different commit → upgrade (newer build). `--force` skips comparison entirely.
 3. **Download:** `Upgrader.DownloadRelease(ctx, tag, goos, goarch)` → download zip to temp file → extract lmd-ng binary
-4. **Detect services:** Check if `lmd-ng-atp` / `lmd-ng-dbs` / `lmd-ng-rtp` are installed
-5. **Stop services:** Stop RTP first, then DBS, then ATP (reverse dependency order, releasing file locks last)
+4. **Detect services:** Check if `lmd-ng-dbs` / `lmd-ng-rtp` are installed
+5. **Stop services:** Stop RTP first, then DBS (reverse dependency order)
 6. **Wait:** 1 second for services to fully exit
-7. **Uninstall services:** Remove RTP, DBS, ATP (reverse dependency order) so definitions match the new binary
+7. **Uninstall services:** Remove RTP, DBS (reverse dependency order) so definitions match the new binary
 8. **Replace binary:** Platform-specific:
    - **Unix:** `os.Rename` old → `lmd-ng.old`, then `os.Rename` new → `lmd-ng`, `chmod 0755`. Cross-device fallback: `copyFile`
    - **Windows:** Copy new binary as `lmd-ng.exe.new`, write `upgrade-finalize.bat` trampoline (waits 2s, moves new over old, starts services, self-deletes)
-9. **Reinstall services:** Reinstall ATP, DBS, RTP (dependency order) with explicit config + per-component default log paths baked into service arguments
-10. **Start services:** Start ATP first, then DBS, then RTP (after 1s delay)
+9. **Reinstall services:** Reinstall DBS, RTP (dependency order) with explicit config + per-component default log paths baked into service arguments
+10. **Start services:** Start DBS first, then RTP (after 1s delay)
 
 ---
 
@@ -304,7 +289,7 @@ Manual quarantine lifecycle via CLI:
 | Scenario | Recovery |
 |---|---|
 | DBS unreachable from RTP | `WaitForServer` retries 30×2s, blocks startup until DBS online |
-| Service dependency missing (DBS without ATP, RTP without ATP/DBS) | Only enforced in `--service` mode; component logs error and exits non-zero so the service manager marks it failed |
+| Service dependency missing (RTP without DBS) | Only enforced in `--service` mode; component logs error and exits non-zero so the service manager marks it failed |
 | Connection dropped mid-scan | Client retry loop: 2 attempts, pool drain and fresh dial on connection errors. File-level errors not retried. Pooled connections health-checked before reuse, idle timeout 4 minutes. |
 | Lock file event (`.#` files) | Filtered at monitor layer — no stat, no scan. Zero noise |
 | Permission denied during walk | Log at Warn/Debug, `continue` to next file. Never abort scan |
@@ -316,12 +301,8 @@ Manual quarantine lifecycle via CLI:
 | Cross-device quarantine move | Falls back to copy+delete when `os.Rename` returns `EXDEV` |
 | Upgrade download fails | Log error, exit 1. No binary modified |
 | Upgrade service stop fails | Log warning, continue. Binary still replaced |
+| Service command on a service that is not installed (or install on an installed one) | Reported and skipped, exit 0; remaining components still processed |
 | Upgrade binary replace fails | Log error, exit 1. Old binary backed up as `.old` |
-| ATP protection fails at startup | Logged as error, warn "continuing without active tamper protection". Daemon proceeds |
-| ATP immutable flag fails on a file | Logged as warning; other files protected. Filesystem may not support it (tmpfs, NFS) |
-| ATP fanotify_init fails | Logged as warning; protection continues with the remaining layers |
-| ATP periodic recheck detects flags cleared | Log tamper detection event, re-apply protection |
-| ATP tamper detected (self-exe replaced) | Logged as error, alert sent to all configured notifiers via MultiNotifier.SendAlert |
 | Engine creation failure at startup | `buildEngines()` returns error → `os.Exit(1)` |
 | ClamAV engine creation failure | Logged as warning, ClamAV engine skipped. Scan continues without ClamAV signatures |
 | DBS client creation failure for scan scheduler | `os.Exit(1)` — scan scheduler cannot function without DBS client |
