@@ -1,6 +1,8 @@
 # LMD-NG (Linux Malware Detect - Next Generation) Configuration Example
 # This file contains the default configuration values for LMD-NG.
 # Copy this file to `config.yaml` to customize your settings.
+# Settings can also be read and changed with `lmd-ng config get <setting>` and `lmd-ng config set <setting> <value>`;
+# running services reload a changed file by themselves.
 
 app:
   base_path: "."                      # Folders below are relative to this one; set it alone to move them all

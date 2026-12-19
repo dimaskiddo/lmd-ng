@@ -10,7 +10,7 @@ import (
 )
 
 // webshellThreshold is the score at which a script counts as a web shell.
-// ponytail: fixed at 10; make it a config value if operators need to tune it.
+// fixed at 10; make it a config value if operators need to tune it.
 const webshellThreshold = 10
 
 // maxGenericScore caps what size, entropy and escape signals add together, so

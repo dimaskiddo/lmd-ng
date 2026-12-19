@@ -39,7 +39,7 @@ func mustDecimal(s string) *big.Int {
 
 // verifyDSig checks that dsig is the key owner's RSA signature of md5Hex, the
 // payload digest from the header.
-// ponytail: this is ClamAV's legacy raw-RSA-over-MD5 scheme, which is all the
+// this is ClamAV's legacy raw-RSA-over-MD5 scheme, which is all the
 // published .cvd files carry. ClamAV 1.5's separate .cvd.sign files are the upgrade path.
 func verifyDSig(key rsaKey, md5Hex, dsig string) error {
 	want, err := hex.DecodeString(md5Hex)

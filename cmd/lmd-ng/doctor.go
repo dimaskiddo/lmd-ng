@@ -31,6 +31,10 @@ file through the database server, and (with --test-notify) send a test alert.`,
 			defer cancel()
 
 			doc := status.DoctorEnv{ConfigFile: cfgMgr.Viper.ConfigFileUsed(), ProbeScan: probeScan(cfg)}
+			if doc.ConfigFile != "" {
+				doc.ConfigPassword = config.PasswordSet(config.PasswordFile(doc.ConfigFile))
+			}
+
 			if testNotify {
 				doc.SendTest = func(ctx context.Context) error {
 					return notifier.FromConfig(&cfg.Notification).SendDetection(ctx, notifier.Detection{Test: true})
@@ -43,7 +47,7 @@ file through the database server, and (with --test-notify) send a test alert.`,
 				Color:   status.ColorWanted(os.Stdout, noColor),
 				Verbose: verbose,
 				Title:   "LMD-NG Doctor",
-				Footer:  "Fix the items above, then run 'lmd-ng doctor' again.",
+				Footer:  "Fix the items above, then run 'lmd-ng doctor' again. 'lmd-ng config get' and 'lmd-ng config set' show and change settings without editing the file.",
 				AllGood: "Nothing to fix.",
 			})
 

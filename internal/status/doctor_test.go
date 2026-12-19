@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -174,5 +175,45 @@ func TestHumanBytes(t *testing.T) {
 		if got := humanBytes(in); got != want {
 			t.Errorf("humanBytes(%d) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestDoctorSaysWhetherConfigChangesHaveAPassword(t *testing.T) {
+	env, doc := doctorEnv(t)
+
+	if it := find(Doctor(context.Background(), env, doc), "Config changes"); it == nil || it.Severity != Note || !strings.Contains(it.Value, "config set-password") {
+		t.Errorf("without a password: %+v", it)
+	}
+
+	doc.ConfigPassword = true
+
+	if it := find(Doctor(context.Background(), env, doc), "Config changes"); it == nil || it.Severity != Good {
+		t.Errorf("with a password: %+v", it)
+	}
+}
+
+func TestDoctorWarnsWhenOtherUsersCanChangeTheConfigFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes mean nothing on Windows")
+	}
+
+	env, doc := doctorEnv(t)
+	doc.ConfigFile = filepath.Join(t.TempDir(), "config.yaml")
+
+	if err := os.WriteFile(doc.ConfigFile, []byte("logging:\n  level: info\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if it := find(Doctor(context.Background(), env, doc), "Config file access"); it != nil {
+		t.Errorf("private file: unexpected %+v", it)
+	}
+
+	if err := os.Chmod(doc.ConfigFile, 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	it := find(Doctor(context.Background(), env, doc), "Config file access")
+	if it == nil || it.Severity != Warn || !strings.Contains(it.Fix, "chmod go-w") {
+		t.Errorf("writable file: %+v", it)
 	}
 }

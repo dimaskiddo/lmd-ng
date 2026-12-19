@@ -124,7 +124,7 @@ sequenceDiagram
 | **Scheduler** | `internal/scheduler/` | Cron-based update + scan scheduling |
 | **Notifier** | `internal/notifier/` | Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook), desktop popups (local feed) on quarantine events |
 | **Service** | `internal/service/` | OS service install via `kardianos/service` |
-| **Config** | `internal/config/` | YAML via Viper, path resolution, SIGHUP reload |
+| **Config** | `internal/config/` | YAML via Viper, path resolution, reload on SIGHUP or file change, `config get/set` editing |
 | **Log** | `internal/log/` | `log/slog` + lumberjack rotation, dual stdout+file output. `InitLoggerWithPath` splits per-component logs (DBS/RTP/scan), all sharing the same rotation config |
 
 ---
@@ -354,9 +354,13 @@ Files larger than `quarantine.max_file_size` are refused with `ErrFileTooLarge` 
 4. `/usr/local/etc/lmd-ng/`
 5. `/usr/local/lmd-ng/`
 
-### Reload (SIGHUP)
+### Reload (SIGHUP or file change)
 
-On `SIGHUP` the daemon re-reads the YAML through the same `load()` used at startup (defaults → file → path resolution → validation). A config that fails to read or validate is rejected and the running component is left alone. A valid one replaces the active config, and the component (DBS, RTP, or both) is stopped and started again with it, so every setting takes effect. Windows has no SIGHUP: restart the service.
+On `SIGHUP`, or one second after the config file changes (`cmd/lmd-ng/configwatch.go` watches the file's folder with fsnotify, because an atomic save replaces the file), the daemon re-reads the YAML through the same `load()` used at startup (defaults → file → path resolution → validation). A config that fails to read or validate is rejected and the running component is left alone. A valid one replaces the active config, and the component (DBS, RTP, or both) is stopped and started again with it, so every setting takes effect. A file save that leaves every setting as it was (a `touch`, a comment edit) restarts nothing; SIGHUP always restarts. Windows has no SIGHUP; the file watch covers it, so no restart is needed. A symlinked config is watched at its target.
+
+### Editing (`edit.go`, `password.go`)
+
+`config get` lists settings from a table built by reflection over `Config` and its `yaml` tags; fields tagged `secret:"true"` are shown as `(hidden)`. `config set` parses the value by the field's type, edits the file as a YAML node tree (other keys and comments stay), loads the whole result through `load()` and writes it only if it is valid, atomically. Before that it asks for the configuration password: a salted PBKDF2-SHA256 record in `.lmd-ng-config` beside the config file, typed at a terminal (`golang.org/x/term`; piped input is refused). The password guards the command line only: whoever can write the config folder can still edit `config.yaml` or delete the record. `config set` writes through a symlinked config to its target, and matches keys in any letter case, as Viper does. Changing `quarantine.encryption_key` is refused while encrypted files are in quarantine (each file's key is wrapped with the master key derived from it) unless `--force` is given. A running daemon sees the change through the file watch above.
 
 ---
 

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"syscall"
 	"time"
@@ -178,12 +179,43 @@ func runBoth(ctx context.Context, cfg *config.Config) error {
 }
 
 // runWithReload runs component and restarts it with the new configuration on
-// SIGHUP. A config that fails to load or validate is rejected and the running
-// component is left untouched.
+// SIGHUP or when the config file changes. A config that fails to load or
+// validate is rejected and the running component is left untouched.
 func runWithReload(ctx context.Context, name string, logPath func(*config.Config) string, component componentFunc) error {
 	hup := make(chan os.Signal, 1)
 	signalHangup(hup)
 	defer signal.Stop(hup)
+
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+
+	changed := watchConfig(watchCtx, cfgMgr.Viper.ConfigFileUsed())
+
+	// A save that changes no setting restarts nothing, unless the operator
+	// asked for it with SIGHUP.
+	reload := func(why string, always bool) bool {
+		log.Info(why)
+
+		running := cfgMgr.GetConfig()
+
+		if err := cfgMgr.ReloadConfig(); err != nil {
+			log.Error("Failed to reload configuration, keeping the running one", "error", err)
+			return false
+		}
+
+		if !always && reflect.DeepEqual(running, cfgMgr.GetConfig()) {
+			log.Info("Configuration file saved with no change in settings, nothing to restart")
+			return false
+		}
+
+		if err := protocol.EnsureCerts(cfgMgr.GetConfig()); err != nil {
+			log.Warn("Failed to ensure TLS certificates", "error", err)
+		}
+
+		log.Info("Restarting component with the new configuration", "component", name)
+
+		return true
+	}
 
 	// The caller initialized logging for the first run; later runs pick up
 	// logging settings from the reloaded config.
@@ -207,19 +239,10 @@ func runWithReload(ctx context.Context, name string, logPath func(*config.Config
 				return err
 
 			case <-hup:
-				log.Info("Received SIGHUP, reloading configuration...")
+				restart = reload("Received SIGHUP, reloading configuration...", true)
 
-				if err := cfgMgr.ReloadConfig(); err != nil {
-					log.Error("Failed to reload configuration, keeping the running one", "error", err)
-					continue
-				}
-
-				if err := protocol.EnsureCerts(cfgMgr.GetConfig()); err != nil {
-					log.Warn("Failed to ensure TLS certificates", "error", err)
-				}
-
-				log.Info("Restarting component with the new configuration", "component", name)
-				restart = true
+			case <-changed:
+				restart = reload("Configuration file changed, reloading configuration...", false)
 
 			case <-ctx.Done():
 				log.Info("LMD-NG shutting down...", "component", name)

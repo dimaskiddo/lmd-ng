@@ -92,7 +92,7 @@ sequenceDiagram
 3. **Ensure dirs:** Create `logs/`, `sigs/`, `quarantine/`, `clamav/` (if enabled).
 4. **Build engines:** `buildEngines(cfg)` — always create `LMDSignatureScanner` (loads LMD native: MD5 + SHA256 + HEX, plus RFXN: HDB (MD5 + SHA1 + SHA256 file-hash lookup) + MDB + NDB via `pkg/clamav`). Hash-based sub-scanners (MD5, SHA256, RFXN HDB, RFXN MDB) are always active. Heuristic sub-scanners (HEX, RFXN NDB) are gated by `enabled_heuristics` config. If `clamav_enabled: true`, also create `ClamAVSignatureEngine` (HDB + MDB always active; NDB gated by `enabled_heuristics`).
 5. **Start DBS:** `dbs.NewServer(cfg, engines)` — set `EngineFactory` so `update` can reload engines. `server.Serve(ctx)` enters accept loop.
-6. **SIGHUP:** `runWithReload()` — on SIGHUP reload and validate the config; if valid, stop the component and start it again with it, if invalid keep running on the old one.
+6. **SIGHUP / file change:** `runWithReload()` — on SIGHUP, or when `config.yaml` changes (`watchConfig`, 1 s settle), reload and validate the config; if valid and (for a file change) different from the running one, stop the component and start it again with it, if invalid or unchanged keep running on the old one.
 
 ### 2. Signature Update (`internal/updater/updater.go`)
 
@@ -291,6 +291,14 @@ Manual quarantine lifecycle via CLI:
 3. The entry is saved to `<base_path>/allowlist.json` (atomic write) and DBS is told to re-read it (`MsgReloadAllowlist`); cached clean verdicts are retired.
 4. From then on that exact content is clean wherever it is, in archives too. `allow signature <glob>` hides a signature name; `allow burst <path>` excludes a folder from the document-change check; `allow list` / `allow remove <id>` undo.
 
+### 10a. Changing Settings (`cmd/lmd-ng/config.go`, `internal/config/edit.go`)
+
+1. `config set <setting> [value...]` checks the name against the settings table, then reads the password record (missing or damaged: it stops and points to `config set-password`) and asks for the password at a terminal (a script or pipe is refused). For `quarantine.encryption_key` it first counts the encrypted files in quarantine and refuses when there are any, unless `--force` is given.
+2. A secret setting with no value asks for the value at the terminal too.
+3. The value is parsed by the setting's type, written into the YAML node tree, and the whole file is loaded and validated as at startup. An invalid result is refused and the file is untouched.
+4. The file is replaced atomically. The daemon's file watch sees it and reloads like a SIGHUP, so DBS and RTP pick the change up with no service restart.
+5. `config get <setting>` reads the effective value (defaults included) with no password; secrets are masked.
+
 ### 11. Status and Doctor (`cmd/lmd-ng/status.go`, `doctor.go`, `internal/status/`)
 
 `status` reads, never changes: DBS ping and counters over the socket, RTP's state file (`<base_path>/run/rtp.state.json`, refreshed every 10 s and removed on a clean stop; older than 30 s means not running), OS service state, signature age, ClamAV versions from disk, quarantine, and settings. Each problem becomes an item with a plain explanation and the command that fixes it; raw errors appear only with `--verbose`. The headline is *Protected* (DBS up), *Partly protected* (DBS up, something else failed) or *Not protected* (DBS down). `doctor` adds active checks: writes to its folders, certificate files and permissions, free space for quarantine, a real scan of a harmless file, and with `--test-notify` a test alert.
@@ -326,7 +334,11 @@ Manual quarantine lifecycle via CLI:
 | Lock file event (`.#` files) | Filtered at monitor layer — no stat, no scan. Zero noise |
 | Permission denied during walk | Log at Warn/Debug, `continue` to next file. Never abort scan |
 | Quarantine encryption fails | Log error, file quarantined unencrypted (fallback to `moveFile`). Scan continues |
-| SIGHUP reload fails | Config rejected, the running component and its config stay active |
+| SIGHUP or config file reload fails | Config rejected, the running component and its config stay active |
+| `config set` value invalid | Refused with the reason; `config.yaml` is not touched |
+| `config set quarantine.encryption_key` with encrypted files in quarantine | Refused with the count; `--force` saves it and warns that those files need the old key |
+| `config set` run without enough rights | Refused before the password prompt, with the fix `sudo` |
+| `config set` without a password, or input not from a terminal | Refused with the fix (`sudo lmd-ng config set-password`); nothing is changed |
 | Signature download fails | Log error, existing signatures remain. Update skipped |
 | Notification provider unreachable | Each provider has its own timeout and its error is logged; the others still send. Shutdown is never blocked by a hung provider |
 | Symlink in walk path | Resolved via `filepath.EvalSymlinks` on root; symlinks resolved to true target path via recursive Lstat/Readlink chain (depth-gated by `max_symlink_depth`); skipped if depth exceeded or target not regular file |

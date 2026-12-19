@@ -228,7 +228,7 @@ func (c *sharedDigests) scan(ctx context.Context, engine SignatureEngine, r io.R
 
 // rawPatternMaxArchive is the largest archive whose own bytes still get the
 // pattern pass, so a script with a small archive glued on cannot hide.
-// ponytail: bigger archives skip it for CPU; raise it if polyglots grow.
+// bigger archives skip it for CPU; raise it if polyglots grow.
 const rawPatternMaxArchive = 1 << 20
 
 // Scan runs the engines against a seekable reader. Order: allowlist, hash

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"time"
 
@@ -15,6 +16,8 @@ import (
 // DoctorEnv is what the extra, active checks of `lmd-ng doctor` use.
 type DoctorEnv struct {
 	ConfigFile string // the file in use, or "" for built-in defaults
+	// ConfigPassword is whether `lmd-ng config set` has a password to ask for.
+	ConfigPassword bool
 	// ProbeScan scans a harmless file through the database server and returns
 	// how long it took.
 	ProbeScan func(ctx context.Context) (time.Duration, error)
@@ -50,6 +53,18 @@ func (d *doctor) checks() {
 		d.c.add(sec, "Config file", "none found; using built-in defaults", Note)
 	} else {
 		d.c.add(sec, "Config file", d.doc.ConfigFile, Good)
+
+		if info, err := os.Stat(d.doc.ConfigFile); err == nil && runtime.GOOS != "windows" && info.Mode().Perm()&0o022 != 0 {
+			it := d.c.add(sec, "Config file access", "other users can change it", Warn)
+			it.Why = "Running services apply a changed config file by themselves."
+			it.Fix = "sudo chmod go-w " + d.doc.ConfigFile
+		}
+
+		if d.doc.ConfigPassword {
+			d.c.add(sec, "Config changes", "'lmd-ng config set' is protected by a password", Good)
+		} else {
+			d.c.add(sec, "Config changes", "no password set; to use 'lmd-ng config set', run: sudo lmd-ng config set-password", Note)
+		}
 	}
 
 	for _, dir := range []struct{ label, path string }{
@@ -154,7 +169,7 @@ func (d *doctor) diskSpace(sec string) {
 	if free < need {
 		it := d.c.add(sec, "Space for quarantine", value, Warn)
 		it.Why = "Quarantine needs room for the largest file it may hold, plus working space."
-		it.Fix = "Free some space, or point app.quarantine_dir at a bigger disk"
+		it.Fix = "Free some space, or move quarantine to a bigger disk: sudo lmd-ng config set app.quarantine_dir <folder>"
 
 		return
 	}
@@ -196,7 +211,7 @@ func (d *doctor) testAlerts(sec string) {
 	if len(ready) == 0 {
 		it := d.c.add(sec, "Alerts", "no alert channel is set up, so no test message was sent", Warn)
 		it.Why = "Detections would only be written to the log."
-		it.Fix = "Turn on and fill in a channel (email, Telegram, Discord or Slack) in the notification settings"
+		it.Fix = "sudo lmd-ng config set notification.<channel>.enabled true (email, telegram, discord or slack), fill in its other settings (see: lmd-ng config get notification), then run: lmd-ng doctor --test-notify"
 
 		return
 	}
@@ -204,7 +219,7 @@ func (d *doctor) testAlerts(sec string) {
 	if err := d.doc.SendTest(d.c.ctx); err != nil {
 		it := d.c.add(sec, "Alerts", "the test message was not delivered", Warn)
 		it.Why = "Alerts about detections would not reach you."
-		it.Fix = "Check the notification settings in the config file (tokens, addresses, passwords)"
+		it.Fix = "Check the settings with: lmd-ng config get notification (tokens, addresses, passwords)"
 		it.Detail = err.Error()
 
 		return

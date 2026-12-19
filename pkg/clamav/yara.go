@@ -11,7 +11,7 @@ import (
 )
 
 // maxYARAOffsets bounds the match offsets kept for one string; a file full of
-// one marker must not grow memory without limit. ponytail: `#a` and `at` only
+// one marker must not grow memory without limit. `#a` and `at` only
 // see the first 1000 matches; raise it if a rule needs more.
 const maxYARAOffsets = 1000
 

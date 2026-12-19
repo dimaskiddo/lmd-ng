@@ -151,6 +151,7 @@ func main() {
 	rootCmd.AddCommand(quarantineCmd())
 	rootCmd.AddCommand(allowCmd())
 	rootCmd.AddCommand(certCmd())
+	rootCmd.AddCommand(configCmd())
 	rootCmd.AddCommand(statusCmd())
 	rootCmd.AddCommand(doctorCmd())
 	rootCmd.AddCommand(desktopCmd())

@@ -178,7 +178,7 @@ func UninstallLegacyService() error {
 // cfgPath is the resolved config file path baked into the service arguments
 // (empty to rely on auto-discovery). logFilePath is the component log path.
 // remote means the database server is on another machine, so RTP waits for no local DBS.
-// ponytail: RTP orders itself after a DBS service only when that service exists
+// RTP orders itself after a DBS service only when that service exists
 // at install time; reinstall RTP after adding DBS to get the ordering.
 func InstallService(exePath, cfgPath, logFilePath string, comp Component, remote bool) error {
 	if err := checkPrivilege(); err != nil {

@@ -494,7 +494,7 @@ func (db *ClamAVSignatureDB) IsFalsePositive(md5, sha1, sha256 string, size int6
 // loadIgnored reads an ignore list. A line is "name", "name:md5" or
 // "database:line:name[:md5]", whatever the file's extension: ClamAV tells them
 // apart by the number of fields.
-// ponytail: the md5 (of the signature text) is not checked, so every signature
+// the md5 (of the signature text) is not checked, so every signature
 // with the name is dropped; a renamed-in-place fix of a listed signature is
 // lost too. Add a signature digest to the loaders if that bites.
 func (db *ClamAVSignatureDB) loadIgnored(r io.Reader, sourceName string) error {

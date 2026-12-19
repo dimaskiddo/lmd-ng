@@ -473,7 +473,7 @@ func validateRemoteCerts(cfg *config.Config) error {
 // into outDir and returns their paths. The client certificate is signed by the
 // server's own CA, which is the only thing the server trusts.
 //
-// ponytail: a certificate cannot be revoked on its own; to cut a client off,
+// a certificate cannot be revoked on its own; to cut a client off,
 // replace the CA and issue the rest again. Add a revocation list or an allowed
 // name list when clients come and go often.
 func IssueClientCert(cfg *config.Config, name, outDir string, force bool) ([]string, error) {

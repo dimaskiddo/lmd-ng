@@ -35,7 +35,7 @@ Rewrite Linux Malware Detect (LMD/Maldet) from Bash into a modern Golang applica
 | **Notifier** | `Notifier` interface + MultiNotifier + `Limiter` (repeat filter, burst summary); calm wording, tone follows the detection tier; Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook), Desktop (local socket feed, shown by the per-user `lmd-ng desktop` agent) |
 | **Service** | OS service install/uninstall via `kardianos/service` — `dbs` and `rtp` as separate services with a startup order (RTP waits for DBS when the DBS service is installed on this host; `service.RequiredServices`, `Wants=` under systemd); every operation checks the service registry first and skips (exit 0) when not installed / already installed; verified via `StatusService` when a component starts as a service (`--service`) |
 | **Upgrade** | Binary self-upgrade — GitHub Releases API, platform-specific swap (Unix: atomic rename; Windows: batch trampoline) |
-| **Config** | Viper YAML config, path resolution, SIGHUP reload (validated, then components restart with the new config) |
+| **Config** | Viper YAML config, path resolution, reload on SIGHUP or when the file changes (validated, then components restart with the new config; a file save that changes no setting restarts nothing). `lmd-ng config get/set` read and write settings by their dotted names (`internal/config/edit.go`): `set` edits the YAML in place, validates the whole result first, and writes atomically; it asks for a password kept as a PBKDF2 hash in `.lmd-ng-config` beside `config.yaml`, typed at a terminal only; changing `quarantine.encryption_key` is refused while encrypted files sit in quarantine, unless `--force` |
 | **Log** | `log/slog` + lumberjack rotation, dual stdout+file output |
 | **Allowlist** | `allowlist.json`: files by content hash, signature globs, ransomware-check paths; managed with `lmd-ng allow`. On a remote-client host it stays on the client and DBS applies server list ∪ client list |
 | **Status / Doctor** | `internal/status`: plain-language health report and active checks, text/JSON |
@@ -85,6 +85,9 @@ lmd-ng [--config <path>]
     restore <id|path> [--to P] [--force] [--allow]  # Restore to original path, or export to custom path (--to) keeping evidence; refuses to overwrite without --force
     remove <id|path>      # Permanently delete (requires --force)
   cert issue <name> [--out DIR] [--force]  # On the DBS host: ca.crt + client.crt + client.key for one remote client
+  config get <setting>    # Show a setting, or all settings of a group (secrets masked; no password)
+  config set <setting> [value...] [--force]  # Change a setting in config.yaml (asks for the config password; running services reload by themselves; --force changes quarantine.encryption_key although quarantined files are locked with the current one)
+  config set-password | reset-password  # Set the config password (typed twice at a terminal) / change it (asks the old one first)
   version
 ```
 
@@ -143,7 +146,7 @@ Each daemon component has its own log file: `daemon dbs/rtp --log-file` (default
 - Every function must be complete and production-ready. No `// TODO`, `// rest of code`, or placeholder logic.
 
 ### Dependencies
-- Stdlib first. Third-party deps must be justified, widely adopted, CGO-free. Archive formats beyond the stdlib (xz, 7z, rar) use the pure-Go `ulikunitz/xz`, `bodgit/sevenzip` (with its codec libraries) and `nwaples/rardecode/v2`. rpm package trust reads the rpm database (SQLite, Berkeley DB or NDB) with `knqyf263/go-rpmdb` and the pure-Go SQLite driver `glebarez/go-sqlite`, linked on Linux only. Desktop popups use `godbus/dbus/v5` (Linux only) and `Microsoft/go-winio` (Windows named pipe, Windows only); macOS uses `/usr/bin/osascript` in the user agent, the only `os/exec` outside the Windows upgrader.
+- Stdlib first. Third-party deps must be justified, widely adopted, CGO-free. Archive formats beyond the stdlib (xz, 7z, rar) use the pure-Go `ulikunitz/xz`, `bodgit/sevenzip` (with its codec libraries) and `nwaples/rardecode/v2`. rpm package trust reads the rpm database (SQLite, Berkeley DB or NDB) with `knqyf263/go-rpmdb` and the pure-Go SQLite driver `glebarez/go-sqlite`, linked on Linux only. Desktop popups use `godbus/dbus/v5` (Linux only) and `Microsoft/go-winio` (Windows named pipe, Windows only); macOS uses `/usr/bin/osascript` in the user agent, the only `os/exec` outside the Windows upgrader. `golang.org/x/term` reads the config password from a terminal without echo.
 
 ### Build Artifacts
 - Output to `dist/` via Makefile. Integration tests validate compiled binary.
@@ -162,6 +165,7 @@ Each daemon component has its own log file: `daemon dbs/rtp --log-file` (default
    - No section separator comments (`// --- Section ---`).
    - Go doc comments on exported symbols: one line for simple functions, max three for complex ones.
    - If a comment would help a malware author bypass a detection mechanism, delete it.
+   - No `ponytail:` (or similar) marker prefixes in comments. A limit or upgrade-path note is written as a plain comment.
 
 ---
 
@@ -169,9 +173,9 @@ Each daemon component has its own log file: `daemon dbs/rtp --log-file` (default
 
 ```
 lmd-ng/
-├── cmd/lmd-ng/           # Entry: cobra CLI (main, daemon, scan, update, upgrade, status, doctor, allow, service, quarantine, version)
+├── cmd/lmd-ng/           # Entry: cobra CLI (main, daemon, scan, update, upgrade, status, doctor, allow, cert, config, service, quarantine, version)
 ├── internal/
-│   ├── config/           # Viper YAML config, path resolution, SIGHUP reload
+│   ├── config/           # Viper YAML config, path resolution, reload on SIGHUP or file change, config get/set editing and password
 │   ├── dbs/              # Database Signature Server (TCP/TLS, Unix socket, persistent pooled connections, client)
 │   ├── rtp/              # Real-Time Protector (FS monitor client)
 │   ├── scanner/          # Signature engines, pipeline, walker, scan coordinator (archive/: zip, tar, gz, bz2, xz, 7z, rar)

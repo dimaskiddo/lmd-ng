@@ -13,7 +13,7 @@ import (
 
 // sevenzipDictionaryLimit caps the dictionary one 7z coder may ask for. The
 // library trusts a single header byte, which can mean several gigabytes.
-// ponytail: 64 MiB covers 7-Zip's strongest preset; raise it if real archives need more.
+// 64 MiB covers 7-Zip's strongest preset; raise it if real archives need more.
 const sevenzipDictionaryLimit = 64 << 20
 
 var errDictionaryTooLarge = errors.New("7z dictionary too large")

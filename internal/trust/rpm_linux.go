@@ -12,7 +12,7 @@ import (
 )
 
 // readRPM reads the file digests of every installed rpm package.
-// ponytail: go-rpmdb's ListPackages leaves its reader goroutine blocked when a
+// go-rpmdb's ListPackages leaves its reader goroutine blocked when a
 // package fails to parse. That costs one goroutine, at most once per database change.
 func (x *Index) readRPM(files map[string]record) {
 	dbPath := rpmDatabase(x.roots.RPM)

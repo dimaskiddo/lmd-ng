@@ -11,7 +11,7 @@ import (
 // NewPopup returns a function that shows an alert in a message box. One box is
 // open at a time; alerts that arrive meanwhile are dropped, since the daemon
 // already folds bursts into one summary.
-// ponytail: a plain message box; a WinRT toast is the upgrade path.
+// a plain message box; a WinRT toast is the upgrade path.
 func NewPopup() func(Alert) {
 	var open atomic.Bool
 

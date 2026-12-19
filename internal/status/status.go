@@ -264,7 +264,7 @@ func (c *collector) protection() {
 
 func (c *collector) rtpProtection(sec string) {
 	if len(c.env.Cfg.Monitor.Paths) == 0 {
-		c.add(sec, "Real-time protection", "no folders configured to watch", Warn).Fix = "Add folders under monitor.paths in the config file"
+		c.add(sec, "Real-time protection", "no folders configured to watch", Warn).Fix = "sudo lmd-ng config set monitor.paths <folder> [<folder>...]"
 		return
 	}
 
@@ -480,7 +480,7 @@ func (c *collector) realtime() {
 	if st.Dropped > 0 {
 		it := c.add(sec, "Missed file events", formatInt(int(st.Dropped)), Warn)
 		it.Why = "Files were changing faster than they could be checked, and some were skipped."
-		it.Fix = "Raise monitor.max_pending or scanner.concurrency_limit in the config file"
+		it.Fix = "sudo lmd-ng config set monitor.max_pending <number> (or scanner.concurrency_limit)"
 	}
 
 	if limit, ok := c.env.InotifyLimit(); ok && st.Backend == "inotify" && limit > 0 && st.WatchedDirs*10 >= limit*8 {
@@ -497,12 +497,12 @@ func (c *collector) quarantine() {
 	if !cfg.Quarantine.Enabled {
 		it := c.add(sec, "Quarantine", "turned off", Warn)
 		it.Why = "Threats are reported but left where they are."
-		it.Fix = "Set quarantine.enabled: true in the config file"
+		it.Fix = "sudo lmd-ng config set quarantine.enabled true"
 
 		if cfg.Quarantine.Clean {
 			it := c.add(sec, "Cleaning", "needs quarantine", Warn)
 			it.Why = "Cleaning keeps the infected original in quarantine, so it does nothing while quarantine is off."
-			it.Fix = "Set quarantine.enabled: true in the config file"
+			it.Fix = "sudo lmd-ng config set quarantine.enabled true"
 		}
 
 		return
@@ -518,7 +518,7 @@ func (c *collector) quarantine() {
 	if cfg.Quarantine.EnableEncryption && cfg.Quarantine.EncryptionKey == config.DefaultEncryptionKey {
 		it := c.add(sec, "Quarantine encryption key", "still the example key", Warn)
 		it.Why = "Anyone who knows the example key can unlock quarantined malware."
-		it.Fix = "Set your own quarantine.encryption_key in the config file"
+		it.Fix = "sudo lmd-ng config set quarantine.encryption_key (the key is asked for at the terminal)"
 	}
 
 	if cfg.Quarantine.Clean {
@@ -534,7 +534,7 @@ func (c *collector) cleaning() {
 	if !scanner.CleanCheckable(cfg) {
 		it := c.add(sec, "Cleaning", "on, but pattern checks are off in the quarantine folder", Warn)
 		it.Why = "A cleaned copy is checked in the quarantine folder, so it could not be verified. Files are handled as before."
-		it.Fix = "Remove the quarantine folder from scanner.heuristic_exclude_paths and scanner.hash_allowlist_paths"
+		it.Fix = "See lmd-ng config get scanner.heuristic_exclude_paths and scanner.hash_allowlist_paths, then set each again without the quarantine folder: sudo lmd-ng config set <setting> <folder>..."
 
 		return
 	}
@@ -623,7 +623,7 @@ func (c *collector) schedule() {
 	if len(incomplete) > 0 {
 		it := c.add(sec, "Alerts", strings.Join(incomplete, ", ")+" turned on but not fully set up", Warn)
 		it.Why = "Alerts through " + strings.Join(incomplete, ", ") + " are not sent until the missing token, address or webhook is filled in."
-		it.Fix = "Complete the notification settings in the config file, then run: lmd-ng doctor --test-notify"
+		it.Fix = "See lmd-ng config get notification, fill in what is missing with sudo lmd-ng config set notification.<channel>.<setting> <value>, then run: lmd-ng doctor --test-notify"
 	}
 
 	if len(ready) == 0 {

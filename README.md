@@ -180,10 +180,13 @@ Each daemon component writes to its **own log file** (default `<logs_dir>/lmd-ng
 *   **`lmd-ng doctor [--test-notify]`**: Everything `status` checks, plus real tests: folders writable, certificates, disk space, a scan through the server, and optionally a test alert.
 *   **`lmd-ng desktop [enable|disable]`**: Popup agent for the current user. Set `notification.desktop.enabled: true` and `users: [<you>]` in the daemon's config, then run `lmd-ng desktop enable` as that user.
 *   **`lmd-ng allow file|signature|burst|list|remove`**: Tell LMD-NG to leave something alone after a false alarm. `allow file <path>` recognises the exact content, wherever the file goes. It asks for `--yes` when the file matches a known-malware signature or cannot be checked. `quarantine restore <id> --allow` allows the content from the quarantined copy and then restores it. When run as root, LMD-NG ignores an allowlist that is not owned by root or is writable by others.
+*   **`lmd-ng config get <setting>`**: Show a setting, or every setting of a group such as `notification` (secrets are masked). Needs no password.
+*   **`lmd-ng config set <setting> [value...]`**: Change a setting in `config.yaml`. The whole file is checked first, so a value that would stop LMD-NG from starting is refused. Asks for the configuration password; running services reload by themselves, with no restart. A secret setting (password, token, key) asks for its value at the terminal when none is given. Changing `quarantine.encryption_key` is refused while encrypted files are in quarantine, unless you add `--force`.
+*   **`lmd-ng config set-password`** / **`lmd-ng config reset-password`**: Set the configuration password (typed twice at a terminal; it cannot be piped in), or change it after typing the current one. Only a hash is kept, in `.lmd-ng-config` beside `config.yaml`.
 *   **`lmd-ng cert issue <name> [--out DIR]`**: On the database server, create `ca.crt`, `client.crt` and `client.key` for one remote client.
 *   **`lmd-ng version`**: Display binary version and commit hash.
 
-`upgrade`, `update`, `version`, `service`, `quarantine`, `allow`, `cert` and `scan` print a report in the same layout as `status` (marks, sections, "What to do" hints) and take the same `--json`, `--verbose` and `--no-color` flags.
+`upgrade`, `update`, `version`, `service`, `quarantine`, `allow`, `cert`, `config` and `scan` print a report in the same layout as `status` (marks, sections, "What to do" hints) and take the same `--json`, `--verbose` and `--no-color` flags.
 
 ### 🌐 Remote Database Server
 RTP and `scan` can use a database server on another machine. On the server set `server.network: tcp` and `server.address: "0.0.0.0:7890"` (and firewall the port), run `lmd-ng cert issue <name>`, and copy the three files into the client's `tls.certs_dir`. On the client set `server.remote_address: "<server>:7890"`. That host keeps no signatures, runs RTP only (`lmd-ng daemon`, `service install`), and keeps its own `allowlist.json`, which is sent along with its scans.
@@ -252,7 +255,9 @@ go test ./...
 *   **[Cobra](https://github.com/spf13/cobra)** - CLI framework
 *   **[Viper](https://github.com/spf13/viper)** - YAML configuration with hot-reload
 *   **[robfig/cron](https://github.com/robfig/cron)** - Scheduling for updates and scans
-*   **[fsnotify/fsnotify](https://github.com/fsnotify/fsnotify)** - File system watcher (Linux/Windows)
+*   **[fsnotify/fsnotify](https://github.com/fsnotify/fsnotify)** - File system watcher (Linux/Windows) and config file reload
+*   **[golang.org/x/term](https://pkg.go.dev/golang.org/x/term)** - Terminal password prompt for `lmd-ng config`
+*   **[go.yaml.in/yaml](https://github.com/yaml/go-yaml)** - Edits `config.yaml` in place, comments kept
 *   **[fsnotify/fsevents](https://github.com/fsnotify/fsevents)** - FSEvents watcher (macOS)
 *   **[kardianos/service](https://github.com/kardianos/service)** - OS service management
 *   **[godbus/dbus](https://github.com/godbus/dbus)** - Desktop notifications over D-Bus (Linux)

@@ -178,7 +178,7 @@ type QuarantineConfig struct {
 	// has one setting, not two that could disagree.
 	Path             string `yaml:"-" mapstructure:"-"`
 	EnableEncryption bool   `yaml:"enable_encryption" mapstructure:"enable_encryption"`
-	EncryptionKey    string `yaml:"encryption_key" mapstructure:"encryption_key"`
+	EncryptionKey    string `yaml:"encryption_key" mapstructure:"encryption_key" secret:"true"`
 	MaxFileSize      string `yaml:"max_file_size" mapstructure:"max_file_size"`
 }
 
@@ -582,7 +582,7 @@ type EmailNotificationConfig struct {
 	SMTPHost      string   `yaml:"smtp_host" mapstructure:"smtp_host"`
 	SMTPPort      int      `yaml:"smtp_port" mapstructure:"smtp_port"`
 	SMTPUsername  string   `yaml:"smtp_username" mapstructure:"smtp_username"`
-	SMTPPassword  string   `yaml:"smtp_password" mapstructure:"smtp_password"`
+	SMTPPassword  string   `yaml:"smtp_password" mapstructure:"smtp_password" secret:"true"`
 	SMTPUseSSLTLS bool     `yaml:"smtp_use_ssl_tls" mapstructure:"smtp_use_ssl_tls"`
 	Sender        string   `yaml:"sender" mapstructure:"sender"`
 	Recipients    []string `yaml:"recipients" mapstructure:"recipients"`
@@ -591,20 +591,20 @@ type EmailNotificationConfig struct {
 // TelegramNotificationConfig holds Telegram notification settings.
 type TelegramNotificationConfig struct {
 	Enabled  bool   `yaml:"enabled" mapstructure:"enabled"`
-	BotToken string `yaml:"bot_token" mapstructure:"bot_token"`
+	BotToken string `yaml:"bot_token" mapstructure:"bot_token" secret:"true"`
 	ChatID   string `yaml:"chat_id" mapstructure:"chat_id"`
 }
 
 // DiscordNotificationConfig holds Discord webhook notification settings.
 type DiscordNotificationConfig struct {
 	Enabled    bool   `yaml:"enabled" mapstructure:"enabled"`
-	WebhookURL string `yaml:"webhook_url" mapstructure:"webhook_url"`
+	WebhookURL string `yaml:"webhook_url" mapstructure:"webhook_url" secret:"true"`
 }
 
 // SlackNotificationConfig holds Slack incoming webhook notification settings.
 type SlackNotificationConfig struct {
 	Enabled    bool   `yaml:"enabled" mapstructure:"enabled"`
-	WebhookURL string `yaml:"webhook_url" mapstructure:"webhook_url"`
+	WebhookURL string `yaml:"webhook_url" mapstructure:"webhook_url" secret:"true"`
 }
 
 // setDefaultConfig sets default values for the configuration.
