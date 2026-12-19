@@ -35,6 +35,9 @@ type yparser struct {
 	strs map[string]*yString
 	list []*yString
 
+	// loopVars holds the "for" variables in scope; an index is its slot in yctx.loop.
+	loopVars []string
+
 	// depth and nodes bound one condition: the rule file may be hostile, and a
 	// run of "(" or a million "and" terms would overflow the stack, here or
 	// when the condition is evaluated.

@@ -15,6 +15,13 @@ import (
 // see the first 1000 matches; raise it if a rule needs more.
 const maxYARAOffsets = 1000
 
+// maxLoopNest is libyara's default depth. maxLoopSteps bounds the loop bodies
+// one rule may run on one file, so a huge range cannot stall a scan.
+const (
+	maxLoopNest  = 4
+	maxLoopSteps = 1 << 20
+)
+
 type yString struct {
 	id       string
 	gidx     int
@@ -302,6 +309,8 @@ type yctx struct {
 	data  []byte
 	size  int64
 	trunc bool
+	loop  [maxLoopNest]int64
+	steps int
 	*yScratch
 }
 
@@ -366,6 +375,7 @@ func (s *YARAStore) Match(ctx context.Context, content []byte, fileSize int64) [
 	cand := append(sc.cand[:0], s.always...)
 	for _, g := range sc.touched {
 		cand = append(cand, int(s.owner[g]))
+		slices.Sort(sc.hits[g])
 	}
 
 	slices.Sort(cand)
@@ -379,6 +389,7 @@ func (s *YARAStore) Match(ctx context.Context, content []byte, fileSize int64) [
 		}
 
 		r := s.rules[ri]
+		c.steps = 0
 
 		if v, def := r.cond(c); def && v != 0 {
 			c.rules[ri] = true

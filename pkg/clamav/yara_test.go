@@ -111,7 +111,7 @@ func TestYARASkipsWhatItCannotRun(t *testing.T) {
 	src := `
 import "pe"
 rule needs_module { condition: pe.is_dll() }
-rule needs_for { strings: $a = "x" condition: for any i in (1..3) : ( $a ) }
+rule needs_for { strings: $a = "x" condition: for any of ($a) : ( @ > 0 ) }
 rule uses_xor { strings: $a = "abc" xor condition: $a }
 rule uses_len_op { strings: $a = "abc" condition: !a[1] == 3 }
 rule not_hex { strings: $a = { 41 ~42 } condition: $a }
@@ -135,7 +135,7 @@ rule good { strings: $a = "fine" condition: $a }`
 	}
 
 	want := map[string]int{
-		"import": 1, "module": 1, "for": 1, "xor": 1, "match length operator": 1, "hex not": 1,
+		"import": 1, "module": 1, "for of": 1, "xor": 1, "match length operator": 1, "hex not": 1,
 		"wide regex": 1, "regex bytes": 1, "duplicate": 1, "dependency": 1, "global": 1, "syntax": 1,
 	}
 
@@ -143,6 +143,112 @@ rule good { strings: $a = "fine" condition: $a }`
 		if s.Skipped[reason] != n {
 			t.Errorf("Skipped[%q] = %d, want %d (all: %v)", reason, s.Skipped[reason], n, s.Skipped)
 		}
+	}
+}
+
+// winntiRule is the one rule of rfxn.yara that needs a "for" loop.
+const winntiRule = `rule winnti {
+	strings:
+		$load_magic = { C7 44 ?? ?? FF D8 FF E0 }
+		$iter = { E9 EA EB EC ED EE EF F0 }
+		$jpeg = { FF D8 FF E0 00 00 00 00 00 00 }
+	condition:
+		uint16( 0 ) == 0x5a4d and $jpeg and ( $load_magic or $iter in ( @jpeg [ 1 ] .. @jpeg [ 1 ] + 200 ) ) and for any i in ( 1 .. #jpeg ) : ( uint8( @jpeg [ i ] + 11 ) != 0 )
+}`
+
+func TestYARAForLoops(t *testing.T) {
+	const jpeg = "\xFF\xD8\xFF\xE0\x00\x00\x00\x00\x00\x00"
+
+	tests := []struct {
+		name, cond, content string
+		want                bool
+	}{
+		{"any true", `for any i in (1..3) : ( i == 2 )`, "x", true},
+		{"any false", `for any i in (1..3) : ( i == 9 )`, "x", false},
+		{"all true", `for all i in (1..3) : ( i > 0 )`, "x", true},
+		{"all false", `for all i in (1..3) : ( i > 1 )`, "x", false},
+		{"none true", `for none i in (1..3) : ( i > 5 )`, "x", true},
+		{"none false", `for none i in (1..3) : ( i == 3 )`, "x", false},
+		{"zero is none", `for 0 i in (1..3) : ( i == 3 )`, "x", false},
+		{"n true", `for 2 i in (1..4) : ( i > 2 )`, "x", true},
+		{"n false", `for 3 i in (1..4) : ( i > 2 )`, "x", false},
+		{"list n true", `for 2 i in (1, 2, 3) : ( i >= 2 )`, "x", true},
+		{"list n false", `for 3 i in (1, 2, 3) : ( i >= 2 )`, "x", false},
+		{"empty range any", `for any i in (3..1) : ( true )`, "x", false},
+		{"empty range all", `for all i in (3..1) : ( true )`, "x", false},
+		{"empty range none", `for none i in (3..1) : ( true )`, "x", false},
+		{"nested true", `for any i in (1..2) : ( for any j in (1..2) : ( i + j == 4 ) )`, "x", true},
+		{"nested false", `for any i in (1..2) : ( for any j in (1..2) : ( i + j == 5 ) )`, "x", false},
+		{"inner bound uses outer variable", `for all i in (1..3) : ( for any j in (i..3) : ( j == 3 ) )`, "x", true},
+		{"negated", `not for any i in (1..3) : ( i == 9 )`, "x", true},
+		{"reads the buffer", `for any i in (0..2) : ( uint8(i) == 0x43 )`, "abC", true},
+		{"unknown bound", `for any i in (0..uint32(100)) : ( true )`, "abc", false},
+		{"huge range is bounded", `for all i in (0..0x7fffffffffffffff) : ( i >= 0 )`, "x", false},
+		{"huge range negated is still unknown", `not for all i in (0..0x7fffffffffffffff) : ( i >= 0 )`, "x", false},
+		{"nested huge ranges are bounded", `for all i in (1..1000000) : ( for all j in (1..1000000) : ( true ) )`, "x", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := loadYARA(t, "rule r { condition: "+tt.cond+" }")
+			if s.TotalCount() != 1 {
+				t.Fatalf("rule not loaded, skipped=%v", s.Skipped)
+			}
+
+			if got := len(match(s, tt.content)) == 1; got != tt.want {
+				t.Errorf("fired = %v, want %v", got, tt.want)
+			}
+		})
+	}
+
+	s := loadYARA(t, winntiRule)
+	if s.TotalCount() != 1 {
+		t.Fatalf("winnti rule not loaded, skipped=%v", s.Skipped)
+	}
+
+	hit := "MZ" + jpeg + "\x00A" + "\xE9\xEA\xEB\xEC\xED\xEE\xEF\xF0"
+	if got := match(s, hit); !slices.Equal(got, []string{"winnti"}) {
+		t.Errorf("winnti sample: got %v", got)
+	}
+
+	if got := match(s, strings.Replace(hit, "\x00A", "\x00\x00", 1)); len(got) != 0 {
+		t.Errorf("winnti sample with a zero byte after the jpeg marker matched: %v", got)
+	}
+}
+
+func TestYARAForLoopOnACutOffBuffer(t *testing.T) {
+	cut := []byte("ab ab ab") // hits at 0, 3 and 6
+	size := int64(1 << 20)
+
+	for rule, want := range map[string]bool{
+		`rule r { strings: $a = "ab" condition: for any i in (1..#a) : ( @a[i] == 6 ) }`:  true,
+		`rule r { strings: $a = "ab" condition: for any i in (1..#a) : ( @a[i] == 99 ) }`: false, // the unread part may hold it
+		`rule r { strings: $a = "ab" condition: for all i in (1..#a) : ( @a[i] < 99 ) }`:  false, // more hits may follow
+	} {
+		if got := len(loadYARA(t, rule).Match(context.Background(), cut, size)) == 1; got != want {
+			t.Errorf("%s: fired = %v, want %v", rule, got, want)
+		}
+	}
+
+	whole := loadYARA(t, `rule r { strings: $a = "ab" condition: for all i in (1..#a) : ( @a[i] < 99 ) }`)
+	if got := len(whole.Match(context.Background(), cut, int64(len(cut)))); got != 1 {
+		t.Errorf("whole file: got %d matches, want 1", got)
+	}
+}
+
+func TestYARALoopNestingIsBounded(t *testing.T) {
+	deep := `rule deep { condition: for any a in (1..1) : ( for any b in (1..1) : ( for any c in (1..1) : ( for any d in (1..1) : ( for any e in (1..1) : ( true ) ) ) ) ) }`
+	dup := `rule dup { condition: for any i in (1..1) : ( for any i in (1..1) : ( true ) ) }`
+	good := `rule good { strings: $a = "needle" condition: $a }`
+
+	s := loadYARA(t, deep+"\n"+dup+"\n"+good)
+
+	if got := match(s, "a needle"); !slices.Equal(got, []string{"good"}) {
+		t.Fatalf("got %v, want [good]", got)
+	}
+
+	if s.SkippedTotal() != 2 {
+		t.Errorf("skipped %d rules, want 2 (%v)", s.SkippedTotal(), s.Skipped)
 	}
 }
 

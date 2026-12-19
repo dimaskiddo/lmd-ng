@@ -1,6 +1,7 @@
 package clamav
 
 import (
+	"math"
 	"slices"
 	"strings"
 )
@@ -335,7 +336,8 @@ func (p *yparser) primary() yexpr {
 	return yexpr{}
 }
 
-// offsetOf handles "@a" (first match) and "@a[n]" (nth match, from 1).
+// offsetOf handles "@a" (first match) and "@a[n]" (nth match, from 1). Match
+// sorts every string's offsets before any condition runs.
 func (p *yparser) offsetOf(str *yString) yexpr {
 	str.needOff = true
 
@@ -353,8 +355,7 @@ func (p *yparser) offsetOf(str *yString) yexpr {
 			return 0, false
 		}
 
-		offs := slices.Clone(c.hits[str.gidx])
-		slices.Sort(offs)
+		offs := c.hits[str.gidx]
 
 		if n < 1 || n > int64(len(offs)) {
 			return 0, false
@@ -372,14 +373,18 @@ func (p *yparser) word(t ytok) yexpr {
 		return constant(1)
 	case "false":
 		return constant(0)
-	case "all":
-		return p.of(yquant{kind: qAll})
-	case "any":
-		return p.of(yquant{kind: qCount, n: 1})
-	case "none":
-		return p.of(yquant{kind: qNone})
-	case "for", "entrypoint", "defined":
+	case "for":
+		return p.forLoop()
+	case "entrypoint", "defined":
 		p.unsupported(t.text)
+	}
+
+	if q, ok := quantWords[t.text]; ok {
+		return p.of(q)
+	}
+
+	if slot := slices.Index(p.loopVars, t.text); slot >= 0 {
+		return plain(func(c *yctx) (int64, bool) { return c.loop[slot], true })
 	}
 
 	if r, ok := intReaders[t.text]; ok {
@@ -490,6 +495,221 @@ type yquant struct {
 	n    int64
 }
 
+var quantWords = map[string]yquant{
+	"all":  {kind: qAll},
+	"any":  {kind: qCount, n: 1},
+	"none": {kind: qNone},
+}
+
+// needsHit reports whether the quantifier is false when every member is false.
+func (q yquant) needsHit() bool { return q.kind == qAll || q.kind == qCount && q.n >= 1 }
+
+// decide settles the quantifier from how many of total members were true and
+// how many are unknown. Like YARA, an empty set is never true.
+func (q yquant) decide(yes, unknown, total int64) (int64, bool) {
+	if total == 0 {
+		return 0, true
+	}
+
+	need := q.n
+
+	switch q.kind {
+	case qAll:
+		need = total
+	case qNone:
+		if yes > 0 {
+			return 0, true
+		}
+
+		return 1, unknown == 0
+	}
+
+	switch {
+	case yes >= need:
+		return 1, true
+	case yes+unknown >= need:
+		return 0, false
+	}
+
+	return 0, true
+}
+
+// yitem yields the i-th value a loop variable takes.
+type yitem func(c *yctx, i int64) (int64, bool)
+
+// run evaluates body once per item (slot holds the loop variable) and stops as
+// soon as the answer is settled. A rule that spends maxLoopSteps is unknown.
+func (q yquant) run(c *yctx, slot int, body yexpr, n int64, item yitem) (int64, bool) {
+	var yes, unknown int64
+
+	for i := range n {
+		if c.steps++; c.steps > maxLoopSteps {
+			return 0, false
+		}
+
+		v, d := item(c, i)
+		if d {
+			c.loop[slot] = v
+			v, d = body.fn(c)
+		}
+
+		switch {
+		case !d:
+			unknown++
+		case v != 0:
+			yes++
+		}
+
+		switch no := i + 1 - yes - unknown; {
+		case q.kind == qNone && yes > 0, q.kind == qAll && no > 0:
+			return 0, true
+		case q.kind == qCount && yes >= q.n:
+			return 1, true
+		}
+	}
+
+	return q.decide(yes, unknown, n)
+}
+
+// rangeLen counts lo..hi, capped so a huge range cannot overflow; the step
+// budget ends such a loop long before the cap matters.
+func rangeLen(lo, hi int64) int64 {
+	if hi < lo {
+		return 0
+	}
+
+	if span := uint64(hi) - uint64(lo); span < math.MaxInt64 {
+		return int64(span) + 1
+	}
+
+	return math.MaxInt64
+}
+
+// forLoop parses "for Q i in (lo..hi) : ( body )" and the list form
+// "in (a, b, ...)". Loops over strings or module data are skipped.
+func (p *yparser) forLoop() yexpr {
+	p.grow()
+
+	q := p.forQuantifier()
+
+	v := p.lx.next()
+	if v.kind != ytIdent {
+		p.unsupported("for")
+	}
+
+	if v.text == "of" {
+		p.unsupported("for of")
+	}
+
+	if p.isPunct(",") {
+		p.unsupported("module")
+	}
+
+	if !p.isIdent("in") {
+		p.fail("expected \"in\" in a for loop")
+	}
+
+	p.lx.next()
+
+	if !p.isPunct("(") {
+		p.unsupported("module")
+	}
+
+	p.lx.next()
+
+	slot := len(p.loopVars)
+	if slot >= maxLoopNest {
+		p.fail("loops nested too deeply")
+	}
+
+	if slices.Contains(p.loopVars, v.text) {
+		p.fail("duplicate loop variable %s", v.text)
+	}
+
+	first, hi, items := p.bitOr(), yexpr{}, []yexpr(nil)
+	isRange := p.isPunct("..")
+
+	if isRange {
+		p.lx.next()
+
+		hi = p.bitOr()
+	} else {
+		items = []yexpr{first}
+
+		for p.isPunct(",") {
+			p.lx.next()
+			p.grow()
+
+			items = append(items, p.bitOr())
+		}
+	}
+
+	p.expect(")")
+	p.expect(":")
+	p.expect("(")
+
+	p.loopVars = append(p.loopVars, v.text)
+	p.enter()
+
+	body := p.expr()
+
+	p.leave()
+
+	p.loopVars = p.loopVars[:slot]
+	p.expect(")")
+
+	needsHit := body.needsHit && q.needsHit()
+
+	if !isRange {
+		return yexpr{needsHit: needsHit, fn: func(c *yctx) (int64, bool) {
+			return q.run(c, slot, body, int64(len(items)), func(c *yctx, i int64) (int64, bool) { return items[i].fn(c) })
+		}}
+	}
+
+	return yexpr{needsHit: needsHit, fn: func(c *yctx) (int64, bool) {
+		lo, ld := first.fn(c)
+		if !ld {
+			return 0, false
+		}
+
+		h, hd := hi.fn(c)
+		if hd {
+			return q.run(c, slot, body, rangeLen(lo, h), func(_ *yctx, i int64) (int64, bool) { return lo + i, true })
+		}
+
+		// A cut-off "#a" is a lower bound, so a hit among the first matches
+		// still settles "any" and "N" as true.
+		if hi.count == nil || q.kind != qCount {
+			return 0, false
+		}
+
+		if v, d := q.run(c, slot, body, rangeLen(lo, hi.count(c)), func(_ *yctx, i int64) (int64, bool) { return lo + i, true }); d && v != 0 {
+			return 1, true
+		}
+
+		return 0, false
+	}}
+}
+
+func (p *yparser) forQuantifier() yquant {
+	t := p.lx.next()
+
+	switch {
+	case t.kind == ytNum && t.num == 0:
+		return yquant{kind: qNone}
+	case t.kind == ytNum:
+		return yquant{kind: qCount, n: t.num}
+	}
+
+	if q, ok := quantWords[t.text]; ok && t.kind == ytIdent {
+		return q
+	}
+
+	p.unsupported("for")
+
+	return yquant{}
+}
+
 // of parses what follows "of": "them" or a parenthesised list of string ids,
 // each optionally ending in * to take every string with that prefix.
 func (p *yparser) of(q yquant) yexpr {
@@ -540,7 +760,7 @@ func (p *yparser) of(q yquant) yexpr {
 		p.fail("empty string set")
 	}
 
-	return yexpr{needsHit: q.kind == qAll || q.kind == qCount && q.n >= 1, fn: func(c *yctx) (int64, bool) {
+	return yexpr{needsHit: q.needsHit(), fn: func(c *yctx) (int64, bool) {
 		var yes, unknown int64
 
 		for _, s := range set {
@@ -552,26 +772,6 @@ func (p *yparser) of(q yquant) yexpr {
 			}
 		}
 
-		need := q.n
-
-		switch q.kind {
-		case qAll:
-			need = int64(len(set))
-		case qNone:
-			if yes > 0 {
-				return 0, true
-			}
-
-			return 1, unknown == 0
-		}
-
-		switch {
-		case yes >= need:
-			return 1, true
-		case yes+unknown >= need:
-			return 0, false
-		}
-
-		return 0, true
+		return q.decide(yes, unknown, int64(len(set)))
 	}}
 }
