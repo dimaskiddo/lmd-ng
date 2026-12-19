@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -47,6 +49,11 @@ const (
 	Protected       Verdict = "protected"
 	PartlyProtected Verdict = "partly_protected"
 	NotProtected    Verdict = "not_protected"
+
+	// Command results, for commands that do something instead of checking.
+	Succeeded Verdict = "succeeded"
+	Attention Verdict = "attention"
+	Failed    Verdict = "failed"
 )
 
 // Report is the full result.
@@ -55,6 +62,67 @@ type Report struct {
 	Headline  string    `json:"headline"`
 	Items     []Item    `json:"items"`
 	Generated time.Time `json:"generated"`
+}
+
+// Add appends an item and returns it for the caller to fill in Why, Fix and Detail.
+func (r *Report) Add(section, label, value string, sev Severity) *Item {
+	r.Items = append(r.Items, Item{Section: section, Label: label, Value: value, Severity: sev})
+
+	return &r.Items[len(r.Items)-1]
+}
+
+// Fail adds a Fail item for err. why says what it means in plain words and fix
+// is the command or step that usually helps.
+func (r *Report) Fail(section, label, value string, err error, why, fix string) *Item {
+	it := r.Add(section, label, value, Fail)
+	it.Why, it.Fix = why, fix
+
+	if err != nil {
+		it.Detail = err.Error()
+	}
+
+	return it
+}
+
+// problem adds an item for an error, explained in plain words. what names the
+// thing that failed and cmd is the command that ran.
+func (r *Report) problem(section, label, value string, sev Severity, err error, what, cmd string) *Item {
+	it := r.Add(section, label, value, sev)
+	it.Why, it.Fix = explain(err, what, cmd)
+	it.Detail = err.Error()
+
+	return it
+}
+
+// ServerProblem adds an item for a failure to use the database server. remoteAddr
+// is server.remote_address, or empty when the server runs on this host, which
+// changes what can be done about it.
+func (r *Report) ServerProblem(remoteAddr, section, label, value string, sev Severity, err error, cmd string) *Item {
+	if remoteAddr == "" {
+		return r.problem(section, label, value, sev, err, dbsName, cmd)
+	}
+
+	it := r.Add(section, label, value, sev)
+	it.Why, it.Fix = explainRemote(err, remoteAddr)
+	it.Detail = err.Error()
+
+	return it
+}
+
+// Finish sets the headline and a command verdict from the worst item.
+func (r *Report) Finish(headline string) {
+	r.Headline, r.Verdict, r.Generated = headline, Succeeded, time.Now()
+
+	for _, it := range r.Items {
+		switch it.Severity {
+		case Fail:
+			r.Verdict = Failed
+			return
+
+		case Warn:
+			r.Verdict = Attention
+		}
+	}
 }
 
 // ExitCode is 0 when all is well, 1 when something needs a look, 2 when
@@ -114,10 +182,10 @@ func Collect(ctx context.Context, env Env) Report {
 }
 
 type collector struct {
-	env   Env
-	ctx   context.Context
-	cmd   string // the command being run, for hints
-	items []Item
+	env Env
+	ctx context.Context
+	cmd string // the command being run, for hints
+	r   Report
 
 	dbsUp    bool
 	data     *protocol.StatusData
@@ -126,16 +194,20 @@ type collector struct {
 }
 
 func (c *collector) add(section, label, value string, sev Severity) *Item {
-	c.items = append(c.items, Item{Section: section, Label: label, Value: value, Severity: sev})
-
-	return &c.items[len(c.items)-1]
+	return c.r.Add(section, label, value, sev)
 }
 
 func (c *collector) problem(section, label, value string, sev Severity, err error, what string) {
-	it := c.add(section, label, value, sev)
-	it.Why, it.Fix = explain(err, what, c.cmd)
-	it.Detail = err.Error()
+	if what == dbsName {
+		c.r.ServerProblem(c.env.Cfg.Server.RemoteAddress, section, label, value, sev, err, c.cmd)
+		return
+	}
+
+	c.r.problem(section, label, value, sev, err, what, c.cmd)
 }
+
+// dbsName is how the report names the database server in explanations.
+const dbsName = "the database server"
 
 func (c *collector) run() {
 	c.protection()
@@ -151,14 +223,14 @@ func (c *collector) protection() {
 
 	switch {
 	case c.env.DBS == nil:
-		c.problem(sec, "Database server", "cannot be reached", Fail, c.env.DBSErr, "the database server")
+		c.problem(sec, "Database server", "cannot be reached", Fail, c.env.DBSErr, dbsName)
 
 	default:
 		pingCtx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
 		defer cancel()
 
 		if err := c.env.DBS.Ping(pingCtx); err != nil {
-			c.problem(sec, "Database server", "not running", Fail, err, "the database server")
+			c.problem(sec, "Database server", "not running", Fail, err, dbsName)
 			break
 		}
 
@@ -169,12 +241,15 @@ func (c *collector) protection() {
 
 		data, err := c.env.DBS.Status(statusCtx)
 		if err != nil {
-			c.problem(sec, "Database server", "running, but gave no details", Warn, err, "the database server")
+			c.problem(sec, "Database server", "running, but gave no details", Warn, err, dbsName)
 			break
 		}
 
 		c.data = data
 		value := "running"
+		if c.env.Cfg.Server.Remote() {
+			value += " at " + c.env.Cfg.Server.RemoteAddress
+		}
 
 		if data.UptimeSeconds > 0 {
 			value += ", up " + humanDuration(time.Duration(data.UptimeSeconds)*time.Second)
@@ -212,7 +287,12 @@ func (c *collector) rtpProtection(sec string) {
 }
 
 func (c *collector) services(sec string) {
-	for _, comp := range []service.Component{service.ComponentDBS, service.ComponentRTP} {
+	components := []service.Component{service.ComponentDBS, service.ComponentRTP}
+	if c.env.Cfg.Server.Remote() {
+		components = components[1:]
+	}
+
+	for _, comp := range components {
 		label := "Starts at boot: " + strings.ToLower(componentName(comp))
 
 		switch c.env.Service(comp) {
@@ -239,12 +319,17 @@ func (c *collector) signatures() {
 	const sec = "Signatures"
 	cfg := c.env.Cfg
 
+	updateFix := "lmd-ng update"
+	if cfg.Server.Remote() {
+		updateFix += " (on the database server)"
+	}
+
 	if c.data != nil {
 		total := c.data.SignatureCounts["Total"]
 		if total == 0 {
 			it := c.add(sec, "Known threats", "none loaded", Fail)
 			it.Why = "Without signatures nothing can be recognised."
-			it.Fix = "lmd-ng update"
+			it.Fix = updateFix
 		} else {
 			c.add(sec, "Known threats", plural(total, "signature")+" loaded", Good)
 		}
@@ -257,19 +342,34 @@ func (c *collector) signatures() {
 
 	last := c.env.LastUpdate()
 
+	// The signatures of a remote host are on its database server.
+	if cfg.Server.Remote() {
+		if c.data == nil || c.data.LastUpdateUnix <= 0 {
+			c.remoteClamAV(sec)
+			return
+		}
+
+		last = time.Unix(c.data.LastUpdateUnix, 0)
+	}
+
 	switch age := c.env.Now().Sub(last); {
 	case last.IsZero():
 		it := c.add(sec, "Last update", "never", Warn)
 		it.Why = "Signatures are only as good as their last update."
-		it.Fix = "lmd-ng update"
+		it.Fix = updateFix
 
 	case age > 7*24*time.Hour:
 		it := c.add(sec, "Last update", humanDuration(age)+" ago", Warn)
 		it.Why = "New threats appear every day; these signatures are out of date."
-		it.Fix = "lmd-ng update"
+		it.Fix = updateFix
 
 	default:
 		c.add(sec, "Last update", humanDuration(age)+" ago", Good)
+	}
+
+	if cfg.Server.Remote() {
+		c.remoteClamAV(sec)
+		return
 	}
 
 	if !cfg.Scanner.ClamAVEnabled {
@@ -278,6 +378,25 @@ func (c *collector) signatures() {
 	}
 
 	c.clamav(sec)
+}
+
+// remoteClamAV reports the ClamAV databases the remote database server loaded.
+func (c *collector) remoteClamAV(sec string) {
+	if c.data == nil {
+		return
+	}
+
+	if len(c.data.CVDDatabaseVersions) == 0 {
+		c.add(sec, "ClamAV signatures", "off (optional)", Note)
+		return
+	}
+
+	var versions []string
+	for _, name := range slices.Sorted(maps.Keys(c.data.CVDDatabaseVersions)) {
+		versions = append(versions, fmt.Sprintf("%s %d", strings.TrimSuffix(name, ".cvd"), c.data.CVDDatabaseVersions[name]))
+	}
+
+	c.add(sec, "ClamAV signatures", "on, on the database server ("+strings.Join(versions, ", ")+")", Good)
 }
 
 func (c *collector) clamav(sec string) {
@@ -491,7 +610,12 @@ func (c *collector) schedule() {
 	const sec = "Schedule"
 	cfg := c.env.Cfg
 
-	c.add(sec, "Signature updates", orOff(cfg.Scheduler.UpdateInterval), Note)
+	if cfg.Server.Remote() {
+		c.add(sec, "Signature updates", "done on the database server", Note)
+	} else {
+		c.add(sec, "Signature updates", orOff(cfg.Scheduler.UpdateInterval), Note)
+	}
+
 	c.add(sec, "Full scans", orOff(cfg.Scheduler.ScanInterval), Note)
 
 	ready, incomplete := notifier.Channels(&cfg.Notification)
@@ -514,11 +638,12 @@ func (c *collector) schedule() {
 }
 
 func (c *collector) report() Report {
-	r := Report{Items: c.items, Generated: c.env.Now()}
+	r := c.r
+	r.Generated = c.env.Now()
 
 	fails, warns := 0, 0
 
-	for _, it := range c.items {
+	for _, it := range r.Items {
 		switch it.Severity {
 		case Fail:
 			fails++

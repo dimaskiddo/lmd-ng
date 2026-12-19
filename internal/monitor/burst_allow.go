@@ -1,7 +1,6 @@
 package monitor
 
 import (
-	"os"
 	"sync"
 	"time"
 
@@ -17,37 +16,30 @@ func allowedBurstPaths(cfg *config.Config) func() *util.PathMatcher {
 	var (
 		mu      sync.Mutex
 		checked time.Time
-		stamp   time.Time
+		built   bool
+		version uint64
 		matcher *util.PathMatcher
 	)
 
-	file := allowlist.Path(cfg)
+	w := allowlist.NewWatcher(allowlist.Path(cfg))
 
 	return func() *util.PathMatcher {
 		mu.Lock()
 		defer mu.Unlock()
 
-		if time.Since(checked) < time.Minute && !checked.IsZero() {
+		if !checked.IsZero() && time.Since(checked) < time.Minute {
 			return matcher
 		}
 
 		checked = time.Now()
 
-		info, err := os.Stat(file)
-		if err != nil {
-			matcher, stamp = nil, time.Time{}
-			return nil
-		}
-
-		if info.ModTime().Equal(stamp) {
+		data, v := w.Current()
+		if built && v == version {
 			return matcher
 		}
 
-		data, err := allowlist.Load(file)
-		if err != nil {
-			log.Warn("Could not read the allowlist for the document-change check", "error", err)
-			return matcher
-		}
+		// Remembered even when the paths are invalid, so they are reported once.
+		built, version = true, v
 
 		updated, err := util.NewPathMatcher(data.BurstPaths)
 		if err != nil {
@@ -55,7 +47,7 @@ func allowedBurstPaths(cfg *config.Config) func() *util.PathMatcher {
 			return matcher
 		}
 
-		matcher, stamp = updated, info.ModTime()
+		matcher = updated
 
 		return matcher
 	}

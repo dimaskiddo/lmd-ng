@@ -14,6 +14,7 @@ import (
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/internal/protocol"
+	"github.com/dimaskiddo/lmd-ng/internal/status"
 	"github.com/dimaskiddo/lmd-ng/internal/updater"
 )
 
@@ -80,8 +81,15 @@ func main() {
 				failCode = checkFailure
 			}
 
+			asJSON := false
 			if f := cmd.Flags().Lookup("json"); f != nil && f.Value.String() == "true" {
+				asJSON = true
 				consoleOut = os.Stderr
+			}
+
+			isReport := cmd.Annotations[reportAnnotation] == "true"
+			if isReport {
+				consoleOut = io.Discard
 			}
 
 			// Loaded here, not in main: --config is only known after cobra
@@ -113,15 +121,26 @@ func main() {
 			// initial update if no signature databases exist yet.
 			// RTP doesn't own signatures — it delegates to DBS.
 			cmdName := cmd.Name()
-			if cmdName == "scan" || cmdName == "daemon" || cmdName == "dbs" {
+			// A host that uses a remote database server keeps no signatures.
+			if (cmdName == "scan" || cmdName == "daemon" || cmdName == "dbs") && !cfg.Server.Remote() {
 				if !config.HasSignatures(cfg) {
 					log.Info("No signature databases found, performing initial update")
 
 					ctx, cancel := context.WithCancel(context.Background())
 					defer cancel()
 
+					// The report command shows nothing until it ends, and this
+					// download is the long part of a first run.
+					var sp *status.Spinner
+					if isReport && !asJSON {
+						sp = status.StartSpinner(os.Stderr, "Downloading signatures for the first time...")
+					}
+
 					updaterSvc := updater.NewUpdater(cfg)
-					if _, err := updaterSvc.Update(ctx); err != nil {
+					_, err := updaterSvc.Update(ctx)
+					sp.Stop()
+
+					if err != nil {
 						log.Error("Initial signature update failed", "error", err)
 						return fmt.Errorf("initial signature update failed: %w", err)
 					}
@@ -143,6 +162,7 @@ func main() {
 	rootCmd.AddCommand(serviceCmd())
 	rootCmd.AddCommand(quarantineCmd())
 	rootCmd.AddCommand(allowCmd())
+	rootCmd.AddCommand(certCmd())
 	rootCmd.AddCommand(statusCmd())
 	rootCmd.AddCommand(doctorCmd())
 	rootCmd.AddCommand(desktopCmd())
@@ -157,6 +177,9 @@ func main() {
 		case errors.Is(err, errReported):
 		case errors.As(err, &plain):
 			fmt.Fprintln(os.Stderr, "Error: "+string(plain))
+		case consoleOut == io.Discard:
+			// The log went to its file only, so the screen would show nothing.
+			fmt.Fprintln(os.Stderr, "Error: "+err.Error())
 		default:
 			slog.Default().Error("CLI execution failed", "error", err)
 		}

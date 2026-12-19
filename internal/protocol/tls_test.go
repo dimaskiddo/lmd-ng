@@ -214,3 +214,94 @@ func TestClientServerNameIsConfigurable(t *testing.T) {
 		t.Fatal("handshake must fail when the expected server name is not in the certificate")
 	}
 }
+
+func TestIssuedClientCertCompletesAHandshakeWithTheServer(t *testing.T) {
+	dir := t.TempDir()
+	cfg := certConfig(dir)
+
+	if err := EnsureCerts(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	out := filepath.Join(dir, "issued")
+
+	files, err := IssueClientCert(cfg, "web01", out, false)
+	if err != nil || len(files) != 3 {
+		t.Fatalf("IssueClientCert = %v, %v", files, err)
+	}
+
+	if _, err := IssueClientCert(cfg, "web01", out, false); err == nil {
+		t.Error("issuing over existing files must need --force")
+	}
+
+	if _, err := IssueClientCert(cfg, "web01", out, true); err != nil {
+		t.Errorf("forced re-issue failed: %v", err)
+	}
+
+	if _, err := IssueClientCert(cfg, "../evil", out, false); err == nil {
+		t.Error("a name with a path separator must be refused")
+	}
+
+	certFile, keyFile, caFile := ServerCertPaths(cfg)
+
+	serverCfg, err := NewServerTLSConfig(certFile, keyFile, caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clientCfg, err := NewClientTLSConfig(files[1], files[2], files[0], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", serverCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	done := make(chan error, 1)
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer conn.Close()
+
+		done <- conn.(*tls.Conn).Handshake()
+	}()
+
+	conn, err := tls.Dial("tcp", ln.Addr().String(), clientCfg)
+	if err != nil {
+		t.Fatalf("handshake with the issued certificate failed: %v", err)
+	}
+	conn.Close()
+
+	if err := <-done; err != nil {
+		t.Errorf("server side handshake: %v", err)
+	}
+}
+
+func TestRemoteHostNeverGeneratesCertificates(t *testing.T) {
+	dir := t.TempDir()
+	cfg := certConfig(dir)
+	cfg.Server.RemoteAddress = "10.0.0.5:7890"
+
+	err := EnsureCerts(cfg)
+	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("cert issue")) {
+		t.Fatalf("EnsureCerts = %v, want an error naming 'cert issue'", err)
+	}
+
+	if _, statErr := os.Stat(cfg.Server.TLS.CertsDir); statErr == nil {
+		entries, _ := os.ReadDir(cfg.Server.TLS.CertsDir)
+		if len(entries) > 0 {
+			t.Errorf("remote host generated %d files in %s", len(entries), cfg.Server.TLS.CertsDir)
+		}
+	}
+
+	if _, err := IssueClientCert(cfg, "x", filepath.Join(dir, "o"), false); err == nil {
+		t.Error("a remote host has no CA to issue from")
+	}
+}

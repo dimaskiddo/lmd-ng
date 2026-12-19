@@ -45,6 +45,30 @@ func (p *Pipeline) allowlist() *allowlist.Matcher {
 	return p.allow.Load()
 }
 
+type clientAllowKey struct{}
+
+// WithClientAllowlist makes a scan also honour the allowlist a remote client
+// sent for its own scans.
+func WithClientAllowlist(ctx context.Context, m *allowlist.Matcher) context.Context {
+	if m == nil {
+		return ctx
+	}
+
+	return context.WithValue(ctx, clientAllowKey{}, m)
+}
+
+// ClientAllowlistFrom returns the client's own allowlist, or nil.
+func ClientAllowlistFrom(ctx context.Context) *allowlist.Matcher {
+	m, _ := ctx.Value(clientAllowKey{}).(*allowlist.Matcher)
+
+	return m
+}
+
+// allowlistFor is the server's allowlist together with the client's.
+func (p *Pipeline) allowlistFor(ctx context.Context) *allowlist.Matcher {
+	return allowlist.Union(p.allowlist(), ClientAllowlistFrom(ctx))
+}
+
 // NewPipeline builds the policy from the scanner config. Patterns are checked
 // when the config loads, so a bad one here is logged and left out.
 func NewPipeline(cfg *config.Config) *Pipeline {
@@ -79,15 +103,16 @@ func (p *Pipeline) PathNeutral(filePath string) bool {
 }
 
 // filter drops results whose signature name is on the ignore list.
-func (p *Pipeline) filter(results []*ScanResult) []*ScanResult {
+func (p *Pipeline) filter(ctx context.Context, results []*ScanResult) []*ScanResult {
 	if p == nil || len(results) == 0 {
 		return results
 	}
 
 	kept := results[:0:0]
+	allow := p.allowlistFor(ctx)
 
 	for _, r := range results {
-		if !p.ignored(r.SignatureName) {
+		if !p.ignored(allow, r.SignatureName) {
 			kept = append(kept, r)
 		}
 	}
@@ -95,8 +120,8 @@ func (p *Pipeline) filter(results []*ScanResult) []*ScanResult {
 	return kept
 }
 
-func (p *Pipeline) ignored(name string) bool {
-	if p.allowlist().IgnoresSignature(name) {
+func (p *Pipeline) ignored(allow *allowlist.Matcher, name string) bool {
+	if allow.IgnoresSignature(name) {
 		return true
 	}
 
@@ -271,7 +296,7 @@ func engineOutcome(errs []error, found []*ScanResult) ([]*ScanResult, error) {
 // result is only returned when it survives the ignore list; allowed means the
 // file is on the allowlist and nothing else may run on it.
 func (p *Pipeline) hashPass(ctx context.Context, engines []SignatureEngine, r io.ReadSeeker, filePath string, shared *sharedDigests) (res []*ScanResult, errs []error, allowed bool, err error) {
-	if allow := p.allowlist(); allow.HasFiles() {
+	if allow := p.allowlistFor(ctx); allow.HasFiles() {
 		shared.want |= hashSHA256
 
 		d, err := shared.ensure(ctx, r)
@@ -302,7 +327,7 @@ func (p *Pipeline) hashPass(ctx context.Context, engines []SignatureEngine, r io
 			continue
 		}
 
-		if found = p.filter(found); len(found) > 0 {
+		if found = p.filter(ctx, found); len(found) > 0 {
 			if p.hashAllowed(filePath) {
 				log.Warn("Hash match suppressed by hash_allowlist_paths", "file", filePath, "signature", found[0].SignatureName, "engine", engine.Name())
 				continue
@@ -370,7 +395,7 @@ func (p *Pipeline) heuristicPass(ctx context.Context, engines []SignatureEngine,
 			continue
 		}
 
-		if res = p.filter(res); len(res) > 0 {
+		if res = p.filter(ctx, res); len(res) > 0 {
 			if shared != nil && p.packageFile(ctx, filePath, r, shared) {
 				log.Debug("Pattern match ignored, file is unchanged from its system package", "filepath", filePath)
 				continue

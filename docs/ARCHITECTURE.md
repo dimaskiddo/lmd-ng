@@ -148,10 +148,20 @@ Binary wire format: `[1-byte type][4-byte length BE][payload]`
 | 0x0B | `MsgStatusResponse` | server→client | JSON-encoded `StatusData` |
 | 0x0C | `MsgScanPathRequest` | client→server | Absolute path; the server opens the file itself. Unix socket only, answered with `MsgScanResult` or a `MsgError` that makes the client stream instead |
 | 0x0D | `MsgReloadAllowlist` | client→server | Empty; re-reads `allowlist.json`, answered with `MsgReloadAck` |
+| 0x0E | `MsgClientAllowlist` | client→server | JSON `allowlist.Wire` (file hashes + signature globs), validated by `allowlist.DecodeWire`. The server applies it, together with its own list, to every later scan on that connection; answered with `MsgReloadAck`, or a `MsgError` that leaves the connection open |
 
 **Limits:** `MaxChunkSize` = 32KB, `MaxPayloadSize` = 1MB. TLS mandatory (`tls.VersionTLS13`, mutual auth). Auto-generated certs use ECDSA P-256.
 
-**Note:** `MsgReloadSignatures`/`MsgReloadAck` are used by `lmd-ng update` to notify a running DBS server to reload engines after signature download.
+**Note:** `MsgReloadSignatures`/`MsgReloadAck` are used by `lmd-ng update` to notify a running DBS server to reload engines after signature download. `MsgReloadSignatures` and `MsgReloadAllowlist` are refused (`MsgError`) when the peer is a TCP client that is not on loopback: a scanning client does not maintain the server.
+
+### Remote database server
+
+`server.remote_address` ("host:port") turns a host into a client-only one. `ServerConfig.DialEndpoint()` makes every client (RTP, `scan`, `status`, `allow`) dial it over TCP; without it, clients dial the local endpoint, with a listen-everywhere host (`0.0.0.0`, `::`) mapped to loopback.
+
+- **Trust:** mutual TLS is unchanged. The server accepts only client certificates signed by its CA. `lmd-ng cert issue <name>` (`protocol.IssueClientCert`) writes `ca.crt`, `client.crt` and `client.key` for one client; the client keeps them in its `certs_dir`. `EnsureCerts` never generates anything on a remote host, so it cannot create a second CA. Certificates cannot be revoked one by one: replace the CA and issue again.
+- **No local signatures:** the remote host downloads none, `scan` does not fall back to local engines (an unreachable server is a failure with a fix), and `update` fetches only the cleaner rule pack. `status` reads the server's signature age and ClamAV versions from `StatusData` (`last_update_unix`, `cvd_database_versions`).
+- **Allowlist:** `allowlist.json` stays on the client. `dbs.Client` sends it as `MsgClientAllowlist` after each dial, re-checks the file on every use and replaces pooled connections whose copy is old, so an entry from `allow file` counts for the very next scan. The pipeline checks `server list ∪ client list` (`allowlist.Union`, via `scanner.WithClientAllowlist`), so an allowed signature name still lets a later pass run, exactly as locally. A verdict reached with a client list is never cached for other clients. A server too old to know the message is detected once and the client goes on without it, with a warning. A list that does not fit one 1 MB frame (about 11,000 files) is not sent.
+- **Services:** `service.DependenciesFor(comp, remote)` drops the DBS dependency of RTP, `daemon` runs RTP only, `service install dbs` is refused, and `service` commands without a component act on RTP only.
 
 ---
 
@@ -377,7 +387,7 @@ Triggered on **every detection**: from the real-time monitor, scheduled scans an
 
 ### Startup Dependencies
 
-When a component starts as an OS service (`daemon <comp> --service`), it verifies its required services are running before proceeding (`service.StatusService`). RTP requires DBS. A missing/stopped dependency aborts startup with an error. Combined `lmd-ng daemon` starts all components in-process, so dependencies are satisfied by construction and no inter-service check runs.
+When a component starts as an OS service (`daemon <comp> --service`), it verifies its required services are running before proceeding (`service.StatusService`). RTP requires DBS. A missing/stopped dependency aborts startup with an error. With `server.remote_address` set RTP has no local dependency (`DependenciesFor`). Combined `lmd-ng daemon` starts all components in-process, so dependencies are satisfied by construction and no inter-service check runs.
 
 ### Registry Check
 

@@ -31,13 +31,13 @@ Rewrite Linux Malware Detect (LMD/Maldet) from Bash into a modern Golang applica
 | **Updater** | Downloads LMD signature packs (.tar.gz), the maldet cleaner rule pack (checksummed, `clean/<name>` entries only, `custom.*` never overwritten) and ClamAV CVD databases; version checking, atomic writes |
 | **Quarantine** | Chunked AES-256-GCM (64 KiB chunks, streamed), POSIX metadata capture/restore, short-ID lookup; `Clean` swaps in a disinfected copy and keeps the encrypted original as a backup |
 | **Disinfect** | `internal/disinfect`: maldet cleaner rules (`<sigs>/clean/<signature>`, `custom.<signature>`) read as data, never run. Only the `sed` expressions `s/RE/TEXT/[g]`, `/RE/d` and `/RE/,/RE/d` are understood and applied natively (GNU BRE to POSIX ERE); a rule using anything else is skipped with a warning. With `quarantine.clean: true` `scanner.Respond` cleans a file whose pattern-only detection (HEX, NDB, YARA; never a hash hit) names a rule, whatever `heuristic_action` says, rescans the copy with every engine, and only then replaces the file; otherwise it falls back to the usual quarantine or alert |
-| **Protocol** | Custom binary wire protocol: `[1-byte type][4-byte length][payload]` over TLS |
+| **Protocol** | Custom binary wire protocol: `[1-byte type][4-byte length][payload]` over TLS (mutual). `server.remote_address` makes a host client-only: it dials a DBS elsewhere with a certificate from `lmd-ng cert issue`, keeps no signatures, never falls back to local scanning, and sends its own allowlist per connection (`MsgClientAllowlist`); reloads are refused from non-loopback peers |
 | **Notifier** | `Notifier` interface + MultiNotifier + `Limiter` (repeat filter, burst summary); calm wording, tone follows the detection tier; Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook), Desktop (local socket feed, shown by the per-user `lmd-ng desktop` agent) |
 | **Service** | OS service install/uninstall via `kardianos/service` — `dbs` and `rtp` as separate services with a startup dependency (RTP requires DBS); every operation checks the service registry first and skips (exit 0) when not installed / already installed; verified via `StatusService` when a component starts as a service (`--service`) |
 | **Upgrade** | Binary self-upgrade — GitHub Releases API, platform-specific swap (Unix: atomic rename; Windows: batch trampoline) |
 | **Config** | Viper YAML config, path resolution, SIGHUP reload (validated, then components restart with the new config) |
 | **Log** | `log/slog` + lumberjack rotation, dual stdout+file output |
-| **Allowlist** | `allowlist.json`: files by content hash, signature globs, ransomware-check paths; managed with `lmd-ng allow` |
+| **Allowlist** | `allowlist.json`: files by content hash, signature globs, ransomware-check paths; managed with `lmd-ng allow`. On a remote-client host it stays on the client and DBS applies server list ∪ client list |
 | **Status / Doctor** | `internal/status`: plain-language health report and active checks, text/JSON |
 | **Throttle / Trust** | `internal/throttle` holds background scans on high load; `internal/trust` recognises unchanged dpkg/rpm/pacman package files |
 | **Util** | Helpers (size parsing, symlink resolution, safe open, checksums, path globs, atomic writes) |
@@ -67,7 +67,7 @@ lmd-ng [--config <path>]
   daemon                  # Start DBS + RTP in single process
     dbs [--log-file P]    # Start only DBS server (own log)
     rtp [--log-file P]    # Start only RTP client (own log)
-  scan <path> [--log-file P]  # On-demand scan (DBS-first, local fallback)
+  scan <path> [--log-file P]  # On-demand scan (DBS-first; local fallback unless server.remote_address is set)
   update                  # Manual signature update
   upgrade [--force]       # Self-upgrade binary from GitHub releases
   status [--json|--verbose|--check]  # Plain-language health report with fixes (--check exit: 0 ok, 1 look, 2 down, 3 could not run)
@@ -84,8 +84,11 @@ lmd-ng [--config <path>]
     add <file>            # Manually quarantine
     restore <id|path> [--to P] [--force] [--allow]  # Restore to original path, or export to custom path (--to) keeping evidence; refuses to overwrite without --force
     remove <id|path>      # Permanently delete (requires --force)
+  cert issue <name> [--out DIR] [--force]  # On the DBS host: ca.crt + client.crt + client.key for one remote client
   version
 ```
+
+Every command except `daemon` and `desktop` prints a report in the layout of `status` (`cmd/lmd-ng/report.go`: `runReport`, spinner on stderr, `--json`/`--verbose`/`--no-color`); their log lines go to the log file only.
 
 Each daemon component has its own log file: `daemon dbs/rtp --log-file` (default `<logs_dir>/lmd-ng-<component>.log`). `scan` defaults to the config `logging.filepath` and only writes a separate file with `--log-file`. `service install` bakes the config path, the component's log file, and the internal `--service` flag into the service definition. When run as a service, startup verifies dependencies (RTP needs DBS) and fails otherwise.
 

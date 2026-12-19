@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
@@ -96,19 +97,20 @@ func NewClientTLSConfig(certFile, keyFile, caFile, serverName string) (*tls.Conf
 // existing CA is always kept: replacing it would make running processes reject
 // the certificates they are still using.
 //
-// With auto_cert disabled it only validates the user-provided files.
+// With auto_cert disabled it only validates the user-provided files. A host that
+// uses a remote database server never generates anything: its CA is the server's.
 func EnsureCerts(cfg *config.Config) error {
 	tlsCfg := &cfg.Server.TLS
+
+	if cfg.Server.Remote() {
+		return validateRemoteCerts(cfg)
+	}
 
 	if !tlsCfg.AutoCert {
 		return validateCustomCerts(tlsCfg)
 	}
 
-	certsDir := tlsCfg.CertsDir
-	if certsDir == "" {
-		certsDir = filepath.Join(cfg.App.BasePath, "certs")
-		tlsCfg.CertsDir = certsDir
-	}
+	certsDir := certsDirOf(cfg)
 
 	if err := os.MkdirAll(certsDir, 0700); err != nil {
 		return fmt.Errorf("failed to create certs directory %s: %w", certsDir, err)
@@ -435,4 +437,106 @@ func fileExists(path string) bool {
 	}
 
 	return !info.IsDir()
+}
+
+// certsDirOf is the certificates folder, with the default filled in when the
+// config leaves it unset.
+func certsDirOf(cfg *config.Config) string {
+	if cfg.Server.TLS.CertsDir == "" {
+		cfg.Server.TLS.CertsDir = filepath.Join(cfg.App.BasePath, "certs")
+	}
+
+	return cfg.Server.TLS.CertsDir
+}
+
+// clientName is what 'cert issue' accepts: it ends up in a certificate and a folder name.
+var clientName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// validateRemoteCerts checks that the files issued by the remote server's
+// 'lmd-ng cert issue' are in place.
+func validateRemoteCerts(cfg *config.Config) error {
+	certsDir := certsDirOf(cfg)
+	certFile, keyFile, caFile := ClientCertPaths(cfg)
+
+	for _, f := range []string{caFile, certFile, keyFile} {
+		if !fileExists(f) {
+			return fmt.Errorf("this host uses the database server at %s, but %s is missing; "+
+				"run 'lmd-ng cert issue <name>' on the database server and copy ca.crt, client.crt and client.key into %s",
+				cfg.Server.RemoteAddress, f, certsDir)
+		}
+	}
+
+	return nil
+}
+
+// IssueClientCert writes ca.crt, client.crt and client.key for one remote client
+// into outDir and returns their paths. The client certificate is signed by the
+// server's own CA, which is the only thing the server trusts.
+//
+// ponytail: a certificate cannot be revoked on its own; to cut a client off,
+// replace the CA and issue the rest again. Add a revocation list or an allowed
+// name list when clients come and go often.
+func IssueClientCert(cfg *config.Config, name, outDir string, force bool) ([]string, error) {
+	tlsCfg := &cfg.Server.TLS
+
+	switch {
+	case cfg.Server.Remote():
+		return nil, fmt.Errorf("this host uses a remote database server and has no CA; run this on the database server")
+
+	case !tlsCfg.AutoCert:
+		return nil, fmt.Errorf("auto_cert is disabled, so the CA is yours: sign the client certificate with it")
+
+	case !clientName.MatchString(name):
+		return nil, fmt.Errorf("%q is not a usable name: use letters, digits, '.', '_' and '-', starting with a letter or digit, at most 64 characters", name)
+	}
+
+	certsDir := certsDirOf(cfg)
+	caPath := filepath.Join(certsDir, caCertFile)
+
+	caCert, caKey, err := loadCA(caPath, filepath.Join(certsDir, caKeyFile))
+	if err != nil {
+		return nil, err
+	}
+
+	files := []string{
+		filepath.Join(outDir, caCertFile),
+		filepath.Join(outDir, clientCertFile),
+		filepath.Join(outDir, clientKeyFile),
+	}
+
+	if !force {
+		for _, f := range files {
+			if _, err := os.Lstat(f); err == nil {
+				return nil, fmt.Errorf("%s already exists; use --force to replace it", f)
+			}
+		}
+	}
+
+	if err := os.MkdirAll(outDir, 0o700); err != nil {
+		return nil, fmt.Errorf("failed to create %s: %w", outDir, err)
+	}
+
+	if err := util.RestrictDir(outDir); err != nil {
+		log.Warn("Could not restrict the folder to administrators", "dir", outDir, "error", err)
+	}
+
+	certPEM, keyPEM, err := generateSignedCert(caCert, caKey, name, false)
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate the certificate for %s: %w", name, err)
+	}
+
+	if err := writeCertFiles(files[1], certPEM, files[2], keyPEM); err != nil {
+		return nil, err
+	}
+
+	caPEM, err := os.ReadFile(caPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read CA certificate: %w", err)
+	}
+
+	if err := util.WriteFileAtomic(files[0], caPEM, 0o644); err != nil {
+		return nil, fmt.Errorf("failed to write %s: %w", files[0], err)
+	}
+
+	return files, nil
 }

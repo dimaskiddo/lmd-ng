@@ -132,7 +132,7 @@ func (m *Manager) load() (*Config, error) {
 		return nil, fmt.Errorf("invalid scanner config: %w", err)
 	}
 
-	if _, err := cfg.Server.StreamBufferBytes(); err != nil {
+	if err := cfg.Server.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid server config: %w", err)
 	}
 

@@ -258,6 +258,7 @@ type fileKey struct {
 type Matcher struct {
 	files map[fileKey]struct{}
 	sigs  []string
+	also  []*Matcher // set by Union: this matcher answers for them
 }
 
 // Matcher builds the scan-time view of the list.
@@ -272,7 +273,13 @@ func (d *Data) Matcher() *Matcher {
 }
 
 // HasFiles reports whether any file is allowed, which is when scans need a SHA-256.
-func (m *Matcher) HasFiles() bool { return m != nil && len(m.files) > 0 }
+func (m *Matcher) HasFiles() bool {
+	if m == nil {
+		return false
+	}
+
+	return len(m.files) > 0 || slices.ContainsFunc(m.also, (*Matcher).HasFiles)
+}
 
 // HasFile reports whether a file with this content is allowed.
 func (m *Matcher) HasFile(sha256 string, size int64) bool {
@@ -280,9 +287,11 @@ func (m *Matcher) HasFile(sha256 string, size int64) bool {
 		return false
 	}
 
-	_, ok := m.files[fileKey{sha256, size}]
+	if _, ok := m.files[fileKey{sha256, size}]; ok {
+		return true
+	}
 
-	return ok
+	return slices.ContainsFunc(m.also, func(o *Matcher) bool { return o.HasFile(sha256, size) })
 }
 
 // IgnoresSignature reports whether a signature name is allowed.
@@ -297,5 +306,5 @@ func (m *Matcher) IgnoresSignature(name string) bool {
 		}
 	}
 
-	return false
+	return slices.ContainsFunc(m.also, func(o *Matcher) bool { return o.IgnoresSignature(name) })
 }

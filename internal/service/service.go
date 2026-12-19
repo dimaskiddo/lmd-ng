@@ -37,6 +37,16 @@ var Dependencies = map[Component][]Component{
 	ComponentRTP: {ComponentDBS},
 }
 
+// DependenciesFor is Dependencies for this host: with a remote database server
+// there is no local DBS service for RTP to wait for.
+func DependenciesFor(comp Component, remote bool) []Component {
+	if remote {
+		return nil
+	}
+
+	return Dependencies[comp]
+}
+
 // ErrServiceNotInstalled is returned when the target service is not registered with the OS.
 var ErrServiceNotInstalled = errors.New("service is not installed")
 
@@ -82,7 +92,7 @@ func displayName(comp Component) string {
 
 // buildServiceConfig constructs the kardianos/service Config, baking the
 // component's --service, --config, and --log-file flags into Arguments.
-func buildServiceConfig(exePath string, comp Component, cfgPath, logFilePath string) *kservice.Config {
+func buildServiceConfig(exePath string, comp Component, cfgPath, logFilePath string, remote bool) *kservice.Config {
 	// The service runs with the executable's directory as its working
 	// directory, so a relative path typed by the operator would not resolve.
 	args := []string{"daemon", string(comp), "--service"}
@@ -99,7 +109,7 @@ func buildServiceConfig(exePath string, comp Component, cfgPath, logFilePath str
 		Description:      fmt.Sprintf("Linux Malware Detect Next Generation (LMD-NG) - %s", displayName(comp)),
 		WorkingDirectory: filepath.Dir(exePath),
 		Arguments:        args,
-		Dependencies:     serviceDependencies(comp),
+		Dependencies:     serviceDependencies(comp, remote),
 	}
 
 	applyPlatformConfig(cfg)
@@ -153,7 +163,8 @@ func UninstallLegacyService() error {
 // exePath is the binary to register (the running executable when empty).
 // cfgPath is the resolved config file path baked into the service arguments
 // (empty to rely on auto-discovery). logFilePath is the component log path.
-func InstallService(exePath, cfgPath, logFilePath string, comp Component) error {
+// remote means the database server is on another machine, so RTP waits for no local DBS.
+func InstallService(exePath, cfgPath, logFilePath string, comp Component, remote bool) error {
 	if err := checkPrivilege(); err != nil {
 		return fmt.Errorf("install service %s: %w", comp, err)
 	}
@@ -166,7 +177,7 @@ func InstallService(exePath, cfgPath, logFilePath string, comp Component) error 
 		}
 	}
 
-	svcConfig := buildServiceConfig(exePath, comp, cfgPath, logFilePath)
+	svcConfig := buildServiceConfig(exePath, comp, cfgPath, logFilePath, remote)
 
 	svc, err := kservice.New(&LMDService{}, svcConfig)
 	if err != nil {

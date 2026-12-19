@@ -271,6 +271,9 @@ func daemonCmd() *cobra.Command {
 Without a subcommand, starts both DBS (Database Signature Service) and RTP
 (Real-Time Protector) in a single process for convenience.
 
+With server.remote_address set, this host uses a database server on another
+machine and only RTP is started.
+
 Subcommands:
   dbs   Start only the Database Signature Service (server)
   rtp   Start only the Real-Time Protector (client)`,
@@ -279,6 +282,12 @@ Subcommands:
 
 			logPath := logPathFor(cmd, "daemon")
 			log.InitLoggerWithPath(logPath(cfg), logConfig(cfg.Logging))
+
+			// With a database server elsewhere this host runs the protector only.
+			if cfg.Server.Remote() {
+				runDaemon(cmd, "daemon", logPath, service.ComponentRTP, runRTP)
+				return
+			}
 
 			runDaemon(cmd, "daemon", logPath, service.ComponentDBS, runBoth)
 		},
@@ -307,6 +316,11 @@ Signature reload is triggered via socket command from 'lmd-ng update'.`,
 
 			logPath := logPathFor(cmd, "dbs")
 			log.InitLoggerWithPath(logPath(cfg), logConfig(cfg.Logging))
+
+			if cfg.Server.Remote() {
+				log.Error("This host uses the database server at " + cfg.Server.RemoteAddress + "; run 'lmd-ng daemon dbs' on that machine, or remove server.remote_address here")
+				os.Exit(1)
+			}
 
 			// When run as an OS service, fail if a required service is not running.
 			if svcMode, _ := cmd.Flags().GetBool("service"); svcMode {
@@ -410,7 +424,7 @@ func logPathFor(cmd *cobra.Command, component string) func(*config.Config) strin
 // describing the missing dependency. Only enforced when running as an OS
 // service (--service), where components run in separate processes.
 func verifyDependencies(cfg *config.Config, comp service.Component) error {
-	required := service.Dependencies[comp]
+	required := service.DependenciesFor(comp, cfg.Server.Remote())
 	if len(required) == 0 {
 		return nil
 	}

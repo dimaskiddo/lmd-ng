@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/dimaskiddo/lmd-ng/internal/allowlist"
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/internal/protocol"
@@ -64,6 +65,13 @@ const (
 type pooledConn struct {
 	conn     net.Conn
 	idleTime time.Time
+	version  uint64 // allowlist version the server holds for this connection
+}
+
+// allowConn is a connection the client's allowlist was sent on.
+type allowConn struct {
+	net.Conn
+	version uint64
 }
 
 // scanBufPool reuses byte buffers for streaming file chunks to DBS,
@@ -89,6 +97,15 @@ type Client struct {
 	// is cleared for good when the server turns out not to support it.
 	pathScan atomic.Bool
 
+	// allow is the client's own allowlist, sent to a remote server on every new
+	// connection; nil when the server reads the allowlist file itself.
+	allow *allowlist.Watcher
+
+	// noAllowlist is set for good when the server turns out not to accept it.
+	noAllowlist atomic.Bool
+
+	allowSt allowState
+
 	// downUntil (unix nanoseconds) is set when the server stayed away for a
 	// whole outageWait.
 	downUntil atomic.Int64
@@ -103,7 +120,7 @@ func NewClient(cfg *config.Config) (*Client, error) {
 		return nil, fmt.Errorf("failed to create client TLS config: %w", err)
 	}
 
-	network, address := cfg.Server.Endpoint()
+	network, address := cfg.Server.DialEndpoint()
 
 	c := &Client{
 		tlsConfig:       tlsConfig,
@@ -115,6 +132,10 @@ func NewClient(cfg *config.Config) (*Client, error) {
 		gate:            scanner.NewSizeGate(cfg),
 	}
 	c.pathScan.Store(network == "unix" && cfg.Server.AllowPathScan)
+
+	if cfg.Server.Remote() {
+		c.allow = allowlist.NewWatcher(allowlist.Path(cfg))
+	}
 
 	return c, nil
 }
@@ -128,6 +149,10 @@ func (c *Client) getConn(ctx context.Context) (net.Conn, error) {
 				pconn.conn.Close()
 				continue
 			}
+			if c.allowlistStale(pconn.version) {
+				pconn.conn.Close()
+				continue
+			}
 			if err := c.connHealthCheck(pconn.conn); err != nil {
 				log.Debug("Pooled connection is dead, discarding", "error", err)
 				pconn.conn.Close()
@@ -135,7 +160,7 @@ func (c *Client) getConn(ctx context.Context) (net.Conn, error) {
 			}
 			return pconn.conn, nil
 		default:
-			return c.dial(ctx)
+			return c.dialForScan(ctx)
 		}
 	}
 }
@@ -147,6 +172,9 @@ func (c *Client) releaseConn(conn net.Conn) {
 	pconn := &pooledConn{
 		conn:     conn,
 		idleTime: time.Now(),
+	}
+	if ac, ok := conn.(*allowConn); ok {
+		pconn.version = ac.version
 	}
 	select {
 	case c.pool <- pconn:
@@ -186,6 +214,149 @@ func (c *Client) drainPool() {
 		default:
 			return
 		}
+	}
+}
+
+// allowlistStale reports whether a pooled connection holds an allowlist that is
+// no longer the client's. The file is checked on every use, so an entry added
+// by 'allow file' or 'quarantine restore --allow' counts before the next scan.
+func (c *Client) allowlistStale(version uint64) bool {
+	if c.allow == nil || c.noAllowlist.Load() {
+		return false
+	}
+
+	_, current := c.allow.Current()
+
+	return version != current
+}
+
+// allowState caches the allowlist as encoded for the wire, per version of the
+// file, so a burst of new connections encodes it, and complains about it, once.
+type allowState struct {
+	mu     sync.Mutex
+	seen   bool
+	ver    uint64
+	body   []byte // nil when the list is empty or cannot be sent
+	warned bool
+}
+
+// allowPayload returns what to send a server for the current allowlist, and the
+// version it stands for.
+func (c *Client) allowPayload() ([]byte, uint64) {
+	data, version := c.allow.Current()
+
+	st := &c.allowSt
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	if !st.seen || version > st.ver {
+		st.seen, st.ver, st.body, st.warned = true, version, nil, false
+
+		if w := data.Wire(); !w.Empty() {
+			body, err := allowlist.EncodeWire(w)
+			if err != nil {
+				log.Error("The allowlist could not be sent to the database server; allowed files may be reported again", "error", err)
+			} else {
+				st.body = body
+			}
+		}
+	}
+
+	return st.body, st.ver
+}
+
+// warnRejected says once for each version of the list that the server refused it.
+func (c *Client) warnRejected(version uint64, err error) {
+	st := &c.allowSt
+
+	st.mu.Lock()
+	first := st.ver == version && !st.warned
+	if first {
+		st.warned = true
+	}
+	st.mu.Unlock()
+
+	if first {
+		log.Warn("The database server refused this host's allowlist; allowed files may be reported until it is fixed", "error", err)
+	}
+}
+
+// dialForScan dials and, for a client of a remote server, hands the server the
+// client's allowlist before the first scan.
+func (c *Client) dialForScan(ctx context.Context) (net.Conn, error) {
+	conn, err := c.dial(ctx)
+	if err != nil || c.allow == nil || c.noAllowlist.Load() {
+		return conn, err
+	}
+
+	body, version := c.allowPayload()
+
+	if body != nil {
+		err = c.sendAllowlist(ctx, conn, body)
+	}
+
+	switch {
+	case err == nil:
+		return &allowConn{Conn: conn, version: version}, nil
+
+	case errors.Is(err, errAllowlistRejected):
+		// A bad list must not switch protection off: the server keeps the
+		// connection, and scans go on without the list.
+		c.warnRejected(version, err)
+
+		return &allowConn{Conn: conn, version: version}, nil
+
+	case errors.Is(err, errAllowlistUnsupported):
+		conn.Close()
+		c.noAllowlist.Store(true)
+		log.Warn("The database server does not accept a client allowlist (older version); files you allowed here may be reported")
+
+		return c.dial(ctx)
+
+	default:
+		conn.Close()
+
+		return nil, err
+	}
+}
+
+var (
+	// errAllowlistUnsupported means the server is too old to know MsgClientAllowlist.
+	errAllowlistUnsupported = errors.New("server does not accept a client allowlist")
+
+	// errAllowlistRejected means the server read the list and found it invalid.
+	errAllowlistRejected = errors.New("server rejected the client allowlist")
+)
+
+// sendAllowlist puts the encoded allowlist on conn's server side.
+func (c *Client) sendAllowlist(ctx context.Context, conn net.Conn, payload []byte) error {
+	stop := bindContext(ctx, conn, quickTimeout)
+	defer func() {
+		stop()
+		conn.SetDeadline(time.Time{})
+	}()
+
+	if err := protocol.WriteFrame(conn, protocol.MsgClientAllowlist, payload); err != nil {
+		return fmt.Errorf("failed to send the allowlist: %w", err)
+	}
+
+	msgType, reply, err := protocol.ReadFrame(conn)
+	if err != nil {
+		return fmt.Errorf("failed to read the answer to the allowlist: %w", err)
+	}
+
+	switch {
+	case msgType == protocol.MsgReloadAck:
+		return nil
+
+	case msgType == protocol.MsgError && strings.HasPrefix(string(reply), protocol.UnknownMessage):
+		return errAllowlistUnsupported
+
+	case msgType == protocol.MsgError:
+		return fmt.Errorf("%w: %s", errAllowlistRejected, reply)
+
+	default:
+		return fmt.Errorf("expected acknowledgement 0x%02x, got 0x%02x", protocol.MsgReloadAck, msgType)
 	}
 }
 
@@ -498,7 +669,7 @@ func (c *Client) attemptPathScan(ctx context.Context, filePath string) ([]*scann
 
 				return nil, errPathUnavailable
 
-			case strings.HasPrefix(se.payload, "unknown message type"):
+			case strings.HasPrefix(se.payload, protocol.UnknownMessage):
 				log.Debug("DBS does not scan by path, streaming files instead")
 				c.pathScan.Store(false)
 

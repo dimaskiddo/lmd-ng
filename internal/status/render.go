@@ -23,6 +23,10 @@ func ColorWanted(out *os.File, noColorFlag bool) bool {
 		return false
 	}
 
+	return isTerminal(out)
+}
+
+func isTerminal(out *os.File) bool {
 	info, err := out.Stat()
 	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
 		return false
@@ -69,9 +73,9 @@ func WriteText(w io.Writer, r Report, version string, st Style) {
 	headMark, headColor := "✔", "32"
 
 	switch r.Verdict {
-	case PartlyProtected:
+	case PartlyProtected, Attention:
 		headMark, headColor = "!", "33"
-	case NotProtected:
+	case NotProtected, Failed:
 		headMark, headColor = "✖", "31"
 	}
 

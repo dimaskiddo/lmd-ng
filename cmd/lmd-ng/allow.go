@@ -5,11 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
-	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -18,7 +16,13 @@ import (
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/dbs"
 	"github.com/dimaskiddo/lmd-ng/internal/scanner"
+	"github.com/dimaskiddo/lmd-ng/internal/status"
 	"github.com/dimaskiddo/lmd-ng/internal/util"
+)
+
+const (
+	secAllow     = "Allowlist"
+	allowNothing = "Nothing was changed"
 )
 
 func allowCmd() *cobra.Command {
@@ -37,44 +41,57 @@ and stops being allowed if it changes.`,
 }
 
 func allowFileCmd() *cobra.Command {
-	var yes bool
+	var (
+		out outputFlags
+		yes bool
+	)
 
-	cmd := &cobra.Command{
-		Use:   "file <path>",
-		Short: "Never report or quarantine this exact file",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := reportCmd("file <path>", "Never report or quarantine this exact file", cobra.ExactArgs(1), &out)
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		return runReport("LMD-NG allow", &out, func(r *status.Report, sp *status.Spinner) {
 			cfg := cfgMgr.GetConfig()
 
 			path, err := filepath.Abs(args[0])
 			if err != nil {
-				return failf("Could not use %s: %v", args[0], err)
+				r.Fail(secAllow, "File", "cannot be used", err, err.Error(), "Check the path and try again")
+				r.Finish(allowNothing)
+
+				return
 			}
 
 			if !yes {
+				sp.Set("Checking the file against the known-malware signatures...")
+
 				sig, err := knownMalwareMatch(cfg, path)
 
 				switch {
 				case sig != "":
-					return failf("This file matches a known-malware signature (%s).\n"+
-						"Allowing it means LMD-NG will never report or quarantine this exact file.\n"+
-						"If you are sure it is safe, run the command again with --yes.", sig)
+					r.Fail(secAllow, "File", "matches a known-malware signature ("+util.CleanLabel(sig, 256)+")", nil,
+						"Allowing it means LMD-NG will never report or quarantine this exact file.",
+						"If you are sure it is safe, run the command again with --yes")
+					r.Finish(allowNothing)
+
+					return
 
 				case err != nil:
-					return failf("Could not check this file against the known-malware signatures (%v).\n"+
-						"If you are sure it is safe, run the command again with --yes.", err)
+					r.Fail(secAllow, "File", "could not be checked against the known-malware signatures", err,
+						"LMD-NG could not ask the database server whether this file is known malware.",
+						"If you are sure it is safe, run the command again with --yes")
+					r.Finish(allowNothing)
+
+					return
 				}
 			}
 
-			return updateAllowlist(cfg, func(d *allowlist.Data) (string, error) {
+			allowChange(r, cfg, "File allowed", func(d *allowlist.Data) (string, error) {
 				entry, err := d.AddFile(path)
 				if err != nil {
-					return "", failf("Could not allow %s: %v", path, err)
+					return "", fmt.Errorf("could not allow %s: %w", path, err)
 				}
 
 				return fmt.Sprintf("Allowed %s (id %s). LMD-NG will leave this exact file alone, wherever it is.", entry.Path, entry.ID), nil
 			})
-		},
+		})
 	}
 
 	cmd.Flags().BoolVar(&yes, "yes", false, "Allow the file even if it matches a known-malware signature")
@@ -83,25 +100,31 @@ func allowFileCmd() *cobra.Command {
 }
 
 func allowSignatureCmd() *cobra.Command {
-	var yes bool
+	var (
+		out outputFlags
+		yes bool
+	)
 
-	cmd := &cobra.Command{
-		Use:   "signature <name-pattern>",
-		Short: "Never report detections with this signature name (* works as a wildcard)",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := reportCmd("signature <name-pattern>", "Never report detections with this signature name (* works as a wildcard)", cobra.ExactArgs(1), &out)
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		return runReport("LMD-NG allow", &out, func(r *status.Report, _ *status.Spinner) {
 			if strings.Trim(args[0], "*?") == "" && !yes {
-				return failf("%q matches every signature, which would turn all detections off.\nIf that is really what you want, run the command again with --yes.", args[0])
+				r.Fail(secAllow, "Signature", "matches every signature", nil,
+					fmt.Sprintf("%q would turn all detections off.", args[0]),
+					"If that is really what you want, run the command again with --yes")
+				r.Finish(allowNothing)
+
+				return
 			}
 
-			return updateAllowlist(cfgMgr.GetConfig(), func(d *allowlist.Data) (string, error) {
+			allowChange(r, cfgMgr.GetConfig(), "Signature allowed", func(d *allowlist.Data) (string, error) {
 				if err := d.AddSignature(args[0]); err != nil {
-					return "", failf("%v", err)
+					return "", err
 				}
 
 				return fmt.Sprintf("Allowed signature %q. Files matching it will no longer be reported.", args[0]), nil
 			})
-		},
+		})
 	}
 
 	cmd.Flags().BoolVar(&yes, "yes", false, "Allow a pattern that matches every signature")
@@ -110,75 +133,94 @@ func allowSignatureCmd() *cobra.Command {
 }
 
 func allowBurstCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "burst <path-pattern>",
-		Short: "Exclude a path from the check for many documents changing at once",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return updateAllowlist(cfgMgr.GetConfig(), func(d *allowlist.Data) (string, error) {
+	var out outputFlags
+
+	cmd := reportCmd("burst <path-pattern>", "Exclude a path from the check for many documents changing at once", cobra.ExactArgs(1), &out)
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		return runReport("LMD-NG allow", &out, func(r *status.Report, _ *status.Spinner) {
+			allowChange(r, cfgMgr.GetConfig(), "Path excluded", func(d *allowlist.Data) (string, error) {
 				if err := d.AddBurstPath(args[0]); err != nil {
-					return "", failf("%v", err)
+					return "", err
 				}
 
 				return fmt.Sprintf("Excluded %q from the check for unusual bulk document changes.", args[0]), nil
 			})
-		},
+		})
 	}
+
+	return cmd
 }
 
 func allowListCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "list",
-		Short: "Show everything that is allowed",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
+	var out outputFlags
+
+	cmd := reportCmd("list", "Show everything that is allowed", cobra.NoArgs, &out)
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		return runReport("LMD-NG allow list", &out, func(r *status.Report, _ *status.Spinner) {
 			d, err := allowlist.Load(allowlist.Path(cfgMgr.GetConfig()))
 			if err != nil {
-				return failf("%v", err)
+				r.Fail(secAllow, "List", "could not be read", err, err.Error(), "Check the permissions of the allowlist file")
+				r.Finish("Could not read the allowlist")
+
+				return
 			}
 
 			entries := d.Entries()
 			if len(entries) == 0 {
-				fmt.Println("Nothing is allowed. Use 'lmd-ng allow file <path>' after a false alarm.")
-				return nil
-			}
+				r.Add(secAllow, "Entries", "none", status.Good)
+				r.Add(secAllow, "Tip", "use 'lmd-ng allow file <path>' after a false alarm", status.Note)
+				r.Finish("Nothing is allowed")
 
-			w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(w, "ID\tTYPE\tVALUE\tDETAILS")
+				return
+			}
 
 			for _, e := range entries {
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", e.ID, e.Kind, util.CleanLabel(e.Value, listLabelMax), util.CleanLabel(e.Detail, listLabelMax))
+				it := r.Add("Allowed", e.ID, string(e.Kind)+": "+util.CleanLabel(e.Value, listLabelMax), status.Note)
+				it.Detail = util.CleanLabel(e.Detail, listLabelMax)
 			}
 
-			w.Flush()
-
-			return nil
-		},
+			r.Finish(countOf(len(entries), "entry", "entries") + " allowed")
+		})
 	}
+
+	return cmd
 }
 
 func allowRemoveCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "remove <id>",
-		Short: "Stop allowing an entry shown by 'allow list'",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return updateAllowlist(cfgMgr.GetConfig(), func(d *allowlist.Data) (string, error) {
+	var out outputFlags
+
+	cmd := reportCmd("remove <id>", "Stop allowing an entry shown by 'allow list'", cobra.ExactArgs(1), &out)
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		return runReport("LMD-NG allow", &out, func(r *status.Report, _ *status.Spinner) {
+			allowChange(r, cfgMgr.GetConfig(), "Entry removed", func(d *allowlist.Data) (string, error) {
 				e, err := d.Remove(args[0])
 				if err != nil {
-					return "", failf("Could not remove %q: %v. See 'lmd-ng allow list'.", args[0], err)
+					return "", hint(fmt.Sprintf("Could not remove %q: %v.", args[0], err), "See the IDs with: lmd-ng allow list")
 				}
 
-				return fmt.Sprintf("No longer allowing %s %s.", e.Kind, e.Value), nil
+				return fmt.Sprintf("No longer allowing %s %s.", e.Kind, util.CleanLabel(e.Value, listLabelMax)), nil
 			})
-		},
+		})
 	}
+
+	return cmd
+}
+
+// allowChange applies change and finishes the report with done, or with
+// allowNothing when the list was not changed.
+func allowChange(r *status.Report, cfg *config.Config, done string, change func(d *allowlist.Data) (string, error)) {
+	if !updateAllowlist(r, cfg, change) {
+		done = allowNothing
+	}
+
+	r.Finish(done)
 }
 
 // updateAllowlist applies change to the stored allowlist and tells the running
-// DBS to reload it. change returns the message to print, or the error that
-// stops the update: the allowlist lock is released before the command ends.
-func updateAllowlist(cfg *config.Config, change func(d *allowlist.Data) (string, error)) error {
+// DBS to reload it. change returns the message to show, or the error that
+// stops the update: the allowlist lock is released before this returns. The
+// outcome goes into r; the result says whether the list was changed.
+func updateAllowlist(r *status.Report, cfg *config.Config, change func(d *allowlist.Data) (string, error)) bool {
 	var msg string
 
 	err := allowlist.Update(allowlist.Path(cfg), func(d *allowlist.Data) (err error) {
@@ -187,22 +229,33 @@ func updateAllowlist(cfg *config.Config, change func(d *allowlist.Data) (string,
 	})
 	if err != nil {
 		if errors.Is(err, fs.ErrPermission) {
-			return failf("Not allowed to change %s. Run this command with sudo.", allowlist.Path(cfg))
+			r.Fail(secAllow, "Change", "not allowed", err, "Not allowed to change "+allowlist.Path(cfg)+".", "Run this command with sudo")
+
+			return false
 		}
 
-		return failf("%v", err)
+		failErr(r, secAllow, "Change", "not made", err)
+
+		return false
 	}
 
-	fmt.Println(msg)
+	r.Add(secAllow, "Change", msg, status.Good)
 
-	reloadAllowlist(cfg)
+	reloadAllowlist(r, cfg)
 
-	return nil
+	return true
 }
 
 // reloadAllowlist asks a running DBS to re-read the allowlist; if none runs,
 // the new list is read when it starts.
-func reloadAllowlist(cfg *config.Config) {
+func reloadAllowlist(r *status.Report, cfg *config.Config) {
+	// The list stays on this host: its scans send it to the server themselves,
+	// and a remote server would refuse a reload from here.
+	if cfg.Server.Remote() {
+		r.Add(secAllow, "Database server", "gets this host's list with its next scan", status.Note)
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -213,12 +266,19 @@ func reloadAllowlist(cfg *config.Config) {
 		err = client.SendReloadAllowlist(ctx)
 	}
 
+	const label = "Database server"
+
 	switch {
 	case err == nil:
+		r.Add(secAllow, label, "told to read the change", status.Good)
+
 	case errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, fs.ErrNotExist):
-		fmt.Println("The database server is not running; it will read the change when it starts.")
+		r.Add(secAllow, label, "not running; it reads the change when it starts", status.Note)
+
 	default:
-		fmt.Printf("The database server could not be told about the change (%v); restart it to apply the change: sudo lmd-ng service restart dbs\n", err)
+		it := r.Add(secAllow, label, "could not be told about the change", status.Warn)
+		it.Why, it.Detail = "It keeps using the old list until it is restarted.", err.Error()
+		it.Fix = "sudo lmd-ng service restart dbs"
 	}
 }
 

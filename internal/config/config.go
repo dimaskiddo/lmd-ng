@@ -2,12 +2,14 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -57,11 +59,65 @@ type ServerConfig struct {
 	ConnectionPoolLimit int       `yaml:"connection_pool_limit" mapstructure:"connection_pool_limit"` // Max reusable connections for client
 	StreamBufferLimit   string    `yaml:"stream_buffer_limit" mapstructure:"stream_buffer_limit"`     // Limit for RAM buffering before falling back to disk temp files (e.g., "10M")
 	AllowPathScan       bool      `yaml:"allow_path_scan" mapstructure:"allow_path_scan"`             // Let local clients ask the server to open files itself (unix socket only)
+	RemoteAddress       string    `yaml:"remote_address" mapstructure:"remote_address"`               // host:port of a DBS on another machine; set means this host is client-only
 	TLS                 TLSConfig `yaml:"tls" mapstructure:"tls"`
 }
 
 // DefaultEncryptionKey is the shipped placeholder; anyone can derive the quarantine key from it.
 const DefaultEncryptionKey = "CHANGE-THIS-TO-YOUR-SECRET-KEY"
+
+// Remote reports whether this host uses a database server on another machine.
+func (s ServerConfig) Remote() bool { return s.RemoteAddress != "" }
+
+// DialEndpoint is where clients connect: the remote server when one is set,
+// otherwise the local endpoint, with a listen-everything host replaced by
+// loopback so a server listening on 0.0.0.0 can still be reached by its own host.
+func (s ServerConfig) DialEndpoint() (network, address string) {
+	if s.Remote() {
+		return "tcp", s.RemoteAddress
+	}
+
+	network, address = s.Endpoint()
+	if network != "tcp" {
+		return network, address
+	}
+
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return network, address
+	}
+
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "127.0.0.1"
+		if ip != nil && ip.To4() == nil {
+			host = "::1"
+		}
+	}
+
+	return network, net.JoinHostPort(host, port)
+}
+
+// Validate checks the settings that can be wrong without any file being read.
+func (s ServerConfig) Validate() error {
+	if _, err := s.StreamBufferBytes(); err != nil {
+		return err
+	}
+
+	if s.RemoteAddress == "" {
+		return nil
+	}
+
+	host, port, err := net.SplitHostPort(s.RemoteAddress)
+	if err != nil || host == "" {
+		return fmt.Errorf("remote_address %q must look like host:port", s.RemoteAddress)
+	}
+
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("remote_address %q has no valid port", s.RemoteAddress)
+	}
+
+	return nil
+}
 
 // Endpoint returns the DBS network and address. An unset or unknown network
 // means unix, or tcp on Windows where unix sockets are not used.

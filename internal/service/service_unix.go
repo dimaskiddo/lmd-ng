@@ -144,13 +144,13 @@ func checkPrivilege() error {
 
 // serviceDependencies orders a component after the services it needs. Only
 // systemd takes these as unit lines; other managers get none.
-func serviceDependencies(comp Component) []string {
+func serviceDependencies(comp Component, remote bool) []string {
 	if kservice.ChosenSystem().String() != "linux-systemd" {
 		return nil
 	}
 
 	var lines []string
-	for _, dep := range Dependencies[comp] {
+	for _, dep := range DependenciesFor(comp, remote) {
 		unit := ServiceName(dep) + ".service"
 		lines = append(lines, "Requires="+unit, "After="+unit)
 	}

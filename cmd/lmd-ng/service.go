@@ -3,12 +3,13 @@ package main
 import (
 	"errors"
 	"fmt"
-	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/internal/service"
+	"github.com/dimaskiddo/lmd-ng/internal/status"
 )
 
 func serviceCmd() *cobra.Command {
@@ -39,156 +40,150 @@ reported and skipped.`,
 	activeComponents := []string{string(service.ComponentDBS), string(service.ComponentRTP)}
 	removeComponents := append([]string{string(service.ComponentATP)}, activeComponents...)
 
-	installCmd := &cobra.Command{
-		Use:       "install [dbs|rtp]",
-		Short:     "Install LMD-NG as System Service",
-		Args:      activeArgs,
-		ValidArgs: activeComponents,
-		Run: func(cmd *cobra.Command, args []string) {
-			cfg := cfgMgr.GetConfig()
-			components := resolveComponents(args, false) // install order: dbs first
+	// add builds one subcommand: each component it names goes through do, in
+	// the order resolveComponents gives.
+	add := func(use, short, action, past string, valid []string, reverse bool, flags func(*cobra.Command), do func(cmd *cobra.Command, comp service.Component) error) {
+		var out outputFlags
 
-			// Resolve the config file path to bake into the service arguments,
-			// so each service starts with the same explicit config.
-			cfgPath := cfgMgr.Viper.ConfigFileUsed()
+		sub := reportCmd(use, short, activeArgs, &out)
+		sub.ValidArgs = valid
+		sub.RunE = func(cmd *cobra.Command, args []string) error {
+			return runReport("LMD-NG service "+action, &out, func(r *status.Report, sp *status.Spinner) {
+				runServiceAction(r, sp, action, past, resolveComponents(args, reverse), func(comp service.Component) error {
+					return do(cmd, comp)
+				})
+			})
+		}
 
-			// Optional override: a single log file for the installed component(s).
-			logFile, _ := cmd.Flags().GetString("log-file")
+		if flags != nil {
+			flags(sub)
+		}
 
-			// Auto-migrate: uninstall legacy monolithic service if it exists
-			if err := service.UninstallLegacyService(); err != nil {
-				// Non-fatal — legacy service may not exist
-				log.Debug("Legacy service migration check", "result", err)
-			}
-
-			for _, comp := range components {
-				compLogFile := logFile
-				if compLogFile == "" {
-					compLogFile = defaultLogFile(cfg, string(comp))
-				}
-
-				if err := service.InstallService("", cfgPath, compLogFile, comp); err != nil {
-					if skipService(err, comp) {
-						continue
-					}
-					handleServiceError(err, "install", comp)
-					return
-				}
-
-				log.Info("Service installed successfully", "component", comp, "log_file", compLogFile)
-			}
-		},
+		serviceCmd.AddCommand(sub)
 	}
-	installCmd.Flags().String("log-file", "", "Override the default log file path baked into the installed service(s)")
-	serviceCmd.AddCommand(installCmd)
 
-	serviceCmd.AddCommand(&cobra.Command{
-		Use:       "uninstall [atp|dbs|rtp]",
-		Short:     "Stop and Remove the LMD-NG from System Service",
-		Args:      activeArgs,
-		ValidArgs: removeComponents,
-		Run: func(cmd *cobra.Command, args []string) {
-			components := resolveComponents(args, true) // uninstall order: rtp first
+	add("install [dbs|rtp]", "Install LMD-NG as System Service", "install", "installed", activeComponents, false,
+		func(c *cobra.Command) {
+			c.Flags().String("log-file", "", "Override the default log file path baked into the installed service(s)")
+		},
+		func(cmd *cobra.Command, comp service.Component) error {
+			cfg := cfgMgr.GetConfig()
 
-			// Auto-migrate: uninstall legacy monolithic service if it exists
+			if comp == service.ComponentDBS && cfg.Server.Remote() {
+				return errRemoteHost
+			}
+
+			// Auto-migrate: the legacy monolithic service may not exist.
 			if err := service.UninstallLegacyService(); err != nil {
-				// Non-fatal — legacy service may not exist
 				log.Debug("Legacy service migration check", "result", err)
 			}
 
-			for _, comp := range components {
-				if err := service.UninstallService(comp); err != nil {
-					if skipService(err, comp) {
-						continue
-					}
-					handleServiceError(err, "uninstall", comp)
-					return
-				}
-
-				log.Info("Service uninstalled successfully", "component", comp)
+			logFile, _ := cmd.Flags().GetString("log-file")
+			if logFile == "" {
+				logFile = defaultLogFile(cfg, string(comp))
 			}
-		},
-	})
 
-	serviceCmd.AddCommand(&cobra.Command{
-		Use:       "start [dbs|rtp]",
-		Short:     "Start LMD-NG System Service",
-		Args:      activeArgs,
-		ValidArgs: activeComponents,
-		Run: func(cmd *cobra.Command, args []string) {
-			components := resolveComponents(args, false) // start order: dbs first
+			// The config path is baked into the service arguments, so each
+			// service starts with the same explicit config.
+			return service.InstallService("", cfgMgr.Viper.ConfigFileUsed(), logFile, comp, cfg.Server.Remote())
+		})
 
-			for _, comp := range components {
-				if err := service.StartService(comp); err != nil {
-					if skipService(err, comp) {
-						continue
-					}
-					handleServiceError(err, "start", comp)
-					return
-				}
-
-				log.Info("Service started successfully", "component", comp)
+	add("uninstall [atp|dbs|rtp]", "Stop and Remove the LMD-NG from System Service", "uninstall", "uninstalled", removeComponents, true, nil,
+		func(_ *cobra.Command, comp service.Component) error {
+			if err := service.UninstallLegacyService(); err != nil {
+				log.Debug("Legacy service migration check", "result", err)
 			}
-		},
-	})
 
-	serviceCmd.AddCommand(&cobra.Command{
-		Use:       "stop [atp|dbs|rtp]",
-		Short:     "Stop LMD-NG System Service",
-		Args:      activeArgs,
-		ValidArgs: removeComponents,
-		Run: func(cmd *cobra.Command, args []string) {
-			components := resolveComponents(args, true) // stop order: rtp first
+			return service.UninstallService(comp)
+		})
 
-			for _, comp := range components {
-				if err := service.StopService(comp); err != nil {
-					if skipService(err, comp) {
-						continue
-					}
-					handleServiceError(err, "stop", comp)
-					return
-				}
+	add("start [dbs|rtp]", "Start LMD-NG System Service", "start", "started", activeComponents, false, nil,
+		func(_ *cobra.Command, comp service.Component) error { return service.StartService(comp) })
 
-				log.Info("Service stopped successfully", "component", comp)
-			}
-		},
-	})
+	add("stop [atp|dbs|rtp]", "Stop LMD-NG System Service", "stop", "stopped", removeComponents, true, nil,
+		func(_ *cobra.Command, comp service.Component) error { return service.StopService(comp) })
 
-	serviceCmd.AddCommand(&cobra.Command{
-		Use:       "restart [dbs|rtp]",
-		Short:     "Restart LMD-NG System Service",
-		Args:      activeArgs,
-		ValidArgs: activeComponents,
-		Run: func(cmd *cobra.Command, args []string) {
-			components := resolveComponents(args, false) // restart order: dbs first
-
-			for _, comp := range components {
-				if err := service.RestartService(comp); err != nil {
-					if skipService(err, comp) {
-						continue
-					}
-					handleServiceError(err, "restart", comp)
-					return
-				}
-
-				log.Info("Service restarted successfully", "component", comp)
-			}
-		},
-	})
+	add("restart [dbs|rtp]", "Restart LMD-NG System Service", "restart", "restarted", activeComponents, false, nil,
+		func(_ *cobra.Command, comp service.Component) error { return service.RestartService(comp) })
 
 	return serviceCmd
 }
 
+// runServiceAction applies do to each component and reports one item for each.
+// A component that is not installed (or already installed) is skipped; any
+// other failure stops the run.
+func runServiceAction(r *status.Report, sp *status.Spinner, action, past string, components []service.Component, do func(service.Component) error) {
+	const sec = "Services"
+
+	for _, comp := range components {
+		label := strings.ToUpper(string(comp))
+
+		sp.Set(fmt.Sprintf("Service %s: %s...", action, label))
+
+		err := do(comp)
+
+		switch {
+		case err == nil:
+			log.Info("Service "+past+" successfully", "component", comp)
+			r.Add(sec, label, past, status.Good)
+
+		case errors.Is(err, service.ErrServiceNotInstalled):
+			r.Add(sec, label, "not installed, skipped", status.Note)
+
+		case errors.Is(err, service.ErrServiceAlreadyInstalled):
+			r.Add(sec, label, "already installed, skipped", status.Note)
+
+		case errors.Is(err, errRemoteHost):
+			r.Fail(sec, label, "not installed here", err, err.Error(),
+				"Install it on the database server, or remove server.remote_address from this config")
+			r.Finish("Service " + action + " failed")
+
+			return
+
+		case errors.Is(err, service.ErrInsufficientPrivilege):
+			r.Fail(sec, label, "needs administrator rights", err, err.Error(),
+				fmt.Sprintf("sudo lmd-ng service %s %s (Linux/macOS), or run it from an Administrator prompt (Windows)", action, comp))
+			r.Finish("Service " + action + " failed")
+
+			return
+
+		default:
+			log.Error("Service operation failed", "action", action, "component", comp, "error", err)
+			r.Fail(sec, label, "could not be "+past, err,
+				"The service manager refused the request.", "Check 'lmd-ng status' and the system service log")
+			r.Finish("Service " + action + " failed")
+
+			return
+		}
+	}
+
+	r.Finish("Services " + past)
+}
+
+// errRemoteHost is the refusal to set up a database server on a host that uses
+// one elsewhere.
+var errRemoteHost = errors.New("this host uses a database server on another machine, so it has no database server of its own")
+
 // resolveComponents returns the components to operate on. With no argument it
-// returns every active component (dbs, rtp); reverse order (stop/uninstall)
-// puts rtp first and appends a leftover legacy ATP service when one exists.
+// returns every active component (dbs, rtp; only rtp on a host that uses a
+// remote database server); reverse order (stop/uninstall) puts rtp first and
+// appends a leftover legacy ATP service when one exists.
 func resolveComponents(args []string, reverseOrder bool) []service.Component {
 	if len(args) == 1 {
 		return []service.Component{service.Component(args[0])}
 	}
 
+	remote := cfgMgr.GetConfig().Server.Remote()
+
 	if reverseOrder {
-		components := []service.Component{service.ComponentRTP, service.ComponentDBS}
+		components := []service.Component{service.ComponentRTP}
+
+		// A database server service left from before this host went remote
+		// would fail at every boot, so it must still be stopped or removed.
+		if !remote || service.IsServiceInstalled(service.ComponentDBS) {
+			components = append(components, service.ComponentDBS)
+		}
+
 		if service.IsServiceInstalled(service.ComponentATP) {
 			components = append(components, service.ComponentATP)
 		}
@@ -196,34 +191,9 @@ func resolveComponents(args []string, reverseOrder bool) []service.Component {
 		return components
 	}
 
+	if remote {
+		return []service.Component{service.ComponentRTP}
+	}
+
 	return []service.Component{service.ComponentDBS, service.ComponentRTP}
-}
-
-// skipService reports and swallows registry-state errors so the caller moves
-// on to the next component instead of failing.
-func skipService(err error, comp service.Component) bool {
-	switch {
-	case errors.Is(err, service.ErrServiceNotInstalled):
-		log.Info("Service is not installed, skipping", "component", comp)
-		return true
-
-	case errors.Is(err, service.ErrServiceAlreadyInstalled):
-		log.Info("Service is already installed, skipping", "component", comp)
-		return true
-	}
-
-	return false
-}
-
-// handleServiceError handles service management errors with appropriate
-// messaging for privilege issues.
-func handleServiceError(err error, action string, comp service.Component) {
-	if errors.Is(err, service.ErrInsufficientPrivilege) {
-		fmt.Fprintln(os.Stderr, "Error:", err)
-		fmt.Fprintf(os.Stderr, "Hint: Re-run with 'sudo lmd-ng service %s %s' (Linux/macOS) or from an elevated Administrator prompt (Windows).\n", action, comp)
-		os.Exit(1)
-	}
-
-	log.Error("Service operation failed", "action", action, "component", comp, "error", err)
-	os.Exit(1)
 }

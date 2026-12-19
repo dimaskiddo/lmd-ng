@@ -22,6 +22,7 @@ import (
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/internal/protocol"
 	"github.com/dimaskiddo/lmd-ng/internal/scanner"
+	"github.com/dimaskiddo/lmd-ng/internal/updater"
 	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
 
@@ -335,6 +336,9 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 		return
 	}
 
+	// What this client allowed for itself; it lasts as long as the connection.
+	var clientAllow *allowlist.Matcher
+
 	for {
 		if err := conn.SetReadDeadline(time.Now().Add(idleTimeout)); err != nil {
 			return
@@ -358,7 +362,25 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 			return
 		}
 
-		if !s.dispatch(ctx, conn, msgType, payload) {
+		if msgType == protocol.MsgClientAllowlist {
+			m, err := allowlist.DecodeWire(payload)
+			if err != nil {
+				log.Warn("Rejected the allowlist sent by a client", "peer", conn.RemoteAddr(), "error", err)
+				s.sendError(conn, "client allowlist rejected: "+err.Error())
+
+				continue
+			}
+
+			clientAllow = m
+
+			if !s.reply(conn, protocol.MsgReloadAck, nil) {
+				return
+			}
+
+			continue
+		}
+
+		if !s.dispatch(scanner.WithClientAllowlist(ctx, clientAllow), conn, msgType, payload) {
 			return
 		}
 	}
@@ -366,6 +388,14 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 
 // dispatch handles one request and reports whether the connection can serve another.
 func (s *Server) dispatch(ctx context.Context, conn net.Conn, msgType byte, payload []byte) bool {
+	// Reloads belong to whoever maintains the server, not to a scanning client.
+	if (msgType == protocol.MsgReloadSignatures || msgType == protocol.MsgReloadAllowlist) && remotePeer(conn) {
+		log.Warn("Refusing a reload request from another machine", "peer", conn.RemoteAddr())
+		s.sendError(conn, "reload is only accepted from the database server's own host")
+
+		return true
+	}
+
 	switch msgType {
 	case protocol.MsgScanRequest:
 		return s.handleScanRequest(ctx, conn, payload)
@@ -392,9 +422,17 @@ func (s *Server) dispatch(ctx context.Context, conn net.Conn, msgType byte, payl
 
 	default:
 		log.Warn("Unknown message type received", "type", msgType)
-		s.sendError(conn, fmt.Sprintf("unknown message type: %d", msgType))
+		s.sendError(conn, fmt.Sprintf("%s: %d", protocol.UnknownMessage, msgType))
 		return false
 	}
+}
+
+// remotePeer reports whether conn comes from another machine: a TCP peer that
+// is not on loopback. Unix sockets are local by nature.
+func remotePeer(conn net.Conn) bool {
+	addr, ok := conn.RemoteAddr().(*net.TCPAddr)
+
+	return ok && !addr.IP.IsLoopback()
 }
 
 // handleScanRequest receives the streamed file data, runs the signature
@@ -577,7 +615,8 @@ func (s *Server) handleScanPath(ctx context.Context, conn net.Conn, payload []by
 	}
 
 	results, ok := s.scanAndReply(ctx, conn, file, path)
-	if ok && cacheable && len(results) == 0 && key.Settled(started) && s.pipeline.PathNeutral(path) {
+	// A verdict reached with one client's own allowlist is not everyone's.
+	if ok && cacheable && len(results) == 0 && key.Settled(started) && s.pipeline.PathNeutral(path) && scanner.ClientAllowlistFrom(ctx) == nil {
 		s.cache.MarkClean(key, gen)
 	}
 
@@ -671,6 +710,10 @@ func (s *Server) handleStatusRequest(conn net.Conn) bool {
 	data.CacheHits, data.CacheMisses = s.cache.Stats()
 	data.AllowedFiles, data.AllowedSignatures = int(s.allowedFiles.Load()), int(s.allowedSigs.Load())
 	data.UptimeSeconds = int64(time.Since(s.started).Seconds())
+
+	if last := updater.NewUpdater(s.cfg).LastUpdateTime(); !last.IsZero() {
+		data.LastUpdateUnix = last.Unix()
+	}
 
 	payload, err := protocol.EncodeStatusData(data)
 	if err != nil {

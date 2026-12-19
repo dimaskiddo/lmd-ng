@@ -56,7 +56,7 @@ func TestRunnerStopReportsComponentFailure(t *testing.T) {
 }
 
 func TestBuildServiceConfigAbsolutizesPaths(t *testing.T) {
-	cfg := buildServiceConfig("/usr/local/bin/lmd-ng", ComponentRTP, "conf/config.yaml", "logs/rtp.log")
+	cfg := buildServiceConfig("/usr/local/bin/lmd-ng", ComponentRTP, "conf/config.yaml", "logs/rtp.log", false)
 
 	var gotCfg, gotLog string
 	for i, a := range cfg.Arguments {
@@ -82,7 +82,7 @@ func TestDependenciesOrderRTPAfterDBS(t *testing.T) {
 		t.Fatalf("RTP must depend on DBS: %v", Dependencies[ComponentRTP])
 	}
 
-	if len(serviceDependencies(ComponentDBS)) != 0 {
+	if len(serviceDependencies(ComponentDBS, false)) != 0 {
 		t.Fatal("DBS must have no dependencies")
 	}
 }

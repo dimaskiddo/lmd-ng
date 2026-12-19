@@ -180,7 +180,13 @@ Each daemon component writes to its **own log file** (default `<logs_dir>/lmd-ng
 *   **`lmd-ng doctor [--test-notify]`**: Everything `status` checks, plus real tests: folders writable, certificates, disk space, a scan through the server, and optionally a test alert.
 *   **`lmd-ng desktop [enable|disable]`**: Popup agent for the current user. Set `notification.desktop.enabled: true` and `users: [<you>]` in the daemon's config, then run `lmd-ng desktop enable` as that user.
 *   **`lmd-ng allow file|signature|burst|list|remove`**: Tell LMD-NG to leave something alone after a false alarm. `allow file <path>` recognises the exact content, wherever the file goes. It asks for `--yes` when the file matches a known-malware signature or cannot be checked. `quarantine restore <id> --allow` allows the content from the quarantined copy and then restores it. When run as root, LMD-NG ignores an allowlist that is not owned by root or is writable by others.
+*   **`lmd-ng cert issue <name> [--out DIR]`**: On the database server, create `ca.crt`, `client.crt` and `client.key` for one remote client.
 *   **`lmd-ng version`**: Display binary version and commit hash.
+
+`upgrade`, `update`, `version`, `service`, `quarantine`, `allow`, `cert` and `scan` print a report in the same layout as `status` (marks, sections, "What to do" hints) and take the same `--json`, `--verbose` and `--no-color` flags.
+
+### 🌐 Remote Database Server
+RTP and `scan` can use a database server on another machine. On the server set `server.network: tcp` and `server.address: "0.0.0.0:7890"` (and firewall the port), run `lmd-ng cert issue <name>`, and copy the three files into the client's `tls.certs_dir`. On the client set `server.remote_address: "<server>:7890"`. That host keeps no signatures, runs RTP only (`lmd-ng daemon`, `service install`), and keeps its own `allowlist.json`, which is sent along with its scans.
 
 ### 📥 Quarantine Management
 *   **`lmd-ng quarantine list`**: List all quarantined files.

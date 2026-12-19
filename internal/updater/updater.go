@@ -455,6 +455,15 @@ func hasStockRules(dir string) bool {
 	return false
 }
 
+// UpdateCleanRules fetches the cleaner rule pack alone, for a host that keeps
+// no signatures of its own because its database server is remote.
+func (u *Updater) UpdateCleanRules(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
+	defer cancel()
+
+	return u.updateCleanRules(ctx)
+}
+
 // updateCleanRules downloads and installs the cleaner rule pack. Rules are
 // data for the disinfect package; nothing in the pack is ever executed.
 func (u *Updater) updateCleanRules(ctx context.Context) error {

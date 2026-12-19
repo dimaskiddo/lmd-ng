@@ -48,10 +48,14 @@ could not run.`,
 }
 
 func addReportFlags(cmd *cobra.Command, asJSON, verbose, noColor, check *bool) {
+	addOutputFlags(cmd, asJSON, verbose, noColor)
+	cmd.Flags().BoolVar(check, "check", false, "Exit 0 when healthy, 1 when something is worth a look, 2 when protection is down, 3 when the check could not run")
+}
+
+func addOutputFlags(cmd *cobra.Command, asJSON, verbose, noColor *bool) {
 	cmd.Flags().BoolVar(asJSON, "json", false, "Print the report as JSON, for scripts")
 	cmd.Flags().BoolVarP(verbose, "verbose", "v", false, "Include technical detail for each problem")
 	cmd.Flags().BoolVar(noColor, "no-color", false, "Do not use colour (also off when NO_COLOR is set or output is piped)")
-	cmd.Flags().BoolVar(check, "check", false, "Exit 0 when healthy, 1 when something is worth a look, 2 when protection is down, 3 when the check could not run")
 }
 
 func printReport(report status.Report, asJSON bool, style status.Style) {

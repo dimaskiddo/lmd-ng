@@ -77,6 +77,12 @@ const (
 	// Payload: empty
 	// Reply: MsgReloadAck
 	MsgReloadAllowlist byte = 0x0D
+
+	// MsgClientAllowlist hands the server the client's own allowlist, which it
+	// applies to every scan on this connection, on top of its own.
+	// Payload: JSON allowlist.Wire
+	// Reply: MsgReloadAck, or MsgError when the list is invalid (the connection stays open)
+	MsgClientAllowlist byte = 0x0E
 )
 
 // Error texts a server sends when it cannot scan by path. A client falls back
@@ -87,6 +93,10 @@ const (
 	// PathUnavailable means this one path cannot be opened by the server.
 	PathUnavailable = "path unavailable"
 )
+
+// UnknownMessage starts the error a server sends for a message type it does not
+// know, which is how a client recognises an older server.
+const UnknownMessage = "unknown message type"
 
 const (
 	// MaxChunkSize is the maximum size of a single file data chunk.
@@ -338,6 +348,7 @@ type StatusData struct {
 	AllowedFiles        int   `json:"allowed_files,omitempty"`
 	AllowedSignatures   int   `json:"allowed_signatures,omitempty"`
 	WeakSignaturesSkips int   `json:"weak_signatures_skipped,omitempty"`
+	LastUpdateUnix      int64 `json:"last_update_unix,omitempty"`
 }
 
 // EncodeStatusData serializes StatusData into a JSON payload.

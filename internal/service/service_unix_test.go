@@ -21,7 +21,7 @@ func TestSystemdUnitHasResourceLimitsAndDependencies(t *testing.T) {
 		t.Fatalf("unit template does not parse: %v", err)
 	}
 
-	cfg := buildServiceConfig("/usr/local/bin/lmd-ng", ComponentRTP, "", "")
+	cfg := buildServiceConfig("/usr/local/bin/lmd-ng", ComponentRTP, "", "", false)
 	data := struct {
 		*kservice.Config
 		Path                  string

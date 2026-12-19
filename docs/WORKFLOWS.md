@@ -241,8 +241,21 @@ flowchart TD
 1. Parse args: `lmd-ng scan <path>`
 2. Try DBS first: `dbsClient.Ping(ctx)` (single check)
 3. If reachable: `scanner.ScanTree` walks the path and streams each file via `dbsClient.ScanFile`, `concurrency_limit` at a time
-4. If unreachable: fall back to `ScanCoordinator.StartScan` — local scan using engines directly
+4. If unreachable: fall back to `ScanCoordinator.StartScan` — local scan using engines directly. With `server.remote_address` set there is no fallback: the report shows the server as unreachable, with the network and certificate fixes
 5. Detections in both paths go through `scanner.Respond` (quarantine when enabled, then notify)
+6. The result is a status-style report (`runReport`): a spinner while scanning, then a headline, the scan details and one line for each detection (quarantined, cleaned, or only reported with the command to quarantine it). `--json`, `--verbose` and `--no-color` work as in `status`
+
+### 7a. Command Reports (`cmd/lmd-ng/report.go`)
+
+`upgrade`, `update`, `version`, `service`, `quarantine`, `allow`, `cert` and `scan` print their result like `status`: `runReport` starts a spinner on stderr (only on a terminal), the command adds items to a `status.Report`, `Report.Finish` sets the headline and verdict from the worst item (`Succeeded`, `Attention`, `Failed`), and the report is printed. A `Failed` report exits non-zero. Log lines of these commands go to the log file only; with `--json` stdout is pure JSON.
+
+### 7b. Remote Client Setup
+
+1. On the database server set `server.network: tcp` and `server.address: "0.0.0.0:7890"`, open the port in the firewall, restart DBS.
+2. On the server run `lmd-ng cert issue web01`; it writes `ca.crt`, `client.crt` and `client.key` under `<certs_dir>/clients/web01` (or `--out`).
+3. Copy the three files to the client host's `tls.certs_dir`.
+4. On the client set `server.remote_address: "<server>:7890"`, then `lmd-ng status` (shows the server and its signature age), and `sudo lmd-ng service install` (RTP only).
+5. `lmd-ng allow file <path>` on the client changes the client's own `allowlist.json`; it is sent to the server with the client's next scan.
 
 ### 8. Upgrade (`cmd/lmd-ng/upgrade.go`, `internal/upgrade/`)
 

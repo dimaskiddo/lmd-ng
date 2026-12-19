@@ -96,22 +96,35 @@ func (d *doctor) writable(sec, label, dir string) {
 // certificates checks the files that secure the link between LMD-NG's parts.
 func (d *doctor) certificates(sec string) {
 	cfg := d.c.env.Cfg
-	certFile, keyFile, caFile := protocol.ServerCertPaths(cfg)
 
-	for _, f := range []struct{ label, path string }{{"Server certificate", certFile}, {"Server key", keyFile}, {"Certificate authority", caFile}} {
-		if _, err := os.Stat(f.path); err != nil {
-			it := d.c.add(sec, f.label, "missing: "+f.path, Warn)
-			it.Why = "Without it the database server and its clients cannot trust each other."
-			it.Fix = "Run as administrator so LMD-NG can create it: sudo lmd-ng doctor, then restart the service"
-			it.Detail = err.Error()
+	// A host that uses a database server elsewhere holds the client side of
+	// the pair, issued by that server.
+	certFile, keyFile, caFile := protocol.ServerCertPaths(cfg)
+	names := [3]string{"Server certificate", "Server key", "Certificate authority"}
+	who := "the database server"
+	missingWhy := "Without it the database server and its clients cannot trust each other."
+	missingFix := "Run as administrator so LMD-NG can create it: sudo lmd-ng doctor, then restart the service"
+
+	if cfg.Server.Remote() {
+		certFile, keyFile, caFile = protocol.ClientCertPaths(cfg)
+		names = [3]string{"Client certificate", "Client key", "Certificate authority"}
+		who = "this machine"
+		missingWhy = "Without it the database server at " + cfg.Server.RemoteAddress + " will not talk to this machine."
+		missingFix = "On the database server run 'lmd-ng cert issue <name>' and copy ca.crt, client.crt and client.key into " + cfg.Server.TLS.CertsDir
+	}
+
+	for i, path := range [3]string{certFile, keyFile, caFile} {
+		if _, err := os.Stat(path); err != nil {
+			it := d.c.add(sec, names[i], "missing: "+path, Warn)
+			it.Why, it.Fix, it.Detail = missingWhy, missingFix, err.Error()
 
 			return
 		}
 	}
 
 	if info, err := os.Stat(keyFile); err == nil && util.IsGroupOrWorldAccessible(info) {
-		it := d.c.add(sec, "Server key", "readable by other users", Warn)
-		it.Why = "Anyone who can read the key could pose as the database server."
+		it := d.c.add(sec, names[1], "readable by other users", Warn)
+		it.Why = "Anyone who can read the key could pose as " + who + "."
 		it.Fix = "sudo chmod 600 " + keyFile
 
 		return
@@ -156,7 +169,7 @@ func (d *doctor) probeScan(sec string) {
 
 	took, err := d.doc.ProbeScan(d.c.ctx)
 	if err != nil {
-		d.c.problem(sec, "Test scan", "failed", Fail, err, "the database server")
+		d.c.problem(sec, "Test scan", "failed", Fail, err, dbsName)
 		return
 	}
 

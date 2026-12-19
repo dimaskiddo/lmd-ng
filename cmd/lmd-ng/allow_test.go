@@ -31,9 +31,8 @@ func TestAFailedAllowChangeFailsAndReleasesTheLock(t *testing.T) {
 
 	err = cmd.RunE(cmd, []string{"nosuchid"})
 
-	var plain plainError
-	if !errors.As(err, &plain) {
-		t.Fatalf("err = %v, want a plain message that main prints and exits on", err)
+	if !errors.Is(err, errReported) {
+		t.Fatalf("err = %v, want the failure already shown in the report", err)
 	}
 
 	unlock, lockErr := util.Lock(allowlist.Path(cfgMgr.GetConfig())+".lock", 200*time.Millisecond)
