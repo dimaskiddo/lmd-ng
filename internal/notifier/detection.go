@@ -72,32 +72,32 @@ func (d Detection) tone() tone {
 // Title is the short headline of the notification.
 func (d Detection) Title() string {
 	if d.Burst != "" {
-		return "LMD-NG: unusual document changes"
+		return "LMD-NG: Unusual Document Changes"
 	}
 
 	if d.Test {
-		return "LMD-NG: test message"
+		return "LMD-NG: Test Message"
 	}
 
 	if d.Count > 0 {
 		if d.Count == 1 {
-			return "LMD-NG: 1 more file needs attention"
+			return "LMD-NG: 1 More File Needs Attention"
 		}
 
-		return fmt.Sprintf("LMD-NG: %d more files need attention", d.Count)
+		return fmt.Sprintf("LMD-NG: %d More Files Need Attention", d.Count)
 	}
 
 	switch d.tone() {
 	case toneRemoved:
 		if d.Cleaned {
-			return "LMD-NG: threat cleaned"
+			return "LMD-NG: Threat Cleaned"
 		}
 
-		return "LMD-NG: threat removed"
+		return "LMD-NG: Threat Removed"
 	case toneReview:
-		return "LMD-NG: review suggested"
+		return "LMD-NG: Review Suggested"
 	default:
-		return "LMD-NG: threat found"
+		return "LMD-NG: Threat Found"
 	}
 }
 

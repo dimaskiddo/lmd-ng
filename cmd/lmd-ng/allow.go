@@ -48,7 +48,7 @@ func allowFileCmd() *cobra.Command {
 
 	cmd := reportCmd("file <path>", "Never report or quarantine this exact file", cobra.ExactArgs(1), &out)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runReport("LMD-NG allow", &out, func(r *status.Report, sp *status.Spinner) {
+		return runReport("LMD-NG Allow", &out, func(r *status.Report, sp *status.Spinner) {
 			cfg := cfgMgr.GetConfig()
 
 			path, err := filepath.Abs(args[0])
@@ -107,7 +107,7 @@ func allowSignatureCmd() *cobra.Command {
 
 	cmd := reportCmd("signature <name-pattern>", "Never report detections with this signature name (* works as a wildcard)", cobra.ExactArgs(1), &out)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runReport("LMD-NG allow", &out, func(r *status.Report, _ *status.Spinner) {
+		return runReport("LMD-NG Allow", &out, func(r *status.Report, _ *status.Spinner) {
 			if strings.Trim(args[0], "*?") == "" && !yes {
 				r.Fail(secAllow, "Signature", "matches every signature", nil,
 					fmt.Sprintf("%q would turn all detections off.", args[0]),
@@ -137,7 +137,7 @@ func allowBurstCmd() *cobra.Command {
 
 	cmd := reportCmd("burst <path-pattern>", "Exclude a path from the check for many documents changing at once", cobra.ExactArgs(1), &out)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runReport("LMD-NG allow", &out, func(r *status.Report, _ *status.Spinner) {
+		return runReport("LMD-NG Allow", &out, func(r *status.Report, _ *status.Spinner) {
 			allowChange(r, cfgMgr.GetConfig(), "Path excluded", func(d *allowlist.Data) (string, error) {
 				if err := d.AddBurstPath(args[0]); err != nil {
 					return "", err
@@ -156,7 +156,7 @@ func allowListCmd() *cobra.Command {
 
 	cmd := reportCmd("list", "Show everything that is allowed", cobra.NoArgs, &out)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runReport("LMD-NG allow list", &out, func(r *status.Report, _ *status.Spinner) {
+		return runReport("LMD-NG Allow List", &out, func(r *status.Report, _ *status.Spinner) {
 			d, err := allowlist.Load(allowlist.Path(cfgMgr.GetConfig()))
 			if err != nil {
 				r.Fail(secAllow, "List", "could not be read", err, err.Error(), "Check the permissions of the allowlist file")
@@ -191,7 +191,7 @@ func allowRemoveCmd() *cobra.Command {
 
 	cmd := reportCmd("remove <id>", "Stop allowing an entry shown by 'allow list'", cobra.ExactArgs(1), &out)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runReport("LMD-NG allow", &out, func(r *status.Report, _ *status.Spinner) {
+		return runReport("LMD-NG Allow", &out, func(r *status.Report, _ *status.Spinner) {
 			allowChange(r, cfgMgr.GetConfig(), "Entry removed", func(d *allowlist.Data) (string, error) {
 				e, err := d.Remove(args[0])
 				if err != nil {

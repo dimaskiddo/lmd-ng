@@ -11,7 +11,7 @@ import (
 type Style struct {
 	Color   bool
 	Verbose bool
-	Title   string // heading; "LMD-NG status" when empty
+	Title   string // heading; "LMD-NG Status" when empty
 	Footer  string // printed when something needs attention
 	AllGood string // printed when nothing does
 }
@@ -65,7 +65,7 @@ func (s Style) mark(sev Severity) string {
 func WriteText(w io.Writer, r Report, version string, st Style) {
 	title := st.Title
 	if title == "" {
-		title = "LMD-NG status"
+		title = "LMD-NG Status"
 	}
 
 	fmt.Fprintf(w, "%s\n\n", st.paint("1", title)+"  "+st.paint("90", version))

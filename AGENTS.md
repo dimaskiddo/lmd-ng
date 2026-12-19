@@ -33,7 +33,7 @@ Rewrite Linux Malware Detect (LMD/Maldet) from Bash into a modern Golang applica
 | **Disinfect** | `internal/disinfect`: maldet cleaner rules (`<sigs>/clean/<signature>`, `custom.<signature>`) read as data, never run. Only the `sed` expressions `s/RE/TEXT/[g]`, `/RE/d` and `/RE/,/RE/d` are understood and applied natively (GNU BRE to POSIX ERE); a rule using anything else is skipped with a warning. With `quarantine.clean: true` `scanner.Respond` cleans a file whose pattern-only detection (HEX, NDB, YARA; never a hash hit) names a rule, whatever `heuristic_action` says, rescans the copy with every engine, and only then replaces the file; otherwise it falls back to the usual quarantine or alert |
 | **Protocol** | Custom binary wire protocol: `[1-byte type][4-byte length][payload]` over TLS (mutual). `server.remote_address` makes a host client-only: it dials a DBS elsewhere with a certificate from `lmd-ng cert issue`, keeps no signatures, never falls back to local scanning, and sends its own allowlist per connection (`MsgClientAllowlist`); reloads are refused from non-loopback peers |
 | **Notifier** | `Notifier` interface + MultiNotifier + `Limiter` (repeat filter, burst summary); calm wording, tone follows the detection tier; Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook), Desktop (local socket feed, shown by the per-user `lmd-ng desktop` agent) |
-| **Service** | OS service install/uninstall via `kardianos/service` — `dbs` and `rtp` as separate services with a startup dependency (RTP requires DBS); every operation checks the service registry first and skips (exit 0) when not installed / already installed; verified via `StatusService` when a component starts as a service (`--service`) |
+| **Service** | OS service install/uninstall via `kardianos/service` — `dbs` and `rtp` as separate services with a startup order (RTP waits for DBS when the DBS service is installed on this host; `service.RequiredServices`, `Wants=` under systemd); every operation checks the service registry first and skips (exit 0) when not installed / already installed; verified via `StatusService` when a component starts as a service (`--service`) |
 | **Upgrade** | Binary self-upgrade — GitHub Releases API, platform-specific swap (Unix: atomic rename; Windows: batch trampoline) |
 | **Config** | Viper YAML config, path resolution, SIGHUP reload (validated, then components restart with the new config) |
 | **Log** | `log/slog` + lumberjack rotation, dual stdout+file output |
@@ -88,9 +88,9 @@ lmd-ng [--config <path>]
   version
 ```
 
-Every command except `daemon` and `desktop` prints a report in the layout of `status` (`cmd/lmd-ng/report.go`: `runReport`, spinner on stderr, `--json`/`--verbose`/`--no-color`); their log lines go to the log file only.
+Every command except `daemon` and `desktop` prints a report in the layout of `status` (`cmd/lmd-ng/report.go`: `runReport`, spinner on stderr, `--json`/`--verbose`/`--no-color`); their log lines go to the log file only. A mistyped command, a bad flag or a failed start is shown the same way, as a one-item report titled `LMD-NG` (`cmd/lmd-ng/failure.go`).
 
-Each daemon component has its own log file: `daemon dbs/rtp --log-file` (default `<logs_dir>/lmd-ng-<component>.log`). `scan` defaults to the config `logging.filepath` and only writes a separate file with `--log-file`. `service install` bakes the config path, the component's log file, and the internal `--service` flag into the service definition. When run as a service, startup verifies dependencies (RTP needs DBS) and fails otherwise.
+Each daemon component has its own log file: `daemon dbs/rtp --log-file` (default `<logs_dir>/lmd-ng-<component>.log`). `scan` defaults to the config `logging.filepath` and only writes a separate file with `--log-file`. `service install` bakes the config path, the component's log file, and the internal `--service` flag into the service definition. When run as a service, startup verifies the installed dependencies (an installed DBS service must be running before RTP) and fails otherwise.
 
 ---
 

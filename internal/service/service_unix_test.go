@@ -34,7 +34,7 @@ func TestSystemdUnitHasResourceLimitsAndDependencies(t *testing.T) {
 	}{Config: cfg, Path: "/usr/local/bin/lmd-ng", Restart: "always"}
 
 	// Dependencies are only unit lines under systemd.
-	data.Dependencies = []string{"Requires=lmd-ng-dbs.service", "After=lmd-ng-dbs.service"}
+	data.Dependencies = []string{"Wants=lmd-ng-dbs.service", "After=lmd-ng-dbs.service"}
 
 	var out strings.Builder
 	if err := tpl.Execute(&out, data); err != nil {
@@ -42,7 +42,7 @@ func TestSystemdUnitHasResourceLimitsAndDependencies(t *testing.T) {
 	}
 
 	for _, want := range []string{"LimitNOFILE=infinity", "LimitCORE=0", "Nice=10", "IOSchedulingClass=best-effort", "IOSchedulingPriority=7", "CPUWeight=50",
-		"Requires=lmd-ng-dbs.service", "Restart=always", "ExecStart=/usr/local/bin/lmd-ng daemon rtp --service"} {
+		"Wants=lmd-ng-dbs.service", "Restart=always", "ExecStart=/usr/local/bin/lmd-ng daemon rtp --service"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("unit is missing %q:\n%s", want, out.String())
 		}

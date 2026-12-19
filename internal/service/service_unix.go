@@ -142,17 +142,18 @@ func checkPrivilege() error {
 	return nil
 }
 
-// serviceDependencies orders a component after the services it needs. Only
-// systemd takes these as unit lines; other managers get none.
+// serviceDependencies orders a component after the installed services it
+// needs. Wants= keeps it startable when that service is later removed or
+// stopped. Only systemd takes these as unit lines; other managers get none.
 func serviceDependencies(comp Component, remote bool) []string {
 	if kservice.ChosenSystem().String() != "linux-systemd" {
 		return nil
 	}
 
 	var lines []string
-	for _, dep := range DependenciesFor(comp, remote) {
+	for _, dep := range RequiredServices(comp, remote) {
 		unit := ServiceName(dep) + ".service"
-		lines = append(lines, "Requires="+unit, "After="+unit)
+		lines = append(lines, "Wants="+unit, "After="+unit)
 	}
 
 	return lines

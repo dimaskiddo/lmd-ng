@@ -42,7 +42,7 @@ file through the database server, and (with --test-notify) send a test alert.`,
 			printReport(report, asJSON, status.Style{
 				Color:   status.ColorWanted(os.Stdout, noColor),
 				Verbose: verbose,
-				Title:   "LMD-NG doctor",
+				Title:   "LMD-NG Doctor",
 				Footer:  "Fix the items above, then run 'lmd-ng doctor' again.",
 				AllGood: "Nothing to fix.",
 			})

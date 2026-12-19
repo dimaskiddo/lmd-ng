@@ -38,7 +38,7 @@ into the certs_dir of its config, and set server.remote_address there to this
 server's host:port. The server accepts only machines holding a certificate it
 signed, so keep client.key private.`
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runReport("LMD-NG cert issue", &out, func(r *status.Report, _ *status.Spinner) {
+		return runReport("LMD-NG Cert Issue", &out, func(r *status.Report, _ *status.Spinner) {
 			const sec = "Certificate"
 
 			cfg := cfgMgr.GetConfig()

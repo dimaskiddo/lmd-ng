@@ -18,7 +18,7 @@ func versionCmd() *cobra.Command {
 
 	cmd := reportCmd("version", "LMD-NG Print Version Number", cobra.NoArgs, &out)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runReport("LMD-NG version", &out, func(r *status.Report, _ *status.Spinner) {
+		return runReport("LMD-NG Version", &out, func(r *status.Report, _ *status.Spinner) {
 			const sec = "Build"
 
 			r.Add(sec, "Version", version, status.Good)

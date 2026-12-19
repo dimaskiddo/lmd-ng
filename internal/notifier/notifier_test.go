@@ -220,7 +220,7 @@ func TestMultiNotifierContinuesAfterError(t *testing.T) {
 func TestTestMessageIsHarmlessAndPlain(t *testing.T) {
 	d := Detection{Test: true}
 
-	if d.Title() != "LMD-NG: test message" || !strings.Contains(d.Summary("web1"), "test") || len(d.Fields()) != 0 {
+	if d.Title() != "LMD-NG: Test Message" || !strings.Contains(d.Summary("web1"), "test") || len(d.Fields()) != 0 {
 		t.Errorf("test message = %q / %q / %v", d.Title(), d.Summary("web1"), d.Fields())
 	}
 
@@ -338,7 +338,7 @@ func TestFileNamesCannotForgeLinesInAMessage(t *testing.T) {
 func TestEmailIsComposedWithCRLFAndTheHeadersSpamFiltersWant(t *testing.T) {
 	n := NewEmailNotifier(&config.EmailNotificationConfig{Enabled: true, SMTPHost: "mx", Sender: "lmd@example.org", Recipients: []string{"a@example.org", "b@example.org"}})
 
-	msg, err := n.compose("LMD-NG: threat removed", "web1\r\nBcc: evil@example.org", "<p>caf\u00e9 \u2713</p>\n<p>second line</p>")
+	msg, err := n.compose("LMD-NG: Threat Removed", "web1\r\nBcc: evil@example.org", "<p>caf\u00e9 \u2713</p>\n<p>second line</p>")
 	if err != nil {
 		t.Fatal(err)
 	}

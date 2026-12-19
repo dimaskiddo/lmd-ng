@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"runtime"
 
@@ -59,24 +58,13 @@ func logConfig(lc config.LoggingConfig) *log.Config {
 	}
 }
 
-// plainError is a failure shown as one plain line, such as a mistake in how
-// the command was used, instead of a log entry.
-type plainError string
-
-func (e plainError) Error() string { return string(e) }
-
-func failf(format string, args ...any) error { return plainError(fmt.Sprintf(format, args...)) }
-
 func main() {
 	rootCmd := &cobra.Command{
 		Use:           "lmd-ng",
 		Short:         "Linux Malware Detect Next Generation (LMD-NG)",
 		SilenceErrors: true,
+		SilenceUsage:  true,
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-			// A failure of the command itself is not a usage mistake: only
-			// bad flags and arguments, which cobra reports before this, show usage.
-			cmd.SilenceUsage = true
-
 			if f := cmd.Flags().Lookup("check"); f != nil && f.Value.String() == "true" {
 				failCode = checkFailure
 			}
@@ -168,20 +156,12 @@ func main() {
 	rootCmd.AddCommand(desktopCmd())
 	rootCmd.AddCommand(versionCmd())
 
-	// Use slog.Default() here (not internal/log) because the internal logger
-	// may not be active after rootCmd.Execute returns during shutdown.
-	if err := rootCmd.Execute(); err != nil {
-		var plain plainError
+	rootCmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageError{err} })
+	markUsageErrors(rootCmd)
 
-		switch {
-		case errors.Is(err, errReported):
-		case errors.As(err, &plain):
-			fmt.Fprintln(os.Stderr, "Error: "+string(plain))
-		case consoleOut == io.Discard:
-			// The log went to its file only, so the screen would show nothing.
-			fmt.Fprintln(os.Stderr, "Error: "+err.Error())
-		default:
-			slog.Default().Error("CLI execution failed", "error", err)
+	if failed, err := rootCmd.ExecuteC(); err != nil {
+		if !errors.Is(err, errReported) {
+			printFailure(failed, err)
 		}
 
 		os.Exit(failCode)

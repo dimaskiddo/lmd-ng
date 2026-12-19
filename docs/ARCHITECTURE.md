@@ -366,7 +366,7 @@ Triggered on **every detection**: from the real-time monitor, scheduled scans an
 
 | Provider | Implementation |
 |---|---|
-| **Email** | HTML email via SMTP. Subject: the notice title and host, for example `LMD-NG: threat removed (<hostname>)`. Two modes: direct TLS (port 465) or STARTTLS + `PlainAuth`. |
+| **Email** | HTML email via SMTP. Subject: the notice title and host, for example `LMD-NG: Threat Removed (<hostname>)`. Two modes: direct TLS (port 465) or STARTTLS + `PlainAuth`. |
 | **Telegram** | POST to `api.telegram.org/bot<token>/sendMessage`. HTML-formatted message with host, time, file path, signature name. |
 | **Discord** | POST to webhook URL. Rich embed whose colour follows the tone (green, amber, red), structured fields, next step, footer, timestamp. |
 | **Slack** | POST to incoming webhook URL. Block Kit layout with header, dividers, 2-column section fields, context footer. |
@@ -387,7 +387,7 @@ Triggered on **every detection**: from the real-time monitor, scheduled scans an
 
 ### Startup Dependencies
 
-When a component starts as an OS service (`daemon <comp> --service`), it verifies its required services are running before proceeding (`service.StatusService`). RTP requires DBS. A missing/stopped dependency aborts startup with an error. With `server.remote_address` set RTP has no local dependency (`DependenciesFor`). Combined `lmd-ng daemon` starts all components in-process, so dependencies are satisfied by construction and no inter-service check runs.
+When a component starts as an OS service (`daemon <comp> --service`), it verifies its required services are running before proceeding (`service.StatusService`). RTP requires DBS when the DBS service is installed on this host (`service.RequiredServices`; under systemd the unit uses `Wants=` + `After=`, so a removed or stopped DBS does not take RTP down). A stopped installed dependency aborts startup with an error. With `server.remote_address` set RTP has no local dependency (`DependenciesFor`). Combined `lmd-ng daemon` starts all components in-process, so dependencies are satisfied by construction and no inter-service check runs.
 
 ### Registry Check
 

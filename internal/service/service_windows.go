@@ -33,10 +33,12 @@ func checkPrivilege() error {
 	return nil
 }
 
-// serviceDependencies lists the services the SCM must start first.
+// serviceDependencies lists the installed services the SCM must start first.
+// ponytail: the SCM has no weak dependency, so uninstalling DBS later leaves
+// RTP with a dead one; reinstall RTP then.
 func serviceDependencies(comp Component, remote bool) []string {
 	var names []string
-	for _, dep := range DependenciesFor(comp, remote) {
+	for _, dep := range RequiredServices(comp, remote) {
 		names = append(names, ServiceName(dep))
 	}
 

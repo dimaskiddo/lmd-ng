@@ -47,6 +47,20 @@ func DependenciesFor(comp Component, remote bool) []Component {
 	return Dependencies[comp]
 }
 
+// RequiredServices is DependenciesFor limited to the services installed on this
+// host, so an RTP service alone (its DBS run by hand, or not here) can start.
+func RequiredServices(comp Component, remote bool) []Component {
+	var deps []Component
+
+	for _, dep := range DependenciesFor(comp, remote) {
+		if IsServiceInstalled(dep) {
+			deps = append(deps, dep)
+		}
+	}
+
+	return deps
+}
+
 // ErrServiceNotInstalled is returned when the target service is not registered with the OS.
 var ErrServiceNotInstalled = errors.New("service is not installed")
 
@@ -164,6 +178,8 @@ func UninstallLegacyService() error {
 // cfgPath is the resolved config file path baked into the service arguments
 // (empty to rely on auto-discovery). logFilePath is the component log path.
 // remote means the database server is on another machine, so RTP waits for no local DBS.
+// ponytail: RTP orders itself after a DBS service only when that service exists
+// at install time; reinstall RTP after adding DBS to get the ordering.
 func InstallService(exePath, cfgPath, logFilePath string, comp Component, remote bool) error {
 	if err := checkPrivilege(); err != nil {
 		return fmt.Errorf("install service %s: %w", comp, err)

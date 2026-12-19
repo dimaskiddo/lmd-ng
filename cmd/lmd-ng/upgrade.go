@@ -38,7 +38,7 @@ Services are managed automatically:
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		force, _ := cmd.Flags().GetBool("force")
 
-		return runReport("LMD-NG upgrade", &out, func(r *status.Report, sp *status.Spinner) {
+		return runReport("LMD-NG Upgrade", &out, func(r *status.Report, sp *status.Spinner) {
 			runUpgrade(r, sp, force)
 		})
 	}
@@ -256,11 +256,13 @@ func runUpgrade(r *status.Report, sp *status.Spinner, force bool) {
 // startServices starts the given stopped services in dependency order (DBS
 // before RTP), taking the stop-ordered list the upgrade collected.
 func startServices(r *status.Report, section string, stopOrder []service.Component) {
+	started := map[service.Component]bool{}
+
 	for i := len(stopOrder) - 1; i >= 0; i-- {
 		comp := stopOrder[i]
 
-		// Give DBS a moment to load before RTP connects.
-		if comp == service.ComponentRTP {
+		// Give DBS a moment to load before RTP connects, when it was started here.
+		if comp == service.ComponentRTP && started[service.ComponentDBS] {
 			time.Sleep(1 * time.Second)
 		}
 
@@ -275,6 +277,8 @@ func startServices(r *status.Report, section string, stopOrder []service.Compone
 
 			continue
 		}
+
+		started[comp] = true
 
 		r.Add(section, label, "started again", status.Good)
 	}

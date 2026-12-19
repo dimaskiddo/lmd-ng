@@ -75,7 +75,7 @@ func TestFeedDeliversAlertsToAnAllowedAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if a.Title != "LMD-NG: review suggested" || a.Urgent {
+	if a.Title != "LMD-NG: Review Suggested" || a.Urgent {
 		t.Fatalf("alert = %+v", a)
 	}
 

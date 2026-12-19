@@ -37,7 +37,7 @@ func scanCmd() *cobra.Command {
 			log.InitLoggerWithPath(lp, logConfig(cfg.Logging))
 		}
 
-		return runReport("LMD-NG scan", &out, func(r *status.Report, sp *status.Spinner) {
+		return runReport("LMD-NG Scan", &out, func(r *status.Report, sp *status.Spinner) {
 			runScan(r, sp, cfg, args[0])
 		})
 	}

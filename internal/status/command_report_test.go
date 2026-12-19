@@ -35,9 +35,9 @@ func TestCommandVerdictsGetTheirOwnHeadMark(t *testing.T) {
 	for verdict, mark := range map[Verdict]string{Succeeded: "✔", Attention: "!", Failed: "✖"} {
 		var out bytes.Buffer
 
-		WriteText(&out, Report{Verdict: verdict, Headline: "Headline"}, "v1", Style{Title: "LMD-NG upgrade"})
+		WriteText(&out, Report{Verdict: verdict, Headline: "Headline"}, "v1", Style{Title: "LMD-NG Upgrade"})
 
-		if !strings.Contains(out.String(), mark+" Headline") || !strings.Contains(out.String(), "LMD-NG upgrade") {
+		if !strings.Contains(out.String(), mark+" Headline") || !strings.Contains(out.String(), "LMD-NG Upgrade") {
 			t.Errorf("%s: unexpected output:\n%s", verdict, out.String())
 		}
 	}

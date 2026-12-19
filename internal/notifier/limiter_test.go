@@ -95,7 +95,7 @@ func TestLimiterGroupsABurstIntoOneSummary(t *testing.T) {
 	if sum.Count != 20 || len(sum.Samples) != maxSamples {
 		t.Errorf("summary = count %d samples %d, want 20 and %d", sum.Count, len(sum.Samples), maxSamples)
 	}
-	if sum.Title() != "LMD-NG: 20 more files need attention" {
+	if sum.Title() != "LMD-NG: 20 More Files Need Attention" {
 		t.Errorf("summary title %q", sum.Title())
 	}
 
@@ -192,7 +192,7 @@ func TestAFailedSendIsRetriedOnTheNextScan(t *testing.T) {
 func TestASummaryOfOneFileStillReadsAsASummary(t *testing.T) {
 	d := Detection{Count: 1, Samples: []string{"/up/6.php"}}
 
-	if got := d.Title(); got != "LMD-NG: 1 more file needs attention" {
+	if got := d.Title(); got != "LMD-NG: 1 More File Needs Attention" {
 		t.Errorf("title = %q", got)
 	}
 
@@ -244,7 +244,7 @@ func TestLimiterNeverHidesRepeatedCleanings(t *testing.T) {
 func TestACleanedFileReadsAsHandledAndCalm(t *testing.T) {
 	d := Detection{FilePath: "/up/a.php", Signature: "php.inject.n1zb.1", Cleaned: true}
 
-	if got := d.Title(); got != "LMD-NG: threat cleaned" {
+	if got := d.Title(); got != "LMD-NG: Threat Cleaned" {
 		t.Errorf("title = %q", got)
 	}
 

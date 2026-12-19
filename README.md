@@ -211,7 +211,7 @@ Each component writes to its own file for easier debugging. All logs rotate with
 ### ⚙️ Service Management
 Manage LMD-NG components as background services (Systemd, Launchd, or Windows Services). Operations require elevated privileges.
 
-Services are installed with a startup **dependency** baked in: `rtp` requires `dbs`. Starting `rtp` while `dbs` is not running fails with a clear error. `service install` also bakes in the config path and a per-component log file (override with `--log-file`).
+Services are installed with a startup **dependency** baked in: `rtp` waits for `dbs` when the `dbs` service is installed on the same host. `rtp` alone installs and starts on its own. Starting `rtp` while an installed `dbs` is not running fails with a clear error. `service install` also bakes in the config path and a per-component log file (override with `--log-file`).
 
 *   **Install Services**:
     *   `lmd-ng service install`: Register **DBS** and **RTP** services.

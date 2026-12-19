@@ -86,7 +86,7 @@ sequenceDiagram
     Daemon->>DBS: Shutdown()
 ```
 
-0. **Dependency check (service mode only):** When a component starts as an OS service (`daemon <comp> --service`), it verifies its required services are running before proceeding — RTP requires DBS. Fails with an error (and the service manager marks it failed) if a dependency is not running.
+0. **Dependency check (service mode only):** When a component starts as an OS service (`daemon <comp> --service`), it verifies its required services are running before proceeding — RTP requires DBS when the DBS service is installed on this host (`service.RequiredServices`); a DBS that is not installed as a service is not demanded. Fails with an error (and the service manager marks it failed) if an installed dependency is not running.
 1. **Config:** `config.NewConfigManager()` — search binary dir → `/etc/lmd-ng/` → `/usr/local/etc/lmd-ng/` → `/usr/local/lmd-ng/`. Resolve all paths relative to binary's directory.
 2. **Logger:** `log.InitLogger()` — dual output (stdout + lumberjack file) when `output: "file"`.
 3. **Ensure dirs:** Create `logs/`, `sigs/`, `quarantine/`, `clamav/` (if enabled).
@@ -321,7 +321,7 @@ Manual quarantine lifecycle via CLI:
 | Scenario | Recovery |
 |---|---|
 | DBS unreachable from RTP | `WaitForServer` retries 30×2s, blocks startup until DBS online |
-| Service dependency missing (RTP without DBS) | Only enforced in `--service` mode; component logs error and exits non-zero so the service manager marks it failed |
+| Installed DBS service not running (RTP start) | Only enforced in `--service` mode; component logs error and exits non-zero so the service manager marks it failed. With no DBS service installed, RTP starts anyway |
 | Connection dropped mid-scan | Client retry loop: 2 attempts, pool drain and fresh dial on connection errors (EOF, reset, broken pipe). File-level errors and timeouts are not retried. Connections are persistent: the server serves many requests per connection (5 min idle timeout), the client health-checks pooled ones before reuse (4 min idle timeout). |
 | Lock file event (`.#` files) | Filtered at monitor layer — no stat, no scan. Zero noise |
 | Permission denied during walk | Log at Warn/Debug, `continue` to next file. Never abort scan |

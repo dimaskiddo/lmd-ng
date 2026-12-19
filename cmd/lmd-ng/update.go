@@ -22,7 +22,7 @@ func updateCmd() *cobra.Command {
 
 	cmd := reportCmd("update", "LMD-NG Signature Update", cobra.NoArgs, &out)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runReport("LMD-NG update", &out, runUpdate)
+		return runReport("LMD-NG Update", &out, runUpdate)
 	}
 
 	return cmd

@@ -15,3 +15,17 @@ func TestRTPWaitsForNoLocalDBSWhenTheServerIsRemote(t *testing.T) {
 		t.Errorf("remote RTP unit has dependency lines %v", got)
 	}
 }
+
+func TestRequiredServicesSkipsAServiceThatIsNotInstalled(t *testing.T) {
+	if IsServiceInstalled(ComponentDBS) {
+		t.Skip("lmd-ng-dbs is installed on this machine")
+	}
+
+	if got := RequiredServices(ComponentRTP, false); len(got) != 0 {
+		t.Errorf("RTP requires %v with no DBS service installed, want nothing", got)
+	}
+
+	if got := serviceDependencies(ComponentRTP, false); len(got) != 0 {
+		t.Errorf("RTP unit has dependency lines %v with no DBS service installed", got)
+	}
+}

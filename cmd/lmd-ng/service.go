@@ -48,7 +48,7 @@ reported and skipped.`,
 		sub := reportCmd(use, short, activeArgs, &out)
 		sub.ValidArgs = valid
 		sub.RunE = func(cmd *cobra.Command, args []string) error {
-			return runReport("LMD-NG service "+action, &out, func(r *status.Report, sp *status.Spinner) {
+			return runReport("LMD-NG Service "+strings.ToUpper(action[:1])+action[1:], &out, func(r *status.Report, sp *status.Spinner) {
 				runServiceAction(r, sp, action, past, resolveComponents(args, reverse), func(comp service.Component) error {
 					return do(cmd, comp)
 				})

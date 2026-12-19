@@ -424,7 +424,7 @@ func logPathFor(cmd *cobra.Command, component string) func(*config.Config) strin
 // describing the missing dependency. Only enforced when running as an OS
 // service (--service), where components run in separate processes.
 func verifyDependencies(cfg *config.Config, comp service.Component) error {
-	required := service.DependenciesFor(comp, cfg.Server.Remote())
+	required := service.RequiredServices(comp, cfg.Server.Remote())
 	if len(required) == 0 {
 		return nil
 	}

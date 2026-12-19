@@ -42,7 +42,7 @@ func quarantineListCmd() *cobra.Command {
 
 	cmd := reportCmd("list", "List all quarantined files", cobra.NoArgs, &out)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runReport("LMD-NG quarantine", &out, func(r *status.Report, _ *status.Spinner) {
+		return runReport("LMD-NG Quarantine", &out, func(r *status.Report, _ *status.Spinner) {
 			qm := quarantine.NewQuarantineManager(&cfgMgr.GetConfig().Quarantine)
 
 			entries, err := qm.List(context.Background())
@@ -107,7 +107,7 @@ func quarantineAddCmd() *cobra.Command {
 
 	cmd := reportCmd("add <file>", "Manually quarantine a file", cobra.ExactArgs(1), &out)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runReport("LMD-NG quarantine add", &out, func(r *status.Report, _ *status.Spinner) {
+		return runReport("LMD-NG Quarantine Add", &out, func(r *status.Report, _ *status.Spinner) {
 			filePath := args[0]
 
 			// Verify the target file exists and is a regular file before proceeding.
@@ -188,7 +188,7 @@ The argument can be:
 			return failf("--allow only applies when restoring to the original path, not with --to.")
 		}
 
-		return runReport("LMD-NG quarantine restore", &out, func(r *status.Report, _ *status.Spinner) {
+		return runReport("LMD-NG Quarantine Restore", &out, func(r *status.Report, _ *status.Spinner) {
 			restoreEntry(r, args[0], toPath, force, allow)
 		})
 	}
@@ -322,7 +322,7 @@ The argument can be:
 
 You must pass --force to confirm the deletion.`
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runReport("LMD-NG quarantine remove", &out, func(r *status.Report, _ *status.Spinner) {
+		return runReport("LMD-NG Quarantine Remove", &out, func(r *status.Report, _ *status.Spinner) {
 			ref := args[0]
 
 			if !force {
