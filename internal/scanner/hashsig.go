@@ -9,26 +9,23 @@ import (
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
-	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
 
 // hashScanner loads and checks LMD native hash signatures (md5v2.dat,
 // sha256v2.dat and the matching custom.* file) for one hash algorithm.
 type hashScanner struct {
-	kind           string // "md5" or "sha256": file name prefix and log label
-	hashLen        int
-	signatures     map[string]string
-	allowlistPaths []string
+	kind       string // "md5" or "sha256": file name prefix and log label
+	hashLen    int
+	signatures map[string]string
 }
 
 // newHashScanner loads every dat/<kind>*.dat file plus custom.<kind>. Missing
 // or unreadable files are logged and skipped, so it never fails.
 func newHashScanner(cfg *config.Config, kind string, hashLen int) *hashScanner {
 	s := &hashScanner{
-		kind:           kind,
-		hashLen:        hashLen,
-		signatures:     make(map[string]string),
-		allowlistPaths: cfg.Scanner.HashAllowlistPaths,
+		kind:       kind,
+		hashLen:    hashLen,
+		signatures: make(map[string]string),
 	}
 
 	datDir := filepath.Join(cfg.App.SignaturesDir, "dat")
@@ -119,24 +116,7 @@ func (s *hashScanner) Count() int {
 	return len(s.signatures)
 }
 
-// Check returns the signature name for hash, or "" when unknown or suppressed
-// by the system-path allowlist.
-func (s *hashScanner) Check(hash, filePath string) string {
-	name := s.signatures[hash]
-	if name == "" {
-		return ""
-	}
-
-	for _, prefix := range s.allowlistPaths {
-		if util.HasPathPrefix(filePath, prefix) {
-			log.Warn("Hash match suppressed by system-path allowlist",
-				"type", s.kind,
-				"file", filePath,
-				"signature", name,
-				"allowlist_prefix", prefix)
-			return ""
-		}
-	}
-
-	return name
+// Check returns the signature name for hash, or "" when it is unknown.
+func (s *hashScanner) Check(hash string) string {
+	return s.signatures[hash]
 }

@@ -35,6 +35,12 @@ const (
 
 	// handshakeTimeout bounds the TLS handshake of a new connection.
 	handshakeTimeout = 10 * time.Second
+
+	// maxHandshakes bounds the connections that have not finished their TLS
+	// handshake. Anyone who can reach the port can open one and say nothing;
+	// without a bound that holds a goroutine and a descriptor per attempt for
+	// handshakeTimeout.
+	maxHandshakes = 128
 )
 
 // Server is the centralized Database Signature Service. It loads signature
@@ -60,6 +66,8 @@ type Server struct {
 	started    time.Time
 
 	allowedFiles, allowedSigs atomic.Int32
+
+	handshakes chan struct{} // nil means unbounded (tests)
 
 	// EngineFactory rebuilds engines from signature databases on disk.
 	// Set by the caller (daemon command) at wiring time.
@@ -88,6 +96,7 @@ func NewServer(cfg *config.Config, engines []scanner.SignatureEngine) (*Server, 
 		cache:       scanner.NewResultCache(cfg.Scanner.CacheSize),
 		pipeline:    scanner.NewPipeline(cfg),
 		started:     time.Now(),
+		handshakes:  make(chan struct{}, maxHandshakes),
 	}
 
 	if err := s.ReloadAllowlist(); err != nil {
@@ -139,12 +148,59 @@ func (s *Server) Serve(ctx context.Context) error {
 
 		backoff = 0
 
+		release, ok := s.admit()
+		if !ok {
+			log.Debug("Too many connections are still handshaking, closing one")
+			conn.Close()
+
+			continue
+		}
+
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
+
+			err := handshake(ctx, conn)
+			release()
+
+			if err != nil {
+				log.Debug("TLS handshake with client failed", "error", err)
+				conn.Close()
+
+				return
+			}
+
 			s.handleConnection(ctx, conn)
 		}()
 	}
+}
+
+// admit takes a handshake slot; release gives it back.
+func (s *Server) admit() (release func(), ok bool) {
+	if s.handshakes == nil {
+		return func() {}, true
+	}
+
+	select {
+	case s.handshakes <- struct{}{}:
+		return func() { <-s.handshakes }, true
+	default:
+		return nil, false
+	}
+}
+
+// handshake completes the TLS handshake within handshakeTimeout. A peer that
+// opens a connection and says nothing must not hold it for the idle timeout.
+func handshake(ctx context.Context, conn net.Conn) error {
+	tc, ok := conn.(*tls.Conn)
+	if !ok {
+		return nil
+	}
+
+	hctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+
+	return tc.HandshakeContext(hctx)
 }
 
 // Shutdown closes the listener and waits for all active connections to finish.
@@ -227,7 +283,7 @@ func (s *Server) getEngines() []scanner.SignatureEngine {
 
 // cleanOrphanTempFiles removes leftover lmd-scan-* temp files at startup.
 func (s *Server) cleanOrphanTempFiles() {
-	tmpDir := filepath.Join(s.cfg.App.BasePath, "tmp")
+	tmpDir := s.cfg.ScanTempDir()
 	entries, err := os.ReadDir(tmpDir)
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -241,7 +297,7 @@ func (s *Server) cleanOrphanTempFiles() {
 		if entry.IsDir() {
 			continue
 		}
-		if strings.HasPrefix(entry.Name(), "lmd-scan-") {
+		if strings.HasPrefix(entry.Name(), config.ScanTempPrefix) {
 			path := filepath.Join(tmpDir, entry.Name())
 			if removeErr := os.Remove(path); removeErr != nil {
 				log.Debug("Failed to remove orphaned temp file", "path", path, "error", removeErr)
@@ -267,22 +323,16 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 		}
 	}()
 
-	// Unblocks the idle read on shutdown so draining never waits out idleTimeout.
-	stop := context.AfterFunc(ctx, func() { conn.SetReadDeadline(time.Unix(1, 0)) })
+	// Unblocks a read or write stuck on a peer on shutdown, so draining never
+	// waits out idleTimeout. reply sets its own write deadline, so the last
+	// message still goes out.
+	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Unix(1, 0)) })
 	defer stop()
 
-	// A peer that opens a connection and says nothing must not hold it for the
-	// idle timeout.
-	if tc, ok := conn.(*tls.Conn); ok {
-		hctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
-		err := tc.HandshakeContext(hctx)
-
-		cancel()
-
-		if err != nil {
-			log.Debug("TLS handshake with client failed", "error", err)
-			return
-		}
+	// Done already when Serve accepted the connection; direct callers get it here.
+	if err := handshake(ctx, conn); err != nil {
+		log.Debug("TLS handshake with client failed", "error", err)
+		return
 	}
 
 	for {
@@ -376,14 +426,14 @@ func (s *Server) handleScanRequest(ctx context.Context, conn net.Conn, requestPa
 	var tempFile *os.File
 
 	if req.FileSize > s.bufferLimit {
-		tmpDir := filepath.Join(s.cfg.App.BasePath, "tmp")
+		tmpDir := s.cfg.ScanTempDir()
 		if mkdirErr := os.MkdirAll(tmpDir, 0o700); mkdirErr != nil {
 			log.Error("Failed to create temp directory", "path", tmpDir, "error", mkdirErr)
 			s.sendError(conn, "internal server error: temp directory creation failed")
 			return false
 		}
 
-		tempFile, err = os.CreateTemp(tmpDir, "lmd-scan-*")
+		tempFile, err = os.CreateTemp(tmpDir, config.ScanTempPrefix+"*")
 		if err != nil {
 			log.Error("Failed to create temp file for scan", "error", err)
 			s.sendError(conn, "internal server error: temp file creation failed")
@@ -401,22 +451,35 @@ func (s *Server) handleScanRequest(ctx context.Context, conn net.Conn, requestPa
 		memoryBuffer.Grow(int(req.FileSize))
 	}
 
-	var received int64
+	var (
+		received int64
+		chunkBuf []byte
+	)
 
 stream:
 	for {
+		// Before the context check: the shutdown wake-up sets a past deadline
+		// that this line would otherwise replace.
+		if err := conn.SetReadDeadline(time.Now().Add(chunkTimeout)); err != nil {
+			return false
+		}
+
 		if ctx.Err() != nil {
 			log.Debug("Scan interrupted by shutdown", "file", req.FilePath)
 			s.sendError(conn, "server shutting down")
 			return false
 		}
 
-		conn.SetReadDeadline(time.Now().Add(chunkTimeout))
-
-		msgType, chunk, readErr := protocol.ReadFrame(conn)
+		msgType, chunk, readErr := protocol.ReadFrameInto(conn, &chunkBuf)
 		if readErr != nil {
-			log.Error("Failed to read chunk", "error", readErr)
+			if ctx.Err() != nil || isDisconnect(readErr) {
+				log.Debug("Stream ended before the file was complete", "file", req.FilePath, "error", readErr)
+			} else {
+				log.Error("Failed to read chunk", "error", readErr)
+			}
+
 			s.sendError(conn, "failed to read stream")
+
 			return false
 		}
 
@@ -505,6 +568,7 @@ func (s *Server) handleScanPath(ctx context.Context, conn net.Conn, payload []by
 	}
 
 	gen := s.generation.Load()
+	started := time.Now()
 	key, cacheable := scanner.KeyOf(info)
 
 	if cacheable && s.cache.Clean(key, gen) {
@@ -513,7 +577,7 @@ func (s *Server) handleScanPath(ctx context.Context, conn net.Conn, payload []by
 	}
 
 	results, ok := s.scanAndReply(ctx, conn, file, path)
-	if ok && cacheable && len(results) == 0 && s.pipeline.PathNeutral(path) {
+	if ok && cacheable && len(results) == 0 && key.Settled(started) && s.pipeline.PathNeutral(path) {
 		s.cache.MarkClean(key, gen)
 	}
 
@@ -620,6 +684,10 @@ func (s *Server) handleStatusRequest(conn net.Conn) bool {
 
 // reply writes one frame and reports whether it was delivered.
 func (s *Server) reply(conn net.Conn, msgType byte, payload []byte) bool {
+	// A peer that sends requests and never reads would block this write, and
+	// with it shutdown, forever.
+	conn.SetWriteDeadline(time.Now().Add(chunkTimeout))
+
 	if err := protocol.WriteFrame(conn, msgType, payload); err != nil {
 		if isDisconnect(err) {
 			log.Debug("Client disconnected before reply", "type", msgType, "error", err)

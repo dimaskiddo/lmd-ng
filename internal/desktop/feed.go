@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/log"
@@ -33,6 +34,8 @@ type Feed struct {
 	subs   map[*subscriber]struct{}
 	closed bool
 	wg     sync.WaitGroup
+
+	warned atomic.Bool
 }
 
 type subscriber struct {
@@ -56,12 +59,11 @@ func newFeed(ln net.Listener, authorize func(net.Conn) bool) *Feed {
 	return &Feed{ln: ln, authorize: authorize, subs: map[*subscriber]struct{}{}}
 }
 
-// Serve accepts agents until ctx ends, then closes the feed.
+// Serve accepts agents until ctx ends or the feed is closed. Ending ctx closes
+// the feed; a caller that wants to send a last alert first passes a context
+// that outlives its own and closes the feed itself.
 func (f *Feed) Serve(ctx context.Context) {
-	go func() {
-		<-ctx.Done()
-		f.Close()
-	}()
+	defer context.AfterFunc(ctx, f.Close)()
 
 	for {
 		conn, err := f.ln.Accept()
@@ -74,7 +76,14 @@ func (f *Feed) Serve(ctx context.Context) {
 		}
 
 		if !f.authorize(conn) {
-			log.Warn("Desktop alert connection refused: the user is not allowed")
+			// Anyone on the machine can connect, so only the first refusal is
+			// loud; a loop of connects must not flood the log.
+			if f.warned.CompareAndSwap(false, true) {
+				log.Warn("Desktop alert connection refused: the user is not allowed (later refusals are logged at debug level)")
+			} else {
+				log.Debug("Desktop alert connection refused: the user is not allowed")
+			}
+
 			conn.Close()
 
 			continue

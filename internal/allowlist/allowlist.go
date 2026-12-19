@@ -103,15 +103,15 @@ func (d *Data) Save(file string) error {
 // maxFileSize bounds what Load reads; a real allowlist is a few kilobytes.
 const maxFileSize = 16 << 20
 
-// lockStale is how old a lock file must be before it is taken as abandoned.
-const lockStale = 30 * time.Second
+// lockWait is how long a change waits for another one to finish.
+const lockWait = 10 * time.Second
 
 // Update loads the allowlist, applies change and saves it, all under a lock so
 // two `allow` commands cannot lose each other's change.
 func Update(file string, change func(d *Data) error) error {
-	unlock, err := lock(file + ".lock")
+	unlock, err := util.Lock(file+".lock", lockWait)
 	if err != nil {
-		return err
+		return fmt.Errorf("another allowlist change is in progress: %w", err)
 	}
 	defer unlock()
 
@@ -125,34 +125,6 @@ func Update(file string, change func(d *Data) error) error {
 	}
 
 	return d.Save(file)
-}
-
-func lock(lockFile string) (func(), error) {
-	deadline := time.Now().Add(10 * time.Second)
-
-	for {
-		f, err := os.OpenFile(lockFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			f.Close()
-
-			return func() { os.Remove(lockFile) }, nil
-		}
-
-		if !errors.Is(err, fs.ErrExist) {
-			return nil, fmt.Errorf("failed to lock the allowlist: %w", err)
-		}
-
-		if info, statErr := os.Stat(lockFile); statErr == nil && time.Since(info.ModTime()) > lockStale {
-			os.Remove(lockFile)
-			continue
-		}
-
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("another allowlist change is in progress (%s is locked)", lockFile)
-		}
-
-		time.Sleep(50 * time.Millisecond)
-	}
 }
 
 // AddFile allows the content of the regular file at filePath.
@@ -293,7 +265,7 @@ func (d *Data) Matcher() *Matcher {
 	m := &Matcher{files: make(map[fileKey]struct{}, len(d.Files)), sigs: slices.Clone(d.Signatures)}
 
 	for _, f := range d.Files {
-		m.files[fileKey{f.SHA256, f.Size}] = struct{}{}
+		m.files[fileKey{strings.ToLower(f.SHA256), f.Size}] = struct{}{}
 	}
 
 	return m

@@ -159,12 +159,6 @@ func (w *Walker) Walk(ctx context.Context, root string, fn func(path string, inf
 			return nil
 		}
 
-		info, err := d.Info()
-		if err != nil {
-			log.Warn("Failed to get file info", "path", path, "error", err)
-			return nil
-		}
-
 		if d.IsDir() {
 			depth, err := getPathDepth(root, path)
 			if err != nil {
@@ -182,6 +176,12 @@ func (w *Walker) Walk(ctx context.Context, root string, fn func(path string, inf
 				return filepath.SkipDir
 			}
 
+			return nil
+		}
+
+		info, err := d.Info()
+		if err != nil {
+			log.Warn("Failed to get file info", "path", path, "error", err)
 			return nil
 		}
 
@@ -256,11 +256,7 @@ func (w *Walker) ApplyFilters(ctx context.Context, path string, info os.FileInfo
 		}
 	}
 
-	if util.IsOrphanTempFile(path, info) {
-		return nil
-	}
-
-	if util.IsLockFilePath(path) {
+	if util.IsUnlinked(info) {
 		return nil
 	}
 

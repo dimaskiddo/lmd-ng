@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -68,13 +67,14 @@ func probeScan(cfg *config.Config) func(ctx context.Context) (time.Duration, err
 		if err != nil {
 			return 0, err
 		}
+		defer client.Close()
 
-		dir := filepath.Join(cfg.App.BasePath, "tmp")
+		dir := cfg.ScanTempDir()
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return 0, err
 		}
 
-		f, err := os.CreateTemp(dir, "lmd-scan-doctor-*")
+		f, err := os.CreateTemp(dir, config.ScanTempPrefix+"doctor-*")
 		if err != nil {
 			return 0, err
 		}

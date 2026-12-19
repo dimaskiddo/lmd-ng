@@ -55,7 +55,7 @@ func (d *doctor) checks() {
 	for _, dir := range []struct{ label, path string }{
 		{"Base folder", cfg.App.BasePath},
 		{"Quarantine folder", cfg.Quarantine.Path},
-		{"Signatures folder", cfg.Scanner.SignaturePath},
+		{"Signatures folder", cfg.App.SignaturesDir},
 	} {
 		d.writable(sec, dir.label, dir.path)
 	}
@@ -141,7 +141,7 @@ func (d *doctor) diskSpace(sec string) {
 	if free < need {
 		it := d.c.add(sec, "Space for quarantine", value, Warn)
 		it.Why = "Quarantine needs room for the largest file it may hold, plus working space."
-		it.Fix = "Free some space, or point quarantine.path at a bigger disk"
+		it.Fix = "Free some space, or point app.quarantine_dir at a bigger disk"
 
 		return
 	}

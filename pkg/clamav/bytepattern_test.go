@@ -11,7 +11,7 @@ import (
 func matches(t *testing.T, offset, hexSig string, content []byte, fileSize int64) bool {
 	t.Helper()
 
-	sig, err := compileNDBSignature("Test.Sig", NDBTargetAny, offset, hexSig, -1, -1)
+	sig, err := compileNDBSignature("Test.Sig", NDBTargetAny, offset, hexSig)
 	if err != nil {
 		t.Fatalf("compile %q at %q: %v", hexSig, offset, err)
 	}
@@ -90,12 +90,12 @@ func TestNDBAlternates(t *testing.T) {
 
 func TestNDBMinimumStaticBytes(t *testing.T) {
 	for _, sig := range []string{"aabb??", "????????", "aabb??cc{-2}", "aabbccddeeff00"} {
-		if _, err := compileNDBSignature("S", NDBTargetAny, "*", sig, -1, -1); err == nil {
+		if _, err := compileNDBSignature("S", NDBTargetAny, "*", sig); err == nil {
 			t.Errorf("%q has fewer than 8 static bytes and must be rejected", sig)
 		}
 	}
 
-	if _, err := compileNDBSignature("S", NDBTargetAny, "*", "aabb??ccddeeff0011", -1, -1); err != nil {
+	if _, err := compileNDBSignature("S", NDBTargetAny, "*", "aabb??ccddeeff0011"); err != nil {
 		t.Errorf("8 static bytes with a wildcard must compile: %v", err)
 	}
 }
@@ -139,7 +139,7 @@ func TestNDBMalformedOffsetsDoNotPanic(t *testing.T) {
 	content := []byte("0123456789DEADBEEF-tail")
 
 	for _, offset := range []string{"-5", "1,9223372036854775807", "9223372036854775807", "EOF--3", "EOF-9223372036854775807", "99999999999999999999", "x,y", ",", "5,"} {
-		sig, err := compileNDBSignature("S", NDBTargetAny, offset, "4445414442454546", -1, -1)
+		sig, err := compileNDBSignature("S", NDBTargetAny, offset, "4445414442454546")
 		if err != nil {
 			continue // rejected at load: fine
 		}
@@ -152,7 +152,7 @@ func TestNDBMalformedOffsetsDoNotPanic(t *testing.T) {
 
 func TestNDBStructuralOffsetsRejected(t *testing.T) {
 	for _, offset := range []string{"EP+0", "EP-4", "EP+0,100", "S0+0", "S1+16", "SE0", "SL+10"} {
-		if _, err := compileNDBSignature("S", NDBTargetPE, offset, "4445414442454546", -1, -1); err == nil {
+		if _, err := compileNDBSignature("S", NDBTargetPE, offset, "4445414442454546"); err == nil {
 			t.Errorf("offset %q needs PE parsing and must be rejected at load, not silently match anywhere", offset)
 		}
 	}
@@ -160,7 +160,7 @@ func TestNDBStructuralOffsetsRejected(t *testing.T) {
 
 func TestNDBUnsupportedSyntaxRejected(t *testing.T) {
 	for _, sig := range []string{"!(aa|bb)ccddeeff", "aabbccdd(B)eeff", "aabbccdd(", "aabbccdd{", "aabbccdd{x}eeff", "aabbccdd{5-2}eeff", "aabbcc", "zz", "aabbccd"} {
-		if _, err := compileNDBSignature("S", NDBTargetAny, "*", sig, -1, -1); err == nil {
+		if _, err := compileNDBSignature("S", NDBTargetAny, "*", sig); err == nil {
 			t.Errorf("%q must be rejected", sig)
 		}
 	}
@@ -190,5 +190,62 @@ func TestNDBSearchBudgetBoundsWorstCase(t *testing.T) {
 
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("search took %v, the budget must bound it", elapsed)
+	}
+}
+
+func TestGapCountsAreBoundedSoOffsetsCannotOverflow(t *testing.T) {
+	for _, sig := range []string{
+		"aabb{9223372036854775807}ccdd",
+		"aabb{99999999999}ccdd",
+		"aabb{0-9223372036854775807}ccdd",
+	} {
+		if _, err := parseBytePattern(sig); err == nil {
+			t.Errorf("%s was accepted", sig)
+		}
+	}
+
+	// Gaps that are each valid but add up past the bound saturate instead of wrapping.
+	p, err := parseBytePattern("aabb{16777216}{16777216}ccdd")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if p.match([]byte("aabbccdd"), -1) {
+		t.Fatal("matched across a gap longer than the buffer")
+	}
+}
+
+func TestUnboundedGapSearchIsNotRepeatedForEveryStart(t *testing.T) {
+	p, err := parseBytePattern("504b*5b436f6e74??6e745f54797065735d2e786d6c")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The second part (a wildcard keeps it off the fast bytes.Index path) sits
+	// before every "PK", so no start can ever match.
+	buf := append([]byte("[Content_Types].xml"), bytes.Repeat([]byte("PK"), 1<<16)...)
+
+	done := make(chan bool, 1)
+	go func() { done <- p.match(buf, -1) }()
+
+	select {
+	case got := <-done:
+		if got {
+			t.Fatal("matched")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("matching one crafted buffer took more than 2s: the gap search is quadratic")
+	}
+}
+
+func TestEOFOffsetNeedsAKnownFileSize(t *testing.T) {
+	body := []byte("the very tall tale")
+
+	if matches(t, "EOF-9", "74616c6c2074616c65", body, -1) {
+		t.Error("an EOF-relative offset was evaluated against a buffer whose file size is unknown")
+	}
+
+	if !matches(t, "EOF-9", "74616c6c2074616c65", body, int64(len(body))) {
+		t.Error("the same signature must match when the size is known")
 	}
 }

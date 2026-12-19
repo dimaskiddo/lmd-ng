@@ -5,7 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"io/fs"
+	"strings"
 )
 
 // zipFlagEncrypted is general-purpose bit 0: the entry is encrypted. AES
@@ -23,7 +23,10 @@ func (s *Session) walkZip(ctx context.Context, r io.ReaderAt, size int64, depth 
 			return false, err
 		}
 
-		if f.FileInfo().IsDir() || f.Mode()&fs.ModeSymlink != 0 {
+		// Only the name decides: the mode bits are the author's to set, and PHP's
+		// ZipArchive and Python's zipfile write a "directory" or "symlink"
+		// entry with data as an ordinary file.
+		if strings.HasSuffix(f.Name, "/") {
 			continue
 		}
 
@@ -38,7 +41,7 @@ func (s *Session) walkZip(ctx context.Context, r io.ReaderAt, size int64, depth 
 			continue
 		}
 
-		stop, err := s.emit(ctx, depth, prefix, f.Name, rc, int64(min(f.UncompressedSize64, 1<<62)), false, visit)
+		stop, err := s.emit(ctx, depth, prefix, f.Name, rc, false, visit)
 		rc.Close()
 
 		if halts(ctx, stop, err) {

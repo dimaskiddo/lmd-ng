@@ -107,7 +107,8 @@ func runRTP(ctx context.Context, cfg *config.Config) error {
 		if err != nil {
 			log.Warn("Desktop popups are off: the alert socket could not be opened", "error", err)
 		} else {
-			go feed.Serve(ctx)
+			// The feed outlives ctx: the final summary is sent after it ends.
+			go feed.Serve(context.WithoutCancel(ctx))
 			defer feed.Close()
 
 			extra = append(extra, feed)
@@ -179,7 +180,7 @@ func runBoth(ctx context.Context, cfg *config.Config) error {
 // runWithReload runs component and restarts it with the new configuration on
 // SIGHUP. A config that fails to load or validate is rejected and the running
 // component is left untouched.
-func runWithReload(ctx context.Context, name string, logFile string, component componentFunc) error {
+func runWithReload(ctx context.Context, name string, logPath func(*config.Config) string, component componentFunc) error {
 	hup := make(chan os.Signal, 1)
 	signalHangup(hup)
 	defer signal.Stop(hup)
@@ -189,7 +190,8 @@ func runWithReload(ctx context.Context, name string, logFile string, component c
 	for first := true; ; first = false {
 		cfg := cfgMgr.GetConfig()
 		if !first {
-			log.InitLoggerWithPath(logFile, logConfig(cfg.Logging))
+			log.InitLoggerWithPath(logPath(cfg), logConfig(cfg.Logging))
+			runtime.GOMAXPROCS(cfg.Scanner.CPULimit)
 		}
 
 		runCtx, cancel := context.WithCancel(ctx)
@@ -237,11 +239,11 @@ func runWithReload(ctx context.Context, name string, logFile string, component c
 // runDaemon is the shared entry point of every daemon subcommand: it applies
 // the common shutdown handling and, with --service on Windows, runs under the
 // service control manager.
-func runDaemon(cmd *cobra.Command, name, logFile string, comp service.Component, component componentFunc) {
+func runDaemon(cmd *cobra.Command, name string, logPath func(*config.Config) string, comp service.Component, component componentFunc) {
 	svcMode, _ := cmd.Flags().GetBool("service")
 
 	body := func(ctx context.Context) error {
-		return runWithReload(ctx, name, logFile, component)
+		return runWithReload(ctx, name, logPath, component)
 	}
 
 	var err error
@@ -273,16 +275,12 @@ Subcommands:
   dbs   Start only the Database Signature Service (server)
   rtp   Start only the Real-Time Protector (client)`,
 		Run: func(cmd *cobra.Command, args []string) {
-			// Combined daemon uses the configured log path unless overridden.
 			cfg := cfgMgr.GetConfig()
 
-			lp, _ := cmd.Flags().GetString("log-file")
-			if lp == "" {
-				lp = cfg.Logging.FilePath
-			}
-			log.InitLoggerWithPath(lp, logConfig(cfg.Logging))
+			logPath := logPathFor(cmd, "daemon")
+			log.InitLoggerWithPath(logPath(cfg), logConfig(cfg.Logging))
 
-			runDaemon(cmd, "daemon", lp, service.ComponentDBS, runBoth)
+			runDaemon(cmd, "daemon", logPath, service.ComponentDBS, runBoth)
 		},
 	}
 
@@ -307,12 +305,8 @@ Signature reload is triggered via socket command from 'lmd-ng update'.`,
 		Run: func(cmd *cobra.Command, args []string) {
 			cfg := cfgMgr.GetConfig()
 
-			// DBS uses its own log file (default <logs_dir>/lmd-ng-dbs.log).
-			lp, _ := cmd.Flags().GetString("log-file")
-			if lp == "" {
-				lp = defaultLogFile(cfg, "dbs")
-			}
-			log.InitLoggerWithPath(lp, logConfig(cfg.Logging))
+			logPath := logPathFor(cmd, "dbs")
+			log.InitLoggerWithPath(logPath(cfg), logConfig(cfg.Logging))
 
 			// When run as an OS service, fail if a required service is not running.
 			if svcMode, _ := cmd.Flags().GetBool("service"); svcMode {
@@ -322,7 +316,7 @@ Signature reload is triggered via socket command from 'lmd-ng update'.`,
 				}
 			}
 
-			runDaemon(cmd, "dbs", lp, service.ComponentDBS, runDBS)
+			runDaemon(cmd, "dbs", logPath, service.ComponentDBS, runDBS)
 		},
 	}
 
@@ -344,12 +338,8 @@ quarantine locally. The DBS server must be running before starting RTP.`,
 		Run: func(cmd *cobra.Command, args []string) {
 			cfg := cfgMgr.GetConfig()
 
-			// RTP uses its own log file (default <logs_dir>/lmd-ng-rtp.log).
-			lp, _ := cmd.Flags().GetString("log-file")
-			if lp == "" {
-				lp = defaultLogFile(cfg, "rtp")
-			}
-			log.InitLoggerWithPath(lp, logConfig(cfg.Logging))
+			logPath := logPathFor(cmd, "rtp")
+			log.InitLoggerWithPath(logPath(cfg), logConfig(cfg.Logging))
 
 			// When run as an OS service, fail if DBS is not running.
 			if svcMode, _ := cmd.Flags().GetBool("service"); svcMode {
@@ -359,7 +349,7 @@ quarantine locally. The DBS server must be running before starting RTP.`,
 				}
 			}
 
-			runDaemon(cmd, "rtp", lp, service.ComponentRTP, runRTP)
+			runDaemon(cmd, "rtp", logPath, service.ComponentRTP, runRTP)
 		},
 	}
 
@@ -379,11 +369,7 @@ func atpCmd() *cobra.Command {
 		Run: func(cmd *cobra.Command, args []string) {
 			cfg := cfgMgr.GetConfig()
 
-			lp, _ := cmd.Flags().GetString("log-file")
-			if lp == "" {
-				lp = defaultLogFile(cfg, "atp")
-			}
-			log.InitLoggerWithPath(lp, logConfig(cfg.Logging))
+			log.InitLoggerWithPath(logPathFor(cmd, "atp")(cfg), logConfig(cfg.Logging))
 
 			log.Warn("ATP (Anti-Tamper Protection) has been removed; run 'lmd-ng service uninstall atp' to remove this leftover service")
 		},
@@ -399,6 +385,24 @@ func atpCmd() *cobra.Command {
 // configured logs directory (e.g. <logs_dir>/lmd-ng-dbs.log).
 func defaultLogFile(cfg *config.Config, component string) string {
 	return filepath.Join(cfg.App.LogsDir, "lmd-ng-"+component+".log")
+}
+
+// logPathFor returns where a daemon component logs: --log-file when given,
+// otherwise the combined daemon's configured file or the component's own file
+// under logs_dir. A reload asks again, so a changed setting takes effect.
+func logPathFor(cmd *cobra.Command, component string) func(*config.Config) string {
+	flag, _ := cmd.Flags().GetString("log-file")
+
+	return func(cfg *config.Config) string {
+		switch {
+		case flag != "":
+			return flag
+		case component == "daemon":
+			return cfg.Logging.FilePath
+		default:
+			return defaultLogFile(cfg, component)
+		}
+	}
 }
 
 // verifyDependencies checks that all required services for a component are

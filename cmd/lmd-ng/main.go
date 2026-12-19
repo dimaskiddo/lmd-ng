@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,12 +21,20 @@ import (
 // opposed to 1 (something is worth a look) and 2 (protection is down).
 const checkFailure = 3
 
+// listLabelMax bounds a file name or note shown in a list: they come from the
+// files themselves.
+const listLabelMax = 4096
+
 var (
 	cfgFile string
 	cfgMgr  *config.Manager
 
 	// failCode is the exit code when a command fails.
 	failCode = 1
+
+	// errReported is returned by a command that already told the user what went
+	// wrong, on screen or in the log; main only sets the exit status.
+	errReported = errors.New("command failed")
 
 	// consoleOut receives the on-screen log. Commands that print JSON on stdout
 	// move it to stderr, so stdout stays machine-readable.
@@ -49,11 +58,24 @@ func logConfig(lc config.LoggingConfig) *log.Config {
 	}
 }
 
+// plainError is a failure shown as one plain line, such as a mistake in how
+// the command was used, instead of a log entry.
+type plainError string
+
+func (e plainError) Error() string { return string(e) }
+
+func failf(format string, args ...any) error { return plainError(fmt.Sprintf(format, args...)) }
+
 func main() {
 	rootCmd := &cobra.Command{
-		Use:   "lmd-ng",
-		Short: "Linux Malware Detect Next Generation (LMD-NG)",
+		Use:           "lmd-ng",
+		Short:         "Linux Malware Detect Next Generation (LMD-NG)",
+		SilenceErrors: true,
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			// A failure of the command itself is not a usage mistake: only
+			// bad flags and arguments, which cobra reports before this, show usage.
+			cmd.SilenceUsage = true
+
 			if f := cmd.Flags().Lookup("check"); f != nil && f.Value.String() == "true" {
 				failCode = checkFailure
 			}
@@ -129,7 +151,16 @@ func main() {
 	// Use slog.Default() here (not internal/log) because the internal logger
 	// may not be active after rootCmd.Execute returns during shutdown.
 	if err := rootCmd.Execute(); err != nil {
-		slog.Default().Error("CLI execution failed", "error", err)
+		var plain plainError
+
+		switch {
+		case errors.Is(err, errReported):
+		case errors.As(err, &plain):
+			fmt.Fprintln(os.Stderr, "Error: "+string(plain))
+		default:
+			slog.Default().Error("CLI execution failed", "error", err)
+		}
+
 		os.Exit(failCode)
 	}
 }

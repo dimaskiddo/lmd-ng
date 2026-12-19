@@ -95,20 +95,9 @@ func (m *Manager) load() (*Config, error) {
 	cfg := &Config{}
 	setDefaultConfig(cfg)
 
+	// Only the base is absolute. The folders stay relative to it, so a file that
+	// sets base_path alone moves every one of them.
 	cfg.App.BasePath = binDir
-	cfg.App.SignaturesDir = filepath.Join(binDir, "sigs")
-	cfg.App.ClamAVDir = filepath.Join(binDir, "clamav")
-	cfg.App.QuarantineDir = filepath.Join(binDir, "quarantine")
-	cfg.App.LogsDir = filepath.Join(binDir, "logs")
-
-	cfg.Logging.FilePath = filepath.Join(cfg.App.LogsDir, "lmd-ng.log")
-
-	cfg.Server.SocketPath = filepath.Join(binDir, "lmd-ng.sock")
-	cfg.Server.TLS.CertsDir = filepath.Join(binDir, "certs")
-
-	cfg.Quarantine.Path = cfg.App.QuarantineDir
-	cfg.Scanner.SignaturePath = cfg.App.SignaturesDir
-	cfg.Scanner.ClamAVDBPath = cfg.App.ClamAVDir
 
 	if err := m.Viper.Unmarshal(cfg); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
@@ -120,15 +109,24 @@ func (m *Manager) load() (*Config, error) {
 		cfg.App.BasePath = filepath.Join(binDir, cfg.App.BasePath)
 	}
 
-	if cfg.Scanner.ClamAVDBPath == "" {
-		cfg.Scanner.ClamAVDBPath = cfg.App.ClamAVDir
-	}
-
 	if len(cfg.Updater.ClamAVDatabases) == 0 {
 		cfg.Updater.ClamAVDatabases = slices.Clone(defaultClamAVDatabases)
 	}
 
+	// The log file follows logs_dir unless the file names one itself.
+	if !m.Viper.IsSet("logging.filepath") {
+		cfg.Logging.FilePath = filepath.Join(cfg.App.LogsDir, "lmd-ng.log")
+	}
+
 	cfg.ResolvePaths()
+
+	if err := cfg.Logging.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid logging config: %w", err)
+	}
+
+	if err := cfg.Updater.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid updater config: %w", err)
+	}
 
 	if err := cfg.Scanner.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid scanner config: %w", err)
@@ -165,9 +163,6 @@ func (c *Config) excludeAppDirs() {
 		c.App.ClamAVDir,
 		c.App.QuarantineDir,
 		c.App.LogsDir,
-		c.Scanner.SignaturePath,
-		c.Scanner.ClamAVDBPath,
-		c.Quarantine.Path,
 		filepath.Dir(c.Logging.FilePath),
 	}
 

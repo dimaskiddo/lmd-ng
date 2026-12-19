@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"sync/atomic"
+	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/allowlist"
 	"github.com/dimaskiddo/lmd-ng/internal/config"
@@ -73,17 +75,7 @@ func (p *Pipeline) PathNeutral(filePath string) bool {
 		return true
 	}
 
-	if p.heuristicsOff(filePath) {
-		return false
-	}
-
-	for _, prefix := range p.hashAllow {
-		if util.HasPathPrefix(filePath, prefix) {
-			return false
-		}
-	}
-
-	return true
+	return !p.heuristicsOff(filePath) && !p.hashAllowed(filePath)
 }
 
 // filter drops results whose signature name is on the ignore list.
@@ -120,7 +112,9 @@ func (p *Pipeline) ignored(name string) bool {
 // packageFile reports whether filePath is a system-package file that still
 // matches the package record.
 func (p *Pipeline) packageFile(ctx context.Context, filePath string, r io.ReadSeeker, shared *sharedDigests) bool {
-	return p != nil && p.trust.Verified(filePath, func(alg trust.Alg) (string, error) {
+	// The digests were taken earlier than the pattern pass read the file. A
+	// rewrite in between would be vouched for by the old content's record.
+	return p != nil && unchangedSince(r, shared.started) && p.trust.Verified(filePath, func(alg trust.Alg) (string, error) {
 		want := hashMD5
 		if alg == trust.SHA256 {
 			want = hashSHA256
@@ -138,16 +132,37 @@ func (p *Pipeline) packageFile(ctx context.Context, filePath string, r io.ReadSe
 	})
 }
 
+// unchangedSince reports false when r is a file whose ctime is after t, which a
+// process cannot set back: it was changed during the scan.
+func unchangedSince(r io.ReadSeeker, t time.Time) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return true
+	}
+
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+
+	key, ok := KeyOf(info)
+
+	return !ok || key.CtimeNs <= t.UnixNano()
+}
+
 // sharedDigests hashes a stream at most once for every digestEngine.
 type sharedDigests struct {
 	d    fileDigests
 	ok   bool
 	want hashSet
+
+	// started is when the scan began, to tell a file rewritten meanwhile.
+	started time.Time
 }
 
 // newSharedDigests hashes only what the engines together can match.
 func newSharedDigests(engines []SignatureEngine) *sharedDigests {
-	c := &sharedDigests{}
+	c := &sharedDigests{started: time.Now()}
 
 	for _, e := range engines {
 		if de, ok := e.(digestEngine); ok {
@@ -246,7 +261,7 @@ func (p *Pipeline) Scan(ctx context.Context, engines []SignatureEngine, r io.Rea
 // engineOutcome turns engine failures into an error unless something was found.
 func engineOutcome(errs []error, found []*ScanResult) ([]*ScanResult, error) {
 	if len(errs) > 0 && len(found) == 0 {
-		return nil, fmt.Errorf("all engines failed: %w", errors.Join(errs...))
+		return nil, fmt.Errorf("engine errors: %w", errors.Join(errs...))
 	}
 
 	return found, nil
@@ -288,6 +303,11 @@ func (p *Pipeline) hashPass(ctx context.Context, engines []SignatureEngine, r io
 		}
 
 		if found = p.filter(found); len(found) > 0 {
+			if p.hashAllowed(filePath) {
+				log.Warn("Hash match suppressed by hash_allowlist_paths", "file", filePath, "signature", found[0].SignatureName, "engine", engine.Name())
+				continue
+			}
+
 			return found, errs, false, nil
 		}
 	}
@@ -295,12 +315,29 @@ func (p *Pipeline) hashPass(ctx context.Context, engines []SignatureEngine, r io
 	return nil, errs, false, nil
 }
 
+// hashAllowed reports whether filePath is under a hash_allowlist_paths prefix,
+// where hash detections are not reported, whichever engine made them.
+func (p *Pipeline) hashAllowed(filePath string) bool {
+	if p == nil {
+		return false
+	}
+
+	for _, prefix := range p.hashAllow {
+		if util.HasPathPrefix(filePath, prefix) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // heuristicPass runs every engine's pattern signatures, unless filePath is in a
 // trusted zone. A nil shared skips package trust, which only fits whole files.
 func (p *Pipeline) heuristicPass(ctx context.Context, engines []SignatureEngine, r io.ReadSeeker, filePath string, shared *sharedDigests) ([]*ScanResult, []error, error) {
+	// The engines decide what still runs in a trusted zone: binaries there are
+	// the point of the zone, but a script is not, and web shells hide in them.
 	if p.heuristicsOff(filePath) {
-		log.Debug("Pattern signatures skipped, path is in a trusted zone", "filepath", filePath)
-		return nil, nil, nil
+		ctx = withTrustedZone(ctx)
 	}
 
 	var errs []error
@@ -320,6 +357,12 @@ func (p *Pipeline) heuristicPass(ctx context.Context, engines []SignatureEngine,
 		}
 
 		res, err := hs.ScanHeuristics(ctx, r, filePath)
+
+		// Engines stop quietly when cancelled, which looks like "nothing found".
+		if cerr := ctx.Err(); cerr != nil && len(res) == 0 {
+			return nil, nil, cerr
+		}
+
 		if err != nil {
 			log.Error("Heuristic scan failed", "engine", engine.Name(), "filepath", filePath, "error", err)
 			errs = append(errs, fmt.Errorf("%s ScanHeuristics: %w", engine.Name(), err))

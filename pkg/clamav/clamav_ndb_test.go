@@ -2,6 +2,9 @@ package clamav
 
 import (
 	"context"
+	"fmt"
+	"math/rand"
+	"slices"
 	"testing"
 )
 
@@ -36,7 +39,7 @@ func TestNDBMatchTargetTypeFiltering(t *testing.T) {
 	// Add a Win.Trojan sig (TargetType=1/PE) with a simple pattern that is
 	// present in both our "PE" and "ELF" test buffers below.
 	pattern := "deadbeefcafebabe"
-	sig, err := compileNDBSignature("Win.Trojan.TestOnly", NDBTargetPE, "*", pattern, -1, -1)
+	sig, err := compileNDBSignature("Win.Trojan.TestOnly", NDBTargetPE, "*", pattern)
 	if err != nil {
 		t.Fatalf("compileNDBSignature failed: %v", err)
 	}
@@ -62,5 +65,70 @@ func TestNDBMatchTargetTypeFiltering(t *testing.T) {
 	matches = store.Match(context.Background(), unknownContent, int64(len(unknownContent)))
 	if len(matches) != 0 {
 		t.Errorf("PE sig should NOT match unknown-type content, got: %v", matches)
+	}
+}
+
+// The index may only skip signatures that cannot match: its result must equal
+// running every signature.
+func TestNDBIndexGivesTheSameMatchesAsRunningEverySignature(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	store := NewNDBStore()
+
+	var literals [][]byte
+
+	for i := 0; i < 400; i++ {
+		lit := make([]byte, 10+rng.Intn(10))
+		rng.Read(lit)
+		literals = append(literals, lit)
+
+		hexSig := fmt.Sprintf("%x", lit)
+
+		switch i % 4 {
+		case 1: // a wildcard breaks the literal run in two
+			hexSig = hexSig[:8] + "??" + hexSig[10:]
+		case 2: // gap between two parts
+			hexSig = hexSig[:10] + "*" + hexSig[10:]
+		case 3: // nothing literal long enough: always a candidate
+			hexSig = "????????????????????"
+		}
+
+		sig, err := compileNDBSignature(fmt.Sprintf("Sig.%d", i), NDBTargetAny, "*", hexSig)
+		if err != nil {
+			continue
+		}
+
+		store.Signatures = append(store.Signatures, sig)
+	}
+
+	hits := 0
+
+	for trial := 0; trial < 50; trial++ {
+		content := make([]byte, 4096)
+		rng.Read(content)
+
+		for k := 0; k < 3; k++ {
+			lit := literals[rng.Intn(len(literals))]
+			copy(content[rng.Intn(len(content)-len(lit)):], lit)
+		}
+
+		var want []string
+
+		kind := DetectFileType(content)
+		for _, sig := range store.Signatures {
+			if sig.matches(content, int64(len(content)), kind) {
+				want = append(want, sig.Name)
+			}
+		}
+
+		got := store.Match(context.Background(), content, int64(len(content)))
+		if !slices.Equal(got, want) {
+			t.Fatalf("trial %d: index gave %v, running every signature gave %v", trial, got, want)
+		}
+
+		hits += len(want)
+	}
+
+	if hits == 0 {
+		t.Fatal("no signature ever matched, so the test proves nothing")
 	}
 }

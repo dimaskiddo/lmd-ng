@@ -10,6 +10,10 @@ import (
 type yexpr struct {
 	fn       yfn
 	needsHit bool
+
+	// count is set for "#a": on a cut-off buffer its value is only a lower
+	// bound, which still settles "#a >= n" as true.
+	count func(*yctx) int64
 }
 
 func plain(f yfn) yexpr { return yexpr{fn: f} }
@@ -32,6 +36,7 @@ func (p *yparser) expr() yexpr {
 
 	for p.isIdent("or") {
 		p.lx.next()
+		p.grow()
 
 		prev, r := l, p.and()
 
@@ -58,6 +63,7 @@ func (p *yparser) and() yexpr {
 
 	for p.isIdent("and") {
 		p.lx.next()
+		p.grow()
 
 		prev, r := l, p.not()
 
@@ -85,7 +91,12 @@ func (p *yparser) not() yexpr {
 	}
 
 	p.lx.next()
+	p.grow()
+	p.enter()
+
 	e := p.not()
+
+	p.leave()
 
 	return plain(func(c *yctx) (int64, bool) {
 		v, d := e.fn(c)
@@ -107,12 +118,21 @@ func (p *yparser) level(next func() yexpr, ops map[string]yop) yexpr {
 		}
 
 		p.lx.next()
+		p.grow()
 
 		prev, r := l, next()
+		atLeast := prev.count != nil && (t.text == ">" || t.text == ">=")
 
 		l = plain(func(c *yctx) (int64, bool) {
 			a, ad := prev.fn(c)
 			b, bd := r.fn(c)
+
+			if !ad && atLeast && bd {
+				// Cut off: the real count is at least what was seen.
+				if v, ok := f(prev.count(c), b); ok && v != 0 {
+					return 1, true
+				}
+			}
 
 			if !ad || !bd {
 				return 0, false
@@ -195,13 +215,23 @@ func (p *yparser) unary() yexpr {
 	switch {
 	case p.isPunct("-"):
 		p.lx.next()
+		p.grow()
+		p.enter()
+
 		e := p.unary()
+
+		p.leave()
 
 		return plain(func(c *yctx) (int64, bool) { v, d := e.fn(c); return -v, d })
 
 	case p.isPunct("~"):
 		p.lx.next()
+		p.grow()
+		p.enter()
+
 		e := p.unary()
+
+		p.leave()
 
 		return plain(func(c *yctx) (int64, bool) { v, d := e.fn(c); return ^v, d })
 	}
@@ -220,7 +250,7 @@ var intReaders = map[string]struct {
 }
 
 func readInt(data []byte, off int64, width int, signed, bigE bool) (int64, bool) {
-	if off < 0 || off+int64(width) > int64(len(data)) {
+	if off < 0 || off > int64(len(data))-int64(width) {
 		return 0, false
 	}
 
@@ -274,7 +304,9 @@ func (p *yparser) primary() yexpr {
 			p.unsupported("count in range")
 		}
 
-		return plain(func(c *yctx) (int64, bool) { return int64(len(c.hits[str.gidx])), !c.trunc })
+		n := func(c *yctx) int64 { return int64(len(c.hits[str.gidx])) }
+
+		return yexpr{count: n, fn: func(c *yctx) (int64, bool) { return n(c), !c.trunc }}
 
 	case ytOffset:
 		return p.offsetOf(p.lookup("$" + t.text[1:]))
@@ -284,7 +316,11 @@ func (p *yparser) primary() yexpr {
 
 	case ytPunct:
 		if t.text == "(" {
+			p.enter()
+
 			e := p.expr()
+
+			p.leave()
 			p.expect(")")
 
 			return e
@@ -331,7 +367,7 @@ func (p *yparser) offsetOf(str *yString) yexpr {
 func (p *yparser) word(t ytok) yexpr {
 	switch t.text {
 	case "filesize":
-		return plain(func(c *yctx) (int64, bool) { return c.size, true })
+		return plain(func(c *yctx) (int64, bool) { return c.size, c.size >= 0 })
 	case "true":
 		return constant(1)
 	case "false":

@@ -147,8 +147,11 @@ var (
 )
 
 var (
-	// Encoders that ship unreadable code on purpose.
+	// Encoders that ship unreadable code on purpose. Their marker sits in the
+	// loader stub at the top, so a word further down proves nothing.
 	commercialEncoder = rx(`ioncube|sg_load\s*\(|sourceguardian|@zend;|zend optimizer|zend guard`)
+
+	aspPage = rx(`<%@\s*page[^%]*language\s*=\s*["']?(?:c#|vb|jscript)`)
 
 	hexEscapes    = rx(`(?:\\x[0-9a-f]{2}){8,}`)
 	chrChains     = rx(`(?:chr\(\s*\d+\s*\)\s*\.?\s*){8,}`)
@@ -162,13 +165,31 @@ var (
 // scriptCandidate is the cheap test run before any copy or regex: a known
 // script extension, or a script marker somewhere in the file.
 func scriptCandidate(content []byte, ext string) bool {
-	switch ext {
-	case ".php", ".phtml", ".php3", ".php4", ".php5", ".php7", ".phar", ".inc", ".jsp", ".jspx", ".jspf", ".jsw", ".jsv",
-		".asp", ".aspx", ".ashx", ".asmx", ".ascx", ".asa", ".pl", ".pm", ".cgi", ".plx", ".py", ".pyw":
+	if scriptExts[ext] {
 		return true
 	}
 
 	return bytes.Contains(content, []byte("<?")) || bytes.Contains(content, []byte("<%")) || bytes.HasPrefix(content, []byte("#!"))
+}
+
+var scriptExts = map[string]bool{
+	".php": true, ".phtml": true, ".php3": true, ".php4": true, ".php5": true, ".php7": true, ".phar": true, ".inc": true,
+	".jsp": true, ".jspx": true, ".jspf": true, ".jsw": true, ".jsv": true,
+	".asp": true, ".aspx": true, ".ashx": true, ".asmx": true, ".ascx": true, ".asa": true, ".cer": true, ".cdx": true,
+	".pl": true, ".pm": true, ".cgi": true, ".plx": true, ".py": true, ".pyw": true,
+}
+
+// trustedZoneScript is the narrower test used inside a trusted zone, where
+// binaries carry "<?xml" and "<%" in their resources: a script by its name, or
+// by what its first bytes say.
+func trustedZoneScript(content []byte, ext string) bool {
+	if scriptExts[ext] {
+		return true
+	}
+
+	head := content[:min(len(content), 64)]
+
+	return bytes.HasPrefix(head, []byte("#!")) || bytes.Contains(head, []byte("<?php")) || bytes.Contains(head, []byte("<%@"))
 }
 
 // detectLang picks the language a file is scored as, from its content first
@@ -188,7 +209,7 @@ func detectLang(low []byte, ext string) *wlang {
 	switch ext {
 	case ".jsp", ".jspx", ".jspf", ".jsw", ".jsv":
 		return jsp
-	case ".asp", ".aspx", ".ashx", ".asmx", ".ascx", ".asa":
+	case ".asp", ".aspx", ".ashx", ".asmx", ".ascx", ".asa", ".cer", ".cdx":
 		return asp
 	case ".pl", ".pm", ".cgi", ".plx":
 		return perl
@@ -196,11 +217,12 @@ func detectLang(low []byte, ext string) *wlang {
 		return python
 	}
 
+	// ASP.NET and classic ASP also open with "<%@", so they are told apart first.
 	switch {
+	case bytes.Contains(low, []byte(`runat="server"`)) || bytes.Contains(low, []byte("<%@ webhandler")) || bytes.Contains(low, []byte("<%@ language")) || aspPage.Match(low):
+		return asp
 	case bytes.Contains(low, []byte("<%@ page")) || bytes.Contains(low, []byte("<jsp:")):
 		return jsp
-	case bytes.Contains(low, []byte("<%@ page language")) || bytes.Contains(low, []byte(`runat="server"`)) || bytes.Contains(low, []byte("<%@ webhandler")):
-		return asp
 	}
 
 	return nil
@@ -221,9 +243,11 @@ func webshellScore(content []byte, filePath string) (string, int) {
 	low := bytes.ToLower(content)
 
 	lang := detectLang(low, ext)
-	if lang == nil || commercialEncoder.Match(low) {
+	if lang == nil {
 		return "", 0
 	}
+
+	encoded := commercialEncoder.Match(low[:min(len(low), 4096)])
 
 	var score int
 
@@ -246,6 +270,12 @@ func webshellScore(content []byte, filePath string) (string, int) {
 			score += c.points
 			shell = shell || c.shell
 		}
+	}
+
+	// Readable code that takes request input into an exec call is not what an
+	// encoder produces, so the marker does not excuse it.
+	if encoded && !shell {
+		return "", 0
 	}
 
 	score += min(genericScore(low, lang == php), maxGenericScore)

@@ -38,7 +38,7 @@ func (n *TelegramNotifier) SendDetection(ctx context.Context, d Detection) error
 		return nil
 	}
 
-	host := hostname()
+	host := Hostname()
 
 	var msg strings.Builder
 	fmt.Fprintf(&msg, "<b>%s</b>\n\n%s\n\n", html.EscapeString(d.Title()), html.EscapeString(d.Summary(host)))

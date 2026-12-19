@@ -41,11 +41,6 @@ func NewScanCoordinator(cfg *config.Config, walker *Walker, engines []SignatureE
 	}
 }
 
-// getEngines returns the engine list. Engines are immutable after construction.
-func (sc *ScanCoordinator) getEngines() []SignatureEngine {
-	return sc.engines
-}
-
 // StartScan scans every file under rootPath with the local engines and returns
 // all detections. onDetect, when set, is called for each file with detections.
 func (sc *ScanCoordinator) StartScan(ctx context.Context, rootPath string,
@@ -104,7 +99,7 @@ func (sc *ScanCoordinator) ScanFile(ctx context.Context, filePath string) ([]*Sc
 		return nil, nil
 	}
 
-	engines := sc.getEngines()
+	engines := sc.engines
 
 	fileResults, err := sc.pipeline.Scan(ctx, engines, file, filePath)
 	if err != nil {

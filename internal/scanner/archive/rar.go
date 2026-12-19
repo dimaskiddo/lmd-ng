@@ -9,11 +9,8 @@ import (
 	"github.com/nwaples/rardecode/v2"
 )
 
-// rarDictionaryLimit bounds the memory one RAR file may make the decoder use.
-const rarDictionaryLimit = 256 << 20
-
 func (s *Session) walkRar(ctx context.Context, r io.ReaderAt, size int64, depth int, prefix string, visit Visitor) (bool, error) {
-	rr, err := rardecode.NewReader(io.NewSectionReader(r, 0, size), rardecode.MaxDictionarySize(rarDictionaryLimit))
+	rr, err := rardecode.NewReader(io.NewSectionReader(r, 0, size), rardecode.MaxDictionarySize(decoderDictionaryLimit))
 	if err != nil {
 		if errors.Is(err, rardecode.ErrArchiveEncrypted) {
 			s.Stats.Encrypted++
@@ -39,6 +36,10 @@ func (s *Session) walkRar(ctx context.Context, r io.ReaderAt, size int64, depth 
 				return false, nil
 			}
 
+			if errors.Is(err, rardecode.ErrDictionaryTooLarge) {
+				return false, &limitError{"decoder dictionary too large"}
+			}
+
 			if isLimit(err) {
 				return false, err
 			}
@@ -55,12 +56,7 @@ func (s *Session) walkRar(ctx context.Context, r io.ReaderAt, size int64, depth 
 			continue
 		}
 
-		declared := h.UnPackedSize
-		if h.UnKnownSize {
-			declared = -1
-		}
-
-		stop, err := s.emit(ctx, depth, prefix, h.Name, rr, declared, false, visit)
+		stop, err := s.emit(ctx, depth, prefix, h.Name, rr, false, visit)
 		if !halts(ctx, stop, err) && h.Solid {
 			err = s.drain(ctx, rr)
 		}

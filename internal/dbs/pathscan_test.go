@@ -3,6 +3,7 @@ package dbs
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,6 +20,8 @@ import (
 )
 
 // contentEngine flags any file containing "EVIL" and counts its scans.
+func init() { scanner.CacheSettle = 0 }
+
 type contentEngine struct{ scans atomic.Int64 }
 
 func (e *contentEngine) Name() string { return "content" }
@@ -364,7 +367,11 @@ func (patternEngine) Scan(context.Context, io.ReadSeeker, string) ([]*scanner.Sc
 	return nil, nil
 }
 
-func (patternEngine) ScanHeuristics(_ context.Context, r io.ReadSeeker, path string) ([]*scanner.ScanResult, error) {
+func (patternEngine) ScanHeuristics(ctx context.Context, r io.ReadSeeker, path string) ([]*scanner.ScanResult, error) {
+	if scanner.InTrustedZone(ctx) {
+		return nil, nil
+	}
+
 	data, _ := io.ReadAll(r)
 	if bytes.Contains(data, []byte("PATTERN")) {
 		return []*scanner.ScanResult{{SignatureName: "php.shell", SignatureType: "HEX", FilePath: path, DetectionID: "hex.1"}}, nil
@@ -538,5 +545,50 @@ func TestShutdownDuringAScanDoesNotWaitOutTheIdleTimeout(t *testing.T) {
 	case <-handled:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the connection handler kept waiting for the idle timeout after shutdown")
+	}
+}
+
+func TestWorkersFailFastWhileTheServerIsDown(t *testing.T) {
+	old := outageWait
+	outageWait = 300 * time.Millisecond
+
+	t.Cleanup(func() { outageWait = old })
+
+	cfg := e2eConfig(t, true)
+
+	first, err := NewServer(cfg, []scanner.SignatureEngine{&contentEngine{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan struct{})
+
+	go func() { first.Serve(ctx); close(done) }()
+
+	clientCfg := *cfg
+
+	cli, err := NewClient(&clientCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cli.Ping(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	stop()
+	<-done
+
+	path := writeFile(t, "this is EVIL")
+
+	if _, err := cli.ScanFile(context.Background(), path); !errors.Is(err, ErrServerUnavailable) {
+		t.Fatalf("first scan: err = %v, want ErrServerUnavailable", err)
+	}
+
+	start := time.Now()
+
+	if _, err := cli.ScanFile(context.Background(), path); !errors.Is(err, ErrServerUnavailable) || time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("second scan: err = %v after %v, want an immediate ErrServerUnavailable", err, time.Since(start))
 	}
 }

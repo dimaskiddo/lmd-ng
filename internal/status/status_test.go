@@ -325,7 +325,7 @@ func TestFolderProblemsAreExplainedForTheCommandThatRan(t *testing.T) {
 func TestClamAVStatusReadsTheNewerOfCvdAndCld(t *testing.T) {
 	env := healthy()
 	env.Cfg.Scanner.ClamAVEnabled = true
-	env.Cfg.Scanner.ClamAVDBPath = "/db"
+	env.Cfg.App.ClamAVDir = "/db"
 	env.Cfg.Updater.ClamAVDatabases = []string{"daily.cvd", "main.cvd"}
 	env.CVDVersion = func(path string) (int, error) {
 		switch path {

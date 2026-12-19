@@ -580,3 +580,47 @@ func TestEntriesFromBeforeStreamingKeepTheirMemoryBound(t *testing.T) {
 		t.Fatalf("err = %v, want ErrFileTooLarge for a whole-file entry over max_file_size", err)
 	}
 }
+
+func TestExportDropsSetuidAndOpenPermissions(t *testing.T) {
+	e := newEnv(t, false)
+	orig := e.write(t, "evil.bin", "payload")
+
+	if err := os.Chmod(orig, 0o4755); err != nil {
+		t.Fatal(err)
+	}
+
+	qPath, err := e.qm.Quarantine(context.Background(), orig, "Sig", "LMD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dest := filepath.Join(e.workDir, "export", "sample.bin")
+	if _, err := e.qm.ExportTo(context.Background(), qPath, dest, false); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := os.Stat(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if info.Mode() != 0o600 {
+		t.Fatalf("exported mode = %v, want -rw-------", info.Mode())
+	}
+}
+
+func TestQuarantineStopsWhenCancelled(t *testing.T) {
+	e := newEnv(t, false)
+	orig := e.write(t, "evil.php", "payload")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := e.qm.Quarantine(ctx, orig, "Sig", "LMD"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+
+	if _, err := os.Stat(orig); err != nil {
+		t.Fatal("the original must stay when the copy was cancelled")
+	}
+}

@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -33,7 +35,7 @@ Services are managed automatically:
     definitions are kept as they are.
   - If services are not installed, the binary is replaced on disk and
     a warning is printed to restart any running daemon process manually.`,
-		Run: runUpgrade,
+		RunE: runUpgrade,
 	}
 
 	cmd.Flags().BoolP("force", "f", false, "Force upgrade even if already latest version")
@@ -41,11 +43,15 @@ Services are managed automatically:
 	return cmd
 }
 
-func runUpgrade(cmd *cobra.Command, args []string) {
+func runUpgrade(cmd *cobra.Command, args []string) error {
 	force, _ := cmd.Flags().GetBool("force")
 
 	cfg := cfgMgr.GetConfig()
-	ctx := context.Background()
+
+	// Ctrl+C ends the check and the download. Once the services are stopped
+	// nothing here looks at it, so an interrupt cannot leave them stopped.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	currentVer := version
 
@@ -68,7 +74,7 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 	latestTag, latestCommitish, err := u.LatestVersion(ctx)
 	if err != nil {
 		log.Error("Failed to check for latest version", "error", err)
-		os.Exit(1)
+		return errReported
 	}
 
 	// Strip v prefix for consistent display (GitHub returns "v0.2.0", local has "0.2.0")
@@ -84,10 +90,15 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 	fmt.Printf("  Latest version:  %s\n", latestDisplay)
 	fmt.Println()
 
+	if upgrade.Older(latestVer, currentVer) && !force {
+		fmt.Printf("  The latest release (%s) is older than this build (%s). Use --force to install it anyway.\n", latestVer, currentVer)
+		return nil
+	}
+
 	if currentVer == latestVer && !force {
 		if sameCommit(commit, latestCommitish) {
 			fmt.Println("  Already up-to-date. Use --force to reinstall.")
-			return
+			return nil
 		}
 		fmt.Printf("  Same version tag, but newer commit available (%s → %s).\n", commit, latestShortCommit)
 	}
@@ -113,7 +124,7 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 	binaryPath, cleanup, err := u.DownloadRelease(dlCtx, latestTag, runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		log.Error("Failed to download release", "error", err)
-		os.Exit(1)
+		return errReported
 	}
 	defer cleanup()
 
@@ -170,14 +181,14 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 	if err != nil {
 		log.Error("Failed to get executable path", "error", err)
 		startServices(cfg, active)
-		os.Exit(1)
+		return errReported
 	}
 
 	exePath, err = filepath.EvalSymlinks(exePath)
 	if err != nil {
 		log.Error("Failed to resolve executable symlink", "error", err)
 		startServices(cfg, active)
-		os.Exit(1)
+		return errReported
 	}
 
 	// Service names for the Windows batch trampoline, in start order.
@@ -190,7 +201,7 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 		// The old binary is back in place; bring the services back on it.
 		log.Error("Failed to replace binary, keeping the current version", "error", err)
 		startServices(cfg, active)
-		os.Exit(1)
+		return errReported
 	}
 
 	fmt.Println("    Binary replaced")
@@ -217,6 +228,8 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 	if runtime.GOOS != "windows" {
 		fmt.Printf("  Old binary saved: %s\n", exePath+".old")
 	}
+
+	return nil
 }
 
 // startServices starts the given stopped services in dependency order (DBS

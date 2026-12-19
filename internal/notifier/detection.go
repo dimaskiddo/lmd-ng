@@ -31,7 +31,7 @@ type Detection struct {
 	Burst string
 	// Test marks the message sent by `lmd-ng doctor --test-notify`.
 	Test bool
-	// Count above 1 marks a summary of that many grouped detections.
+	// Count above 0 marks a summary of that many grouped detections.
 	Count int
 	// Samples lists a few of the grouped file paths.
 	Samples []string
@@ -55,7 +55,7 @@ func (d Detection) tone() tone {
 
 	case d.Test:
 		return toneRemoved
-	case d.Count > 1:
+	case d.Count > 0:
 		return toneReview
 	case d.Quarantined:
 		return toneRemoved
@@ -76,7 +76,11 @@ func (d Detection) Title() string {
 		return "LMD-NG: test message"
 	}
 
-	if d.Count > 1 {
+	if d.Count > 0 {
+		if d.Count == 1 {
+			return "LMD-NG: 1 more file needs attention"
+		}
+
 		return fmt.Sprintf("LMD-NG: %d more files need attention", d.Count)
 	}
 
@@ -106,7 +110,11 @@ func (d Detection) Summary(host string) string {
 		return fmt.Sprintf("This is a test from LMD-NG on %s. If you can read it, alerts reach you.", host)
 	}
 
-	if d.Count > 1 {
+	if d.Count > 0 {
+		if d.Count == 1 {
+			return fmt.Sprintf("1 more file was reported on %s in the last minute. It is listed in the LMD-NG log and shown below.", host)
+		}
+
 		return fmt.Sprintf("%d more files were reported on %s in the last minute. They are listed in the LMD-NG log; the first few are shown below.", d.Count, host)
 	}
 
@@ -141,7 +149,7 @@ func (d Detection) advice() string {
 		return "Nothing else to do."
 	}
 
-	if d.Count > 1 {
+	if d.Count > 0 {
 		return "Quarantined files are listed by: lmd-ng quarantine list. The LMD-NG log lists every one."
 	}
 
@@ -172,7 +180,7 @@ func (d Detection) Fields() []Field {
 		return nil
 	}
 
-	if d.Count > 1 {
+	if d.Count > 0 {
 		names := make([]string, len(d.Samples))
 		for i, s := range d.Samples {
 			names[i] = util.CleanLabel(s, maxField/maxSamples)

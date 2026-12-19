@@ -57,8 +57,7 @@ func ParseSizeString(sizeStr string) (int64, error) {
 func IsPathExcluded(path string, excludeDirs []string) bool {
 	cleanPath := filepath.Clean(path)
 	for _, excluded := range excludeDirs {
-		cleanExcluded := filepath.Clean(excluded)
-		if cleanPath == cleanExcluded || strings.HasPrefix(cleanPath, cleanExcluded+string(filepath.Separator)) {
+		if HasPathPrefix(cleanPath, filepath.Clean(excluded)) {
 			return true
 		}
 	}

@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -113,8 +114,10 @@ type TLSConfig struct {
 
 // QuarantineConfig holds quarantine-related settings.
 type QuarantineConfig struct {
-	Enabled          bool   `yaml:"enabled" mapstructure:"enabled"`
-	Path             string `yaml:"path" mapstructure:"path"`
+	Enabled bool `yaml:"enabled" mapstructure:"enabled"`
+	// Path is app.quarantine_dir, filled in when the config loads: the folder
+	// has one setting, not two that could disagree.
+	Path             string `yaml:"-" mapstructure:"-"`
 	EnableEncryption bool   `yaml:"enable_encryption" mapstructure:"enable_encryption"`
 	EncryptionKey    string `yaml:"encryption_key" mapstructure:"encryption_key"`
 	MaxFileSize      string `yaml:"max_file_size" mapstructure:"max_file_size"`
@@ -249,9 +252,7 @@ func (a *ArchiveConfig) Parsed() (ParsedArchive, error) {
 
 // ScannerConfig holds malware scanning settings.
 type ScannerConfig struct {
-	SignaturePath   string `yaml:"signature_path" mapstructure:"signature_path"`
 	ClamAVEnabled   bool   `yaml:"clamav_enabled" mapstructure:"clamav_enabled"`
-	ClamAVDBPath    string `yaml:"clamav_db_path" mapstructure:"clamav_db_path"`
 	ClamAVHexDepth  int    `yaml:"clamav_hex_depth" mapstructure:"clamav_hex_depth"`
 	MaxFilesize     string `yaml:"max_filesize" mapstructure:"max_filesize"`
 	MinFilesize     int64  `yaml:"min_filesize" mapstructure:"min_filesize"`
@@ -360,6 +361,54 @@ func (sc *ScannerConfig) Validate() error {
 			return fmt.Errorf("max_filesize %q is not a size such as \"20M\": %w", sc.MaxFilesize, err)
 		}
 	}
+	return nil
+}
+
+// Timeout is remote_uri_timeout, or 30 seconds when it is not a duration.
+func (uc *UpdaterConfig) Timeout() time.Duration {
+	if d, err := time.ParseDuration(uc.RemoteURITimeout); err == nil && d > 0 {
+		return d
+	}
+
+	return 30 * time.Second
+}
+
+// Validate rejects a log level slog would silently replace with "info".
+func (lc *LoggingConfig) Validate() error {
+	switch strings.ToLower(lc.Level) {
+	case "debug", "info", "warn", "error":
+		return nil
+	}
+
+	return fmt.Errorf("logging level %q is not debug, info, warn or error", lc.Level)
+}
+
+// Validate checks what a download is trusted with: only https carries
+// signatures and releases that cannot be swapped on the way, and a database
+// name becomes a file name.
+func (uc *UpdaterConfig) Validate() error {
+	for name, raw := range map[string]string{
+		"signature_pack_url":     uc.SignaturePackURL,
+		"signature_version_url":  uc.SignatureVersionURL,
+		"signature_checksum_url": uc.SignatureChecksumURL,
+		"clamav_mirror_url":      uc.ClamAVMirrorURL,
+		"release_api_url":        uc.ReleaseAPIURL,
+	} {
+		if raw == "" {
+			continue
+		}
+
+		if u, err := url.Parse(raw); err != nil || u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("updater %s must be an https URL, got %q", name, raw)
+		}
+	}
+
+	for _, db := range uc.ClamAVDatabases {
+		if db == "" || db != filepath.Base(db) || db == "." || db == ".." {
+			return fmt.Errorf("updater clamav_databases entry %q must be a plain file name", db)
+		}
+	}
+
 	return nil
 }
 
@@ -557,10 +606,7 @@ func setDefaultConfig(config *Config) {
 		config.Monitor.ExcludeDirs = []string{}
 	}
 
-	config.Scanner.SignaturePath = config.App.SignaturesDir
-
 	config.Scanner.ClamAVEnabled = false
-	config.Scanner.ClamAVDBPath = config.App.ClamAVDir
 	config.Scanner.ClamAVHexDepth = 65536
 
 	config.Scanner.MinFilesize = 0
@@ -699,16 +745,22 @@ func (c *Config) ResolvePaths() {
 	resolve(&c.Server.TLS.ClientCertFile)
 	resolve(&c.Server.TLS.ClientKeyFile)
 
-	resolve(&c.Quarantine.Path)
+	c.Quarantine.Path = c.App.QuarantineDir
 
 	// A Windows pipe name is not a file path.
 	if !strings.HasPrefix(c.Notification.Desktop.SocketPath, `\\`) {
 		resolve(&c.Notification.Desktop.SocketPath)
 	}
-
-	resolve(&c.Scanner.SignaturePath)
-	resolve(&c.Scanner.ClamAVDBPath)
 }
+
+// ScanTempPrefix starts the name of every scan temp file, so the monitor can
+// tell them from files that appeared by themselves.
+const ScanTempPrefix = "lmd-scan-"
+
+// ScanTempDir is where scans keep temp files: streamed uploads, spilled
+// archive entries and the upgrade download. It is inside the application's own
+// folder, not a system temp folder.
+func (c *Config) ScanTempDir() string { return filepath.Join(c.App.BasePath, "tmp") }
 
 // EnsureDirectories creates all required application directories.
 func EnsureDirectories(cfg *Config) error {
@@ -720,13 +772,13 @@ func EnsureDirectories(cfg *Config) error {
 
 	dirs := []dirSpec{
 		{cfg.Logging.FilePath, "logs", 0o755},
-		{cfg.Scanner.SignaturePath, "signatures", 0o755},
+		{cfg.App.SignaturesDir, "signatures", 0o755},
 		// Quarantine holds malware and wrapped keys: root only.
-		{cfg.Quarantine.Path, "quarantine", 0o700},
+		{cfg.App.QuarantineDir, "quarantine", 0o700},
 	}
 
 	if cfg.Scanner.ClamAVEnabled {
-		dirs = append(dirs, dirSpec{cfg.Scanner.ClamAVDBPath, "clamav", 0o755})
+		dirs = append(dirs, dirSpec{cfg.App.ClamAVDir, "clamav", 0o755})
 	}
 
 	for _, d := range dirs {
@@ -749,7 +801,7 @@ func EnsureDirectories(cfg *Config) error {
 // any signature files. Returns true if at least one .dat file is found in
 // the configured signatures path, indicating a previous successful update.
 func HasSignatures(cfg *Config) bool {
-	sigPath := cfg.Scanner.SignaturePath
+	sigPath := cfg.App.SignaturesDir
 
 	// Check for the dat/ subdirectory which contains core LMD signatures
 	datDir := filepath.Join(sigPath, "dat")

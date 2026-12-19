@@ -63,7 +63,7 @@ func (s *Session) walk7z(ctx context.Context, r io.ReaderAt, size int64, depth i
 			continue
 		}
 
-		stop, err := s.emit(ctx, depth, prefix, f.Name, br, int64(min(f.UncompressedSize, 1<<62)), false, visit)
+		stop, err := s.emit(ctx, depth, prefix, f.Name, br, false, visit)
 		if !halts(ctx, stop, err) {
 			err = s.drain(ctx, br)
 		}

@@ -99,3 +99,22 @@ func TestDecodeScanResultHostileCounts(t *testing.T) {
 		t.Fatal("expected error for hostile string length")
 	}
 }
+
+func TestReadFrameIntoReusesItsBuffer(t *testing.T) {
+	var wire bytes.Buffer
+
+	for _, payload := range []string{"first chunk", "second", "the third and longest chunk"} {
+		if err := WriteFrame(&wire, MsgScanChunk, []byte(payload)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var buf []byte
+
+	for _, want := range []string{"first chunk", "second", "the third and longest chunk"} {
+		typ, got, err := ReadFrameInto(&wire, &buf)
+		if err != nil || typ != MsgScanChunk || string(got) != want {
+			t.Fatalf("got %q type %#x err %v, want %q", got, typ, err, want)
+		}
+	}
+}

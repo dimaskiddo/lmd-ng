@@ -177,12 +177,6 @@ func (m *Monitor) startWorkers(ctx context.Context) {
 	}()
 }
 
-// touch schedules path for a scan once it has been quiet. It reports whether
-// the path was accepted.
-func (m *Monitor) touch(path string) bool {
-	return m.coal.touch(path)
-}
-
 // event schedules the path of a file system event. A full coalescer loses the
 // event, so a later re-check picks the file up.
 func (m *Monitor) event(ctx context.Context, path string) {
@@ -205,6 +199,14 @@ func (m *Monitor) enqueueDir(ctx context.Context, task func()) {
 	case <-ctx.Done():
 	}
 }
+
+// overflowLookback is how far back a recheck reaches after an overflow, which
+// the backends do not say when it happened.
+const overflowLookback = time.Minute
+
+// Recheck asks for a walk of the watched paths for files changed since the
+// given time. RTP calls it for files it could not scan while DBS was down.
+func (m *Monitor) Recheck(ctx context.Context, since time.Time) { m.requestRecheck(ctx, since) }
 
 // requestRecheck asks for a walk of the watched paths for files changed since
 // the given time, after events were lost. Requests merge, and at most one walk
@@ -233,7 +235,14 @@ func (m *Monitor) requestRecheck(ctx context.Context, since time.Time) {
 		}
 
 		m.lastRecheck.Store(time.Now().UnixNano())
-		from := time.Unix(0, m.recheckFrom.Swap(0))
+
+		// An earlier timer may already have taken the request; zero is not "since 1970".
+		ns := m.recheckFrom.Swap(0)
+		if ns == 0 {
+			return
+		}
+
+		from := time.Unix(0, ns)
 
 		log.Warn("File system events were lost, re-checking watched paths", "since", from.Format(time.RFC3339))
 		m.enqueueDir(ctx, func() { m.recheckTree(ctx, from) })
@@ -310,13 +319,12 @@ func (m *Monitor) ignoredPath(path string) bool {
 		return true
 	}
 
-	scanTmpDir := filepath.Join(m.cfg.App.BasePath, "tmp")
-	if strings.HasPrefix(filepath.Base(path), "lmd-scan-") &&
-		strings.HasPrefix(path, scanTmpDir+string(filepath.Separator)) {
+	if strings.HasPrefix(filepath.Base(path), config.ScanTempPrefix) &&
+		strings.HasPrefix(path, m.cfg.ScanTempDir()+string(filepath.Separator)) {
 		return true
 	}
 
-	return util.IsOrphanTempPath(path) || util.IsLockFilePath(path)
+	return util.IsLockFilePath(path)
 }
 
 // onBurst reports many documents changing in an unusual way at once.
@@ -404,6 +412,23 @@ func (m *Monitor) walkDirs(root string, add func(dir string) error) error {
 	})
 }
 
+// InScope reports whether path lies under a watched folder and outside the
+// exclusions. A symlink moved into a watched folder can point anywhere, and the
+// event names the link: RTP asks again for the file the link leads to.
+func (m *Monitor) InScope(path string) bool {
+	if m.ignoredPath(path) || util.IsPathExcluded(path, m.cfg.Monitor.ExcludeDirs) {
+		return false
+	}
+
+	for _, root := range m.cfg.Monitor.Paths {
+		if util.HasPathPrefix(path, resolveRoot(root)) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // resolveRoot follows symlinks in a configured path, as the watchers do.
 func resolveRoot(root string) string {
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
@@ -455,7 +480,7 @@ func (m *Monitor) scanTree(ctx context.Context, root string, since time.Time) {
 
 		if d.Type().IsRegular() && !m.ignoredPath(p) && (since.IsZero() || changedSince(d, since)) {
 			// A full coalescer applies backpressure: scan inline instead of dropping.
-			if !m.touch(p) {
+			if !m.coal.touch(p) {
 				m.processPath(ctx, p)
 			}
 		}

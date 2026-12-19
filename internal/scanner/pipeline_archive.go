@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"sync/atomic"
@@ -78,7 +77,7 @@ func newArchiveLimits(cfg *config.Config) *archive.Limits {
 		MaxRatio:     a.MaxRatio,
 		Timeout:      parsed.Timeout,
 		MemoryLimit:  mem,
-		TempDir:      filepath.Join(cfg.App.BasePath, "tmp"),
+		TempDir:      cfg.ScanTempDir(),
 	}
 }
 
@@ -108,7 +107,7 @@ func (p *Pipeline) scanArchive(ctx context.Context, engines []SignatureEngine, r
 		return nil, false, nil
 	}
 
-	if _, isArchive := archive.Detect(HeadAt(ra)); !isArchive {
+	if _, isArchive := archive.Identify(ra, size); !isArchive {
 		return nil, false, nil
 	}
 

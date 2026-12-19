@@ -26,6 +26,13 @@ import (
 // is given up on.
 var outageWait = 30 * time.Second
 
+// outageBackoff is how long scans fail at once after one waited out the
+// outage, instead of every worker waiting outageWait for the same server.
+var outageBackoff = 10 * time.Second
+
+// ErrServerUnavailable means DBS could not be reached; the file was not scanned.
+var ErrServerUnavailable = errors.New("DBS is not reachable")
+
 const (
 	// dialTimeout is the maximum time to wait for a connection to DBS.
 	dialTimeout = 10 * time.Second
@@ -81,6 +88,10 @@ type Client struct {
 	// pathScan is set while the server may be asked to open files itself. It
 	// is cleared for good when the server turns out not to support it.
 	pathScan atomic.Bool
+
+	// downUntil (unix nanoseconds) is set when the server stayed away for a
+	// whole outageWait.
+	downUntil atomic.Int64
 }
 
 // NewClient creates a new DBS client from the application configuration.
@@ -193,11 +204,38 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 	return conn, nil
 }
 
+// acquire waits for a scan slot and takes a connection with ctx and timeout
+// applied to it. done gives both back, and says whether the connection is still
+// fit to be pooled.
+func (c *Client) acquire(ctx context.Context, timeout time.Duration) (conn net.Conn, done func(healthy bool), err error) {
+	select {
+	case c.sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+
+	conn, err = c.getConn(ctx)
+	if err != nil {
+		<-c.sem
+		return nil, nil, err
+	}
+
+	stop := bindContext(ctx, conn, timeout)
+
+	return conn, func(healthy bool) {
+		c.release(conn, stop, healthy)
+		<-c.sem
+	}, nil
+}
+
 // release ends the context watcher before the connection leaves this scan, so
 // a late cancellation cannot put a deadline on a pooled connection that another
 // scan has already picked up. An unhealthy connection is closed instead.
-func (c *Client) release(conn net.Conn, stop func(), healthy bool) {
-	stop()
+func (c *Client) release(conn net.Conn, stop func() bool, healthy bool) {
+	// False means the cancellation already fired and put a past deadline on conn.
+	if !stop() {
+		healthy = false
+	}
 
 	if healthy {
 		c.releaseConn(conn)
@@ -211,11 +249,10 @@ func (c *Client) release(conn net.Conn, stop func(), healthy bool) {
 
 // bindContext applies an operation deadline to conn and aborts blocked I/O
 // when ctx is cancelled. The returned func must be called when done.
-func bindContext(ctx context.Context, conn net.Conn, timeout time.Duration) func() {
+func bindContext(ctx context.Context, conn net.Conn, timeout time.Duration) func() bool {
 	conn.SetDeadline(time.Now().Add(timeout))
-	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Unix(1, 0)) })
 
-	return func() { stop() }
+	return context.AfterFunc(ctx, func() { conn.SetDeadline(time.Unix(1, 0)) })
 }
 
 // roundTrip sends an empty request on a fresh connection and returns the payload of the
@@ -227,7 +264,8 @@ func (c *Client) roundTrip(ctx context.Context, req, want byte, timeout time.Dur
 	}
 	defer conn.Close()
 
-	defer bindContext(ctx, conn, timeout)()
+	stop := bindContext(ctx, conn, timeout)
+	defer stop()
 
 	if err := protocol.WriteFrame(conn, req, nil); err != nil {
 		return nil, fmt.Errorf("failed to send request 0x%02x: %w", req, err)
@@ -259,7 +297,7 @@ func (c *Client) Ping(ctx context.Context) error {
 }
 
 // WaitForServer blocks until the DBS server is reachable or the context is
-// cancelled. It retries Ping with exponential backoff.
+// cancelled. It retries Ping at a fixed interval.
 func (c *Client) WaitForServer(ctx context.Context) error {
 	log.Info("Waiting for DBS server to become available", "address", c.address)
 
@@ -293,6 +331,10 @@ func (c *Client) WaitForServer(ctx context.Context) error {
 // the scan results. Connection errors are retried, and a restarting server is
 // waited for; file errors are not.
 func (c *Client) ScanFile(ctx context.Context, filePath string) ([]*scanner.ScanResult, error) {
+	if until := c.downUntil.Load(); until != 0 && time.Now().UnixNano() < until {
+		return nil, fmt.Errorf("failed to scan file %s: %w", filePath, ErrServerUnavailable)
+	}
+
 	resolved, err := util.ResolveSymlink(filePath, c.maxSymlinkDepth)
 	if err != nil {
 		if util.IsSkippable(err) {
@@ -317,6 +359,7 @@ func (c *Client) ScanFile(ctx context.Context, filePath string) ([]*scanner.Scan
 
 		results, scanErr := c.attemptScanFile(ctx, filePath)
 		if scanErr == nil {
+			c.downUntil.Store(0)
 			return results, nil
 		}
 
@@ -337,16 +380,25 @@ func (c *Client) ScanFile(ctx context.Context, filePath string) ([]*scanner.Scan
 	}
 
 	// The server may be restarting: wait for it briefly instead of losing the file.
-	if isConnFatal(lastErr) && c.awaitServer(ctx, outageWait) {
-		results, err := c.attemptScanFile(ctx, filePath)
-		if err == nil {
-			return results, nil
+	if isConnFatal(lastErr) {
+		if c.awaitServer(ctx, outageWait) {
+			results, err := c.attemptScanFile(ctx, filePath)
+			if err == nil {
+				c.downUntil.Store(0)
+				return results, nil
+			}
+
+			lastErr = err
 		}
 
-		lastErr = err
+		if isConnFatal(lastErr) {
+			c.downUntil.Store(time.Now().Add(outageBackoff).UnixNano())
+
+			return nil, fmt.Errorf("failed to scan file %s after retrying: %w: %w", filePath, ErrServerUnavailable, lastErr)
+		}
 	}
 
-	return nil, fmt.Errorf("failed to scan file %s after %d attempts: %w", filePath, maxRetries, lastErr)
+	return nil, fmt.Errorf("failed to scan file %s after retrying: %w", filePath, lastErr)
 }
 
 // awaitServer pings until the server answers or max has passed.
@@ -420,22 +472,14 @@ func (c *Client) attemptPathScan(ctx context.Context, filePath string) ([]*scann
 		return nil, nil
 	}
 
-	select {
-	case c.sem <- struct{}{}:
-		defer func() { <-c.sem }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-
-	conn, err := c.getConn(ctx)
+	conn, done, err := c.acquire(ctx, resultTimeout)
 	if err != nil {
 		return nil, err
 	}
 
-	stop := bindContext(ctx, conn, resultTimeout)
 	healthy := false
 
-	defer func() { c.release(conn, stop, healthy) }()
+	defer func() { done(healthy) }()
 
 	if err := protocol.WriteFrame(conn, protocol.MsgScanPathRequest, []byte(filePath)); err != nil {
 		return nil, fmt.Errorf("failed to send scan request for %s: %w", filePath, err)
@@ -541,22 +585,14 @@ func (c *Client) attemptStreamScan(ctx context.Context, filePath string) ([]*sca
 		return nil, nil
 	}
 
-	select {
-	case c.sem <- struct{}{}:
-		defer func() { <-c.sem }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-
-	conn, err := c.getConn(ctx)
+	conn, done, err := c.acquire(ctx, writeTimeout)
 	if err != nil {
 		return nil, err
 	}
 
-	stop := bindContext(ctx, conn, writeTimeout)
 	connHealthy := false
 
-	defer func() { c.release(conn, stop, connHealthy) }()
+	defer func() { done(connHealthy) }()
 
 	reqPayload := protocol.EncodeScanRequest(&protocol.ScanRequestHeader{
 		FilePath: filePath,

@@ -50,6 +50,26 @@ func TestSlackEscapesControlCharacters(t *testing.T) {
 	}
 }
 
+func TestSlackShowsFileNamesAsCodeSoTheyAreNotFormatted(t *testing.T) {
+	srv, body := capture(t, http.StatusOK)
+	n := NewSlackNotifier(&config.SlackNotificationConfig{Enabled: true, WebhookURL: srv.URL})
+
+	if err := n.SendDetection(context.Background(), Detection{FilePath: "/srv/*URGENT* https://evil.example/`x.php", Signature: "Sig"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var p struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(*body), &p); err != nil {
+		t.Fatal(err)
+	}
+
+	if !strings.Contains(p.Text, "`/srv/*URGENT* https://evil.example/'x.php`") {
+		t.Fatalf("file name is not shown as a code span: %q", p.Text)
+	}
+}
+
 func TestDiscordTruncatesAndEscapes(t *testing.T) {
 	srv, body := capture(t, http.StatusNoContent)
 	n := NewDiscordNotifier(&config.DiscordNotificationConfig{Enabled: true, WebhookURL: srv.URL})

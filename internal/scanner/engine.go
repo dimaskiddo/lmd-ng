@@ -11,7 +11,6 @@ import (
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
-	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
 
 // ScanResult represents a single detected malware match within a file.
@@ -59,26 +58,23 @@ func NewLMDSignatureScanner(cfg *config.Config) (*LMDSignatureScanner, error) {
 	md5S := newHashScanner(cfg, "md5", 32)
 	sha256S := newHashScanner(cfg, "sha256", 64)
 
-	hexS, err := newHexScanner(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create HEX scanner: %w", err)
-	}
+	hexS := newHexScanner(cfg)
 
 	rfxnPath := filepath.Join(cfg.App.SignaturesDir, "rfxn")
 	clamavS, err := clamav.LoadFromDirectory(rfxnPath)
 	if err != nil {
-		// Log warning rather than erroring out if rfxn directory doesn't exist yet
+		// No rfxn folder yet is normal before the first signature update.
 		log.Debug("Failed to load RFXN ClamAV signatures", "error", err)
 	}
 
 	if clamavS != nil && clamavS.TotalSignatures() > 0 {
-		log.Info("RXFN signatures loaded",
+		log.Info("RFXN signatures loaded",
 			"hdb_total", clamavS.HDB.TotalCount(),
 			"mdb_total", clamavS.MDB.TotalCount(),
 			"ndb_total", clamavS.NDB.TotalCount(),
 			"total_signatures", clamavS.TotalSignatures())
 	} else {
-		log.Debug("No RXFN signatures found", "path", rfxnPath)
+		log.Debug("No RFXN signatures found", "path", rfxnPath)
 	}
 
 	if cfg.Scanner.IsHeuristicEnabled("hex") && hexS != nil && hexS.Count() > 0 {
@@ -134,11 +130,11 @@ func (s *LMDSignatureScanner) wants() hashSet {
 }
 
 func (s *LMDSignatureScanner) scanDigests(ctx context.Context, r io.ReadSeeker, filePath string, d fileDigests) ([]*ScanResult, error) {
-	if name := s.md5Scanner.Check(d.md5, filePath); name != "" {
+	if name := s.md5Scanner.Check(d.md5); name != "" {
 		return single(name, "MD5", filePath, "md5."+d.md5), nil
 	}
 
-	if name := s.sha256Scanner.Check(d.sha256, filePath); name != "" {
+	if name := s.sha256Scanner.Check(d.sha256); name != "" {
 		return single(name, "SHA256", filePath, "sha256."+d.sha256), nil
 	}
 
@@ -146,19 +142,8 @@ func (s *LMDSignatureScanner) scanDigests(ctx context.Context, r io.ReadSeeker, 
 		return nil, nil
 	}
 
-	allowlisted := s.isPathAllowlisted(filePath)
-
 	if hit := lookupHDB(s.clamavScanner.HDB, d); hit != nil {
-		if allowlisted {
-			log.Warn("RFXN hash match suppressed by allowlist", "file", filePath, "signature", hit.name, "hash_type", hit.kind)
-			return nil, nil
-		}
-
 		return single(hit.name, "RFXN-"+strings.ToUpper(hit.kind), filePath, "rfxn."+hit.kind+"."+hit.hash), nil
-	}
-
-	if allowlisted {
-		return nil, nil
 	}
 
 	hit, err := lookupMDB(ctx, r, s.clamavScanner.MDB)
@@ -183,6 +168,17 @@ func single(name, sigType, filePath, detectionID string) []*ScanResult {
 	}}
 }
 
+type trustedZoneKey struct{}
+
+// withTrustedZone marks a scan of a file under heuristic_exclude_paths.
+func withTrustedZone(ctx context.Context) context.Context {
+	return context.WithValue(ctx, trustedZoneKey{}, true)
+}
+
+// InTrustedZone reports whether the file being scanned is under
+// heuristic_exclude_paths. An engine's pattern pass checks it first.
+func InTrustedZone(ctx context.Context) bool { return ctx.Value(trustedZoneKey{}) != nil }
+
 // ScanHeuristics performs heuristic pattern scanning (HEX, NDB, YARA, web-shell scoring) for the
 // LMD engine. Called in the heuristic pass after all engines complete hash-based Scan.
 func (s *LMDSignatureScanner) ScanHeuristics(ctx context.Context, r io.ReadSeeker, filePath string) ([]*ScanResult, error) {
@@ -191,23 +187,24 @@ func (s *LMDSignatureScanner) ScanHeuristics(ctx context.Context, r io.ReadSeeke
 	yaraOn := s.yara != nil
 	shellOn := s.cfg.Scanner.IsHeuristicEnabled("webshell")
 
+	// In a trusted zone (a Wine prefix, a game library) the byte patterns would
+	// only flag the zone's binaries. Scripts there are still looked at.
+	zone := InTrustedZone(ctx)
+	if zone {
+		hexOn, ndbOn = false, false
+	}
+
 	if !hexOn && !ndbOn && !yaraOn && !shellOn {
 		return nil, nil
 	}
 
-	if _, err := r.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("failed to seek reader for heuristic scan: %w", err)
-	}
-
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	hexDepth := int64(s.cfg.Scanner.HexDepth)
 	if hexDepth <= 0 {
-		hexDepth = 65536
+		hexDepth = 262144
 	}
 
 	readDepth := hexDepth
@@ -215,21 +212,22 @@ func (s *LMDSignatureScanner) ScanHeuristics(ctx context.Context, r io.ReadSeeke
 		readDepth = max(readDepth, int64(s.cfg.Scanner.YARADepth))
 	}
 
-	buf, err := io.ReadAll(io.LimitReader(r, readDepth))
+	buf, size, err := readHead(r, readDepth)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read content for heuristic scan: %w", err)
 	}
 
 	content := buf[:min(int64(len(buf)), hexDepth)]
 
+	if zone && !trustedZoneScript(content, strings.ToLower(filepath.Ext(filePath))) {
+		return nil, nil
+	}
+
 	if hexOn {
 		if matches := s.hexScanner.Check(ctx, content, filePath); len(matches) > 0 {
 			return single(matches[0], "HEX", filePath, "hex."+matches[0]), nil
 		}
 	}
-
-	// Size is read after the content so the file cursor position is irrelevant.
-	size := streamSize(r)
 
 	if ndbOn {
 		if matches := s.clamavScanner.NDB.Match(ctx, content, size); len(matches) > 0 {
@@ -312,17 +310,6 @@ func (s *LMDSignatureScanner) RFXNCount() int {
 	return total
 }
 
-// isPathAllowlisted reports whether filePath is under a configured
-// HashAllowlistPaths directory.
-func (s *LMDSignatureScanner) isPathAllowlisted(filePath string) bool {
-	for _, prefix := range s.cfg.Scanner.HashAllowlistPaths {
-		if util.HasPathPrefix(filePath, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
 // ClamAVSignatureEngine matches against ClamAV signature databases.
 type ClamAVSignatureEngine struct {
 	cfg *config.Config
@@ -332,7 +319,7 @@ type ClamAVSignatureEngine struct {
 // NewClamAVSignatureEngine creates a new ClamAV signature scanner by loading
 // all signature databases from the configured ClamAV directory.
 func NewClamAVSignatureEngine(cfg *config.Config) (*ClamAVSignatureEngine, error) {
-	clamDBPath := cfg.Scanner.ClamAVDBPath
+	clamDBPath := cfg.App.ClamAVDir
 
 	log.Info("Initializing ClamAV signature engine", "db_path", clamDBPath)
 
@@ -434,20 +421,12 @@ func (s *ClamAVSignatureEngine) scanDigests(ctx context.Context, r io.ReadSeeker
 // ScanHeuristics performs ClamAV NDB body-pattern scanning for the ClamAV
 // engine. Called in the heuristic pass after all engines complete hash-based Scan.
 func (s *ClamAVSignatureEngine) ScanHeuristics(ctx context.Context, r io.ReadSeeker, filePath string) ([]*ScanResult, error) {
-	if !s.cfg.Scanner.IsHeuristicEnabled("ndb") || s.db == nil || s.db.NDB.TotalCount() == 0 {
+	if !s.cfg.Scanner.IsHeuristicEnabled("ndb") || s.db == nil || s.db.NDB.TotalCount() == 0 || InTrustedZone(ctx) {
 		return nil, nil
 	}
 
-	fileSize := streamSize(r)
-
-	if _, err := r.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("failed to seek to start for NDB scan: %w", err)
-	}
-
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	hexDepth := int64(s.cfg.Scanner.ClamAVHexDepth)
@@ -455,7 +434,7 @@ func (s *ClamAVSignatureEngine) ScanHeuristics(ctx context.Context, r io.ReadSee
 		hexDepth = 65536
 	}
 
-	content, err := io.ReadAll(io.LimitReader(r, hexDepth))
+	content, fileSize, err := readHead(r, hexDepth)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read content for NDB scan: %w", err)
 	}

@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // NDB TargetType constants as defined by the ClamAV signature specification.
@@ -78,9 +80,6 @@ func DetectFileType(content []byte) int {
 type NDBSignature struct {
 	Name       string // Malware name
 	TargetType int    // 0=any, 1=PE, 2=OLE2, 3=HTML, 4=Mail, 5=Graphics, 6=ELF, 7=ASCII, 9=MachO
-	Offset     string // Raw offset string as written in the database
-	MinFL      int    // Minimum FLEVEL required (-1 = any); out-of-range signatures are not loaded.
-	MaxFL      int    // Maximum FLEVEL allowed (-1 = no maximum).
 
 	offset  ndbOffset
 	pattern *bytePattern
@@ -88,10 +87,38 @@ type NDBSignature struct {
 
 // NDBStore holds all loaded NDB body signatures.
 type NDBStore struct {
+	// Signatures must not change once the store is in use: Match files them in
+	// an index on first use (LoadNDB and the false-positive removal reset it).
 	Signatures []*NDBSignature
 
 	// SkippedWeak counts signatures dropped at load for having too few static bytes.
 	SkippedWeak int
+
+	mu  sync.Mutex
+	idx atomic.Pointer[AtomIndex]
+}
+
+func (s *NDBStore) index() *AtomIndex {
+	if x := s.idx.Load(); x != nil {
+		return x
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if x := s.idx.Load(); x != nil {
+		return x
+	}
+
+	runs := make([][][]byte, len(s.Signatures))
+	for i, sig := range s.Signatures {
+		runs[i] = sig.pattern.required
+	}
+
+	x := NewAtomIndex(runs)
+	s.idx.Store(x)
+
+	return x
 }
 
 // NewNDBStore creates a new empty NDBStore.
@@ -118,6 +145,7 @@ func (s *NDBStore) removeNames(names map[string]struct{}) int {
 
 	removed := len(s.Signatures) - len(kept)
 	s.Signatures = kept
+	s.idx.Store(nil)
 
 	return removed
 }
@@ -179,7 +207,7 @@ func (s *NDBStore) LoadNDB(r io.Reader, sourceName string) error {
 			continue
 		}
 
-		sig, err := compileNDBSignature(name, targetType, offset, hexSig, minFL, maxFL)
+		sig, err := compileNDBSignature(name, targetType, offset, hexSig)
 		if err != nil {
 			if errors.Is(err, errWeakPattern) {
 				s.SkippedWeak++
@@ -191,6 +219,7 @@ func (s *NDBStore) LoadNDB(r io.Reader, sourceName string) error {
 		}
 
 		s.Signatures = append(s.Signatures, sig)
+		s.idx.Store(nil)
 		loaded++
 	}
 
@@ -220,37 +249,20 @@ func (s *NDBStore) Match(ctx context.Context, content []byte, fileSize int64) []
 	// filtered without re-reading magic bytes in the loop.
 	detectedType := DetectFileType(content)
 
-	for _, sig := range s.Signatures {
+	cand := s.index().Candidates(ctx, content)
+
+	for n, sig := range s.Signatures {
+		if !cand.Has(n) {
+			continue
+		}
+
 		select {
 		case <-ctx.Done():
 			return matches
 		default:
 		}
 
-		if sig.TargetType != NDBTargetAny {
-			if detectedType != NDBTargetAny {
-				if sig.TargetType != detectedType {
-					continue
-				}
-			} else {
-				if sig.TargetType == NDBTargetPE ||
-					sig.TargetType == NDBTargetELF ||
-					sig.TargetType == NDBTargetMachO ||
-					sig.TargetType == NDBTargetOLE2 ||
-					sig.TargetType == NDBTargetPDF ||
-					sig.TargetType == NDBTargetFlash ||
-					sig.TargetType == NDBTargetJava {
-					continue
-				}
-			}
-		}
-
-		region, maxStart, ok := sig.offset.region(content, fileSize)
-		if !ok {
-			continue
-		}
-
-		if sig.pattern.match(region, maxStart) {
+		if sig.matches(content, fileSize, detectedType) {
 			matches = append(matches, sig.Name)
 		}
 	}
@@ -258,8 +270,28 @@ func (s *NDBStore) Match(ctx context.Context, content []byte, fileSize int64) []
 	return matches
 }
 
+// matches runs one signature against content of the detected file type.
+func (sig *NDBSignature) matches(content []byte, fileSize int64, detectedType int) bool {
+	if sig.TargetType != NDBTargetAny {
+		if detectedType != NDBTargetAny {
+			if sig.TargetType != detectedType {
+				return false
+			}
+		} else {
+			switch sig.TargetType {
+			case NDBTargetPE, NDBTargetELF, NDBTargetMachO, NDBTargetOLE2, NDBTargetPDF, NDBTargetFlash, NDBTargetJava:
+				return false
+			}
+		}
+	}
+
+	region, maxStart, ok := sig.offset.region(content, fileSize)
+
+	return ok && sig.pattern.match(region, maxStart)
+}
+
 // compileNDBSignature compiles a ClamAV hex pattern string into an NDBSignature.
-func compileNDBSignature(name string, targetType int, offset, hexSig string, minFL, maxFL int) (*NDBSignature, error) {
+func compileNDBSignature(name string, targetType int, offset, hexSig string) (*NDBSignature, error) {
 	off, err := parseNDBOffset(offset)
 	if err != nil {
 		return nil, err
@@ -278,9 +310,6 @@ func compileNDBSignature(name string, targetType int, offset, hexSig string, min
 	return &NDBSignature{
 		Name:       name,
 		TargetType: targetType,
-		Offset:     offset,
-		MinFL:      minFL,
-		MaxFL:      maxFL,
 		offset:     off,
 		pattern:    pattern,
 	}, nil
@@ -372,7 +401,7 @@ func (o ndbOffset) region(content []byte, fileSize int64) (region []byte, maxSta
 
 	case offsetFromEOF:
 		// Only the head of a large file is read, so its tail is unknown.
-		if fileSize > int64(len(content)) || o.n > int64(len(content)) {
+		if fileSize < 0 || fileSize > int64(len(content)) || o.n > int64(len(content)) {
 			return nil, 0, false
 		}
 

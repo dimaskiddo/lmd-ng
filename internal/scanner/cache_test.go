@@ -94,3 +94,15 @@ func TestKeyOfChangesWhenFileChanges(t *testing.T) {
 		t.Error("ctime did not move when mtime was reset")
 	}
 }
+
+func TestAFileChangedJustNowIsNotCached(t *testing.T) {
+	now := time.Now()
+
+	if (FileKey{CtimeNs: now.Add(-500 * time.Millisecond).UnixNano()}).Settled(now) {
+		t.Error("a file changed half a second ago was treated as settled")
+	}
+
+	if !(FileKey{CtimeNs: now.Add(-time.Minute).UnixNano()}).Settled(now) {
+		t.Error("a file unchanged for a minute was not treated as settled")
+	}
+}

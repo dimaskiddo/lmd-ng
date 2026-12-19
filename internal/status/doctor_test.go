@@ -23,11 +23,11 @@ func doctorEnv(t *testing.T) (Env, DoctorEnv) {
 	env.Cfg.App.BasePath = root
 	env.Cfg.Quarantine.Path = filepath.Join(root, "q")
 	env.Cfg.Quarantine.MaxFileSize = "10M"
-	env.Cfg.Scanner.SignaturePath = filepath.Join(root, "sigs")
+	env.Cfg.App.SignaturesDir = filepath.Join(root, "sigs")
 	env.Cfg.Server.TLS.AutoCert = true
 	env.Cfg.Server.TLS.CertsDir = filepath.Join(root, "certs")
 
-	for _, d := range []string{env.Cfg.Quarantine.Path, env.Cfg.Scanner.SignaturePath} {
+	for _, d := range []string{env.Cfg.Quarantine.Path, env.Cfg.App.SignaturesDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}

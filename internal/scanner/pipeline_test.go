@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/allowlist"
 	"github.com/dimaskiddo/lmd-ng/internal/config"
@@ -31,8 +32,13 @@ func (e *policyEngine) Scan(context.Context, io.ReadSeeker, string) ([]*ScanResu
 	return nil, nil
 }
 
-func (e *policyEngine) ScanHeuristics(context.Context, io.ReadSeeker, string) ([]*ScanResult, error) {
+func (e *policyEngine) ScanHeuristics(ctx context.Context, _ io.ReadSeeker, _ string) ([]*ScanResult, error) {
 	e.heuristicRuns++
+
+	// What real engines do inside a trusted zone: no byte patterns.
+	if InTrustedZone(ctx) {
+		return nil, nil
+	}
 
 	if e.heuristic != nil {
 		return []*ScanResult{e.heuristic}, nil
@@ -64,8 +70,8 @@ func TestPipelineSkipsPatternSignaturesInTrustedZones(t *testing.T) {
 	p := NewPipeline(policyConfig())
 	e := &policyEngine{heuristic: &ScanResult{SignatureName: "Win.Generic", SignatureType: "ClamAV-NDB"}}
 
-	if res := scanPath(t, p, e, "/home/dev/.wine/drive_c/windows/system32/kernel32.dll"); len(res) != 0 || e.heuristicRuns != 0 {
-		t.Errorf("pattern signatures ran inside a Wine prefix: results %v, runs %d", res, e.heuristicRuns)
+	if res := scanPath(t, p, e, "/home/dev/.wine/drive_c/windows/system32/kernel32.dll"); len(res) != 0 {
+		t.Errorf("pattern signatures reported inside a Wine prefix: %v", res)
 	}
 
 	if res := scanPath(t, p, e, "/home/dev/Downloads/setup.exe"); len(res) != 1 {
@@ -264,4 +270,89 @@ func TestPathNeutralIsFalseOnlyForPathDependentVerdicts(t *testing.T) {
 	if !(*Pipeline)(nil).PathNeutral("/x") {
 		t.Error("a nil pipeline applies no policy")
 	}
+}
+
+// quietOnCancel stops the way real engines do: no error, no result.
+type quietOnCancel struct{ cancel context.CancelFunc }
+
+func (quietOnCancel) Name() string { return "quiet" }
+
+func (quietOnCancel) Scan(context.Context, io.ReadSeeker, string) ([]*ScanResult, error) {
+	return nil, nil
+}
+
+func (e quietOnCancel) ScanHeuristics(context.Context, io.ReadSeeker, string) ([]*ScanResult, error) {
+	e.cancel()
+	return nil, nil
+}
+
+func TestCancelledHeuristicPassIsAnErrorNotACleanVerdict(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	res, err := NewPipeline(policyConfig()).Scan(ctx, []SignatureEngine{quietOnCancel{cancel}}, bytes.NewReader([]byte("x")), "/srv/a.php")
+	if err == nil || len(res) != 0 {
+		t.Fatalf("got %v, %v: a scan cut short must not look clean", res, err)
+	}
+}
+
+func TestHashAllowlistPathsApplyToEveryEngine(t *testing.T) {
+	cfg := policyConfig()
+	cfg.Scanner.HashAllowlistPaths = []string{"/usr/bin"}
+
+	p := NewPipeline(cfg)
+	e := &policyEngine{hash: &ScanResult{SignatureName: "ClamAV.Test", SignatureType: "ClamAV-MD5"}}
+
+	if res := scanPath(t, p, e, "/usr/bin/tool"); len(res) != 0 {
+		t.Errorf("a hash match under an allowlisted path was reported: %v", res)
+	}
+
+	if res := scanPath(t, p, e, "/usr/binx/tool"); len(res) != 1 {
+		t.Errorf("/usr/binx is outside the /usr/bin allowlist: %v", res)
+	}
+}
+
+func TestAFileRewrittenDuringTheScanIsNotTrustedAsAPackageFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "libx.so")
+	if err := os.WriteFile(path, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	time.Sleep(20 * time.Millisecond)
+
+	started := time.Now()
+
+	if _, ok := KeyOf(mustStat(t, f)); !ok {
+		t.Skip("no file identity on this platform")
+	}
+
+	if !unchangedSince(f, started) {
+		t.Fatal("an untouched file was reported as changed")
+	}
+
+	time.Sleep(20 * time.Millisecond)
+
+	if _, err := f.WriteAt([]byte("EVIL"), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if unchangedSince(f, started) {
+		t.Fatal("a file rewritten after the scan began was still trusted")
+	}
+}
+
+func mustStat(t *testing.T, f *os.File) os.FileInfo {
+	t.Helper()
+
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return info
 }

@@ -2,6 +2,7 @@ package clamav
 
 import (
 	"context"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -212,5 +213,76 @@ func TestYARAMatchIsReusableAndConcurrent(t *testing.T) {
 		if !<-done {
 			t.Fatal("scratch state leaked between scans")
 		}
+	}
+}
+
+func TestYARAHostileRuleFilesCostRulesNotTheProcess(t *testing.T) {
+	good := `rule good { strings: $a = "needle" condition: $a }`
+
+	tests := map[string]string{
+		"deep parentheses": `rule r { condition: ` + strings.Repeat("(", 100000) + `true` + strings.Repeat(")", 100000) + ` }`,
+		"deep not":         `rule r { condition: ` + strings.Repeat("not ", 100000) + `true }`,
+		"huge and chain":   `rule r { condition: true` + strings.Repeat(" and true", 100000) + ` }`,
+		"number overflow":  `rule r { condition: filesize < 99999999999999999999 }`,
+		"size overflow":    `rule r { condition: filesize < 9999999999999MB }`,
+		"open string":      "rule r { strings: $a = \"x\" condition: \"abc\n}",
+	}
+
+	for name, rule := range tests {
+		s := loadYARA(t, rule+"\n"+good)
+
+		if got := match(s, "a needle"); !slices.Equal(got, []string{"good"}) {
+			t.Errorf("%s: later rule gave %v, want [good]", name, got)
+		}
+
+		if s.SkippedTotal() != 1 {
+			t.Errorf("%s: skipped %d rules, want 1", name, s.SkippedTotal())
+		}
+	}
+}
+
+func TestYARAHugeOffsetReadIsUnknownNotAPanic(t *testing.T) {
+	s := loadYARA(t, `rule r { condition: uint32(0x7fffffffffffffff) == 1 }`)
+
+	if got := match(s, "abcd"); len(got) != 0 {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestYARALoadRefusesAnOversizedRulesFile(t *testing.T) {
+	r := io.LimitReader(zeroReader{}, maxYARASource+1)
+
+	if err := NewYARAStore().LoadYARA(r, "big"); err == nil {
+		t.Fatal("a rules file over the limit was accepted")
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+func TestYARACountOnACutOffBufferIsALowerBound(t *testing.T) {
+	cut := []byte("ab ab ab")
+	size := int64(1 << 20) // the file goes on beyond what was read
+
+	for rule, want := range map[string]bool{
+		`rule r { strings: $a = "ab" condition: #a >= 3 }`: true,
+		`rule r { strings: $a = "ab" condition: #a > 2 }`:  true,
+		`rule r { strings: $a = "ab" condition: #a >= 4 }`: false, // may or may not be, so no alert
+		`rule r { strings: $a = "ab" condition: #a < 5 }`:  false,
+		`rule r { strings: $a = "ab" condition: #a == 3 }`: false,
+	} {
+		got := len(loadYARA(t, rule).Match(context.Background(), cut, size)) == 1
+		if got != want {
+			t.Errorf("%s: fired = %v, want %v", rule, got, want)
+		}
+	}
+}
+
+func TestYARAUnknownFileSizeIsNotTakenAsTheBufferSize(t *testing.T) {
+	s := loadYARA(t, `rule small { condition: filesize < 100 }`)
+
+	if got := s.Match(context.Background(), []byte("abc"), -1); len(got) != 0 {
+		t.Fatalf("a file of unknown size matched filesize < 100: %v", got)
 	}
 }

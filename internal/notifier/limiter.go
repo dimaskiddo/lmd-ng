@@ -34,6 +34,10 @@ type Limiter struct {
 	held    int
 	samples []string
 	timer   *time.Timer
+
+	// heldKeys are the repeat keys of what is waiting for the summary, so a
+	// failed summary does not leave those findings muted for repeatTTL.
+	heldKeys []string
 }
 
 // NewLimiter wraps inner.
@@ -87,6 +91,10 @@ func (l *Limiter) SendDetection(ctx context.Context, d Detection) error {
 	l.held++
 	if len(l.samples) < maxSamples {
 		l.samples = append(l.samples, d.FilePath)
+	}
+
+	if key != "" && len(l.heldKeys) < maxRemembered {
+		l.heldKeys = append(l.heldKeys, key)
 	}
 
 	if l.timer == nil {
@@ -146,7 +154,8 @@ func (l *Limiter) Flush(ctx context.Context) {
 func (l *Limiter) send(ctx context.Context) {
 	l.mu.Lock()
 	summary := Detection{Count: l.held, Samples: l.samples}
-	l.held, l.samples, l.timer = 0, nil, nil
+	keys := l.heldKeys
+	l.held, l.samples, l.timer, l.heldKeys = 0, nil, nil, nil
 	l.sent = append(trimWindow(l.sent, l.now()), l.now())
 	l.mu.Unlock()
 
@@ -156,5 +165,12 @@ func (l *Limiter) send(ctx context.Context) {
 
 	if err := l.inner.SendDetection(ctx, summary); err != nil {
 		log.Error("Failed to send grouped detection notification", "error", err)
+
+		// Nobody was told about these, so the next scan must report them again.
+		l.mu.Lock()
+		for _, k := range keys {
+			delete(l.seen, k)
+		}
+		l.mu.Unlock()
 	}
 }

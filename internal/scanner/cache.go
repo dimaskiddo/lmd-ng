@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // FileKey identifies one version of a file. ctime is part of it because, unlike
@@ -12,6 +13,21 @@ type FileKey struct {
 	Dev, Ino         uint64
 	Size             int64
 	MtimeNs, CtimeNs int64
+}
+
+// CacheSettle is how long a file must have been unchanged for a clean verdict
+// to be remembered. Timestamps tick coarsely, so a rewrite right after the key
+// was taken can leave the key as it was, and the cached verdict would then
+// vouch for content nobody scanned.
+//
+// A variable only so tests in other packages, which write a file and scan it
+// at once, can shorten it.
+var CacheSettle = 2 * time.Second
+
+// Settled reports whether the file last changed long enough before now to be
+// cached.
+func (k FileKey) Settled(now time.Time) bool {
+	return now.UnixNano()-k.CtimeNs > int64(CacheSettle)
 }
 
 // ResultCache remembers files that scanned clean, so an unchanged file is not

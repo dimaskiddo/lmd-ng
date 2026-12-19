@@ -3,6 +3,7 @@ package clamav
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"regexp"
 	"slices"
@@ -111,11 +112,18 @@ func (s *YARAStore) SkippedTotal() int {
 	return n
 }
 
+// maxYARASource bounds one rules file; the real rule set is about 6 MiB.
+const maxYARASource = 64 << 20
+
 // LoadYARA parses rules from r. Rules it cannot handle are skipped, not errors.
 func (s *YARAStore) LoadYARA(r io.Reader, source string) error {
-	src, err := io.ReadAll(io.LimitReader(r, 64<<20))
+	src, err := io.ReadAll(io.LimitReader(r, maxYARASource+1))
 	if err != nil {
 		return err
+	}
+
+	if len(src) > maxYARASource {
+		return fmt.Errorf("%s: YARA rules are larger than %d MiB", source, maxYARASource>>20)
 	}
 
 	s.parse(string(src), source)
@@ -283,6 +291,10 @@ type yScratch struct {
 	req      []uint8 // per variant: 0 unknown, 1 its required literals exist, 2 they do not
 	reqSet   []int
 	cand     []int
+
+	// states holds one search state per multi-part variant for the whole buffer,
+	// so its memo and work budget cover every candidate instead of restarting.
+	states map[int]*matchState
 }
 
 type yctx struct {
@@ -304,7 +316,13 @@ func (c *yctx) record(str *yString, off int) {
 	}
 }
 
-func (c *yctx) settled(str *yString) bool { return len(c.hits[str.gidx]) > 0 && !str.needOff }
+// settled reports whether more matches of str would change nothing: one is
+// enough unless offsets or counts are used, and then only up to the cap.
+func (c *yctx) settled(str *yString) bool {
+	n := len(c.hits[str.gidx])
+
+	return n >= maxYARAOffsets || n > 0 && !str.needOff
+}
 
 // Match returns the names of the rules that fire on content, in rule order.
 // fileSize is the real file size; content shorter than it was cut off, and
@@ -331,11 +349,13 @@ func (s *YARAStore) Match(ctx context.Context, content []byte, fileSize int64) [
 		}
 
 		sc.reqSet = sc.reqSet[:0]
+		clear(sc.states)
 		clear(sc.rules)
 		s.pool.Put(sc)
 	}()
 
-	c := &yctx{data: content, size: fileSize, trunc: int64(len(content)) < fileSize, yScratch: sc}
+	// A size below zero means it could not be read: nothing about the file end is known.
+	c := &yctx{data: content, size: fileSize, trunc: fileSize < 0 || int64(len(content)) < fileSize, yScratch: sc}
 
 	if !s.scanAtoms(ctx, c) || !s.scanSlow(ctx, c) {
 		return nil
@@ -434,9 +454,19 @@ func (v *yVariant) matchesAt(c *yctx, start int) bool {
 		return false
 	}
 
-	st := matchState{region: c.data, budget: matchBudget}
+	st := c.states[v.id]
+	if st == nil {
+		fresh := v.pat.newState(c.data)
+		st = &fresh
 
-	return v.pat.matchAt(&st, 0, start)
+		if c.states == nil {
+			c.states = map[int]*matchState{}
+		}
+
+		c.states[v.id] = st
+	}
+
+	return v.pat.matchAt(st, 0, start)
 }
 
 // haystack returns the buffer, or a lower-cased copy made once per scan.

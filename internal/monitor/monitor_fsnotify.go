@@ -15,9 +15,16 @@ import (
 	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
 
-// overflowLookback is how far back a recheck reaches after an overflow, which
-// fsnotify does not say when it happened.
-const overflowLookback = time.Minute
+// closedWatcher ends Start. Stop closes the watcher after the context is
+// cancelled, so a closed channel then is a normal shutdown, not a failure that
+// would make the daemon exit (or, on reload, not restart).
+func closedWatcher(ctx context.Context, which string) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	return fmt.Errorf("fsnotify %s channel closed", which)
+}
 
 // otherMonitor implements monitorImpl using fsnotify (inotify on Linux,
 // ReadDirectoryChangesW on Windows). It recursively walks directories and
@@ -100,13 +107,13 @@ func (om *otherMonitor) Start(ctx context.Context) error {
 		select {
 		case event, ok := <-om.watcher.Events:
 			if !ok {
-				return fmt.Errorf("fsnotify event channel closed")
+				return closedWatcher(ctx, "event")
 			}
 			om.handleEvent(ctx, event.Name, event.Op)
 
 		case err, ok := <-om.watcher.Errors:
 			if !ok {
-				return fmt.Errorf("fsnotify error channel closed")
+				return closedWatcher(ctx, "error")
 			}
 
 			log.Error("FSNotify error", "error", err)

@@ -52,7 +52,7 @@ func TestMonitorScansSettledFilesOnceAndStopsCleanly(t *testing.T) {
 	m.impl = &fakeImpl{m: m, start: func(ctx context.Context, m *Monitor) error {
 		for burst := 0; burst < 5; burst++ {
 			for _, f := range files {
-				m.touch(f)
+				m.coal.touch(f)
 			}
 		}
 		<-ctx.Done()
@@ -180,5 +180,29 @@ func TestScanAndNotifyReportsUnquarantinedDetections(t *testing.T) {
 	}
 	if !byPath["/quarantined"] || byPath["/kept"] {
 		t.Fatalf("quarantine state wrong: %v", byPath)
+	}
+}
+
+func TestInScopeFollowsWatchedFoldersAndExclusions(t *testing.T) {
+	root := t.TempDir()
+	watched, skipped := filepath.Join(root, "www"), filepath.Join(root, "www", "cache")
+
+	cfg := &config.Config{}
+	cfg.App.BasePath = root
+	cfg.Monitor.Paths = []string{watched}
+	cfg.Monitor.ExcludeDirs = []string{skipped}
+
+	m := newTestMonitor(cfg, nil, nil)
+
+	for path, want := range map[string]bool{
+		filepath.Join(watched, "a.php"):  true,
+		filepath.Join(skipped, "b.php"):  false,
+		filepath.Join(root, "other.php"): false,
+		"/etc/shadow":                    false,
+		filepath.Join(root, "wwwx", "c"): false,
+	} {
+		if got := m.InScope(path); got != want {
+			t.Errorf("InScope(%s) = %v, want %v", path, got, want)
+		}
 	}
 }

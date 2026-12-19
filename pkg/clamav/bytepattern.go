@@ -8,6 +8,10 @@ import (
 	"strings"
 )
 
+// maxGap bounds a gap count. Real signatures stay far below it; a huge value
+// would overflow the offset arithmetic of a matcher that adds gaps together.
+const maxGap = 1 << 24
+
 // matchBudget caps the work spent on one signature against one buffer. Gaps
 // make matching a search; a crafted file must not turn it into a stall.
 const matchBudget = 500_000
@@ -141,11 +145,11 @@ func parseBytePattern(hexSig string) (*bytePattern, error) {
 		}
 
 		// Adjacent gaps combine: bounds add, unbounded stays unbounded.
-		pending.min += g.min
+		pending.min = min(pending.min+g.min, maxGap)
 		if pending.max < 0 || g.max < 0 {
 			pending.max = -1
 		} else {
-			pending.max += g.max
+			pending.max = min(pending.max+g.max, maxGap)
 		}
 	}
 
@@ -315,7 +319,7 @@ func parseGap(content string) (gap, error) {
 
 	atoi := func(s string) (int, error) {
 		n, err := strconv.Atoi(s)
-		if err != nil || n < 0 {
+		if err != nil || n < 0 || n > maxGap {
 			return 0, fmt.Errorf("invalid count %q", s)
 		}
 
@@ -406,13 +410,11 @@ func literalOf(run []maskedByte) ([]byte, bool) {
 // match reports whether the pattern occurs in region with its first byte at an
 // offset <= maxStart (maxStart < 0 means anywhere).
 func (p *bytePattern) match(region []byte, maxStart int) bool {
-	for _, req := range p.required {
-		if !bytes.Contains(region, req) {
-			return false
-		}
+	if !hasRequired(region, p) {
+		return false
 	}
 
-	st := matchState{region: region, budget: matchBudget}
+	st := p.newState(region)
 
 	for start := p.elems[0].find(region, 0, maxStart); start >= 0; start = p.elems[0].find(region, start+1, maxStart) {
 		if p.matchAt(&st, 0, start) {
@@ -431,6 +433,20 @@ type matchState struct {
 	region []byte
 	budget int
 	failed map[[2]int]struct{}
+
+	// noneFrom[i] is the smallest position from which an unbounded search for
+	// element i found nothing, so any later search for it is skipped. Without
+	// it a file full of first-element hits makes every one rescan the buffer.
+	noneFrom []int
+}
+
+func (p *bytePattern) newState(region []byte) matchState {
+	st := matchState{region: region, budget: matchBudget, noneFrom: make([]int, len(p.elems))}
+	for i := range st.noneFrom {
+		st.noneFrom[i] = math.MaxInt
+	}
+
+	return st
 }
 
 // matchAt reports whether elems[i:] match with elems[i] starting at pos. Every
@@ -458,7 +474,16 @@ func (p *bytePattern) matchAt(st *matchState, i, pos int) bool {
 			hi = ends[k] + g.max
 		}
 
-		for next := p.elems[i+1].find(st.region, from, hi); next >= 0; next = p.elems[i+1].find(st.region, next+1, hi) {
+		for at := from; hi >= 0 || at < st.noneFrom[i+1]; {
+			next := p.elems[i+1].find(st.region, at, hi)
+			if next < 0 {
+				if hi < 0 {
+					st.noneFrom[i+1] = min(st.noneFrom[i+1], at)
+				}
+
+				break
+			}
+
 			if st.budget--; st.budget <= 0 {
 				return false
 			}
@@ -466,6 +491,8 @@ func (p *bytePattern) matchAt(st *matchState, i, pos int) bool {
 			if p.matchAt(st, i+1, next) {
 				return true
 			}
+
+			at = next + 1
 		}
 	}
 

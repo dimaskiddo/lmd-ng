@@ -12,6 +12,7 @@ import (
 	"github.com/dimaskiddo/lmd-ng/internal/allowlist"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/internal/quarantine"
+	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
 
 const manualQuarantineInfo = "Manually Quarantined"
@@ -38,7 +39,7 @@ func quarantineListCmd() *cobra.Command {
 		Use:   "list",
 		Short: "List all quarantined files",
 		Args:  cobra.NoArgs,
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
@@ -48,12 +49,12 @@ func quarantineListCmd() *cobra.Command {
 			entries, err := qm.List(ctx)
 			if err != nil {
 				log.Error("Failed to list quarantined files", "error", err)
-				os.Exit(1)
+				return errReported
 			}
 
 			if len(entries) == 0 {
 				fmt.Println("No quarantined files found.")
-				return
+				return nil
 			}
 
 			// Use tabwriter to produce aligned columnar output without external deps.
@@ -69,7 +70,9 @@ func quarantineListCmd() *cobra.Command {
 					encrypted = "yes"
 				}
 
-				owner := fmt.Sprintf("%s:%s", e.Username, e.GroupName)
+				// Names come from the files themselves: an escape sequence or a
+				// newline in one must not rewrite the operator's terminal.
+				owner := fmt.Sprintf("%s:%s", util.CleanLabel(e.Username, 256), util.CleanLabel(e.GroupName, 256))
 
 				quarantinedAt := "-"
 				if !e.QuarantinedAt.IsZero() {
@@ -87,8 +90,11 @@ func quarantineListCmd() *cobra.Command {
 				}
 
 				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-					e.ShortID, e.OriginalPath, e.DetectionInfo, engine, mode, owner, quarantinedAt, encrypted)
+					e.ShortID, util.CleanLabel(e.OriginalPath, listLabelMax), util.CleanLabel(e.DetectionInfo, listLabelMax),
+					util.CleanLabel(engine, 256), mode, owner, quarantinedAt, encrypted)
 			}
+
+			return nil
 		},
 	}
 }
@@ -101,7 +107,7 @@ func quarantineAddCmd() *cobra.Command {
 		Use:   "add <file>",
 		Short: "Manually quarantine a file",
 		Args:  cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			filePath := args[0]
 
 			// Verify the target file exists and is a regular file before proceeding.
@@ -112,12 +118,12 @@ func quarantineAddCmd() *cobra.Command {
 				} else {
 					log.Error("Failed to stat file", "path", filePath, "error", err)
 				}
-				os.Exit(1)
+				return errReported
 			}
 
 			if info.IsDir() {
 				log.Error("Target is a directory; only files can be quarantined", "path", filePath)
-				os.Exit(1)
+				return errReported
 			}
 
 			ctx, cancel := context.WithCancel(context.Background())
@@ -134,10 +140,12 @@ func quarantineAddCmd() *cobra.Command {
 			quarantinePath, err := qm.Quarantine(ctx, filePath, manualQuarantineInfo, "")
 			if err != nil {
 				log.Error("Failed to quarantine file", "path", filePath, "error", err)
-				os.Exit(1)
+				return errReported
 			}
 
 			log.Info("File quarantined successfully", "original_path", absFilePath, "quarantine_path", quarantinePath)
+
+			return nil
 		},
 	}
 }
@@ -169,11 +177,11 @@ The argument can be:
   - A full 32-character quarantine ID
   - An absolute path to the quarantined file`,
 		Args: cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			ref := args[0]
 
 			if allow && toPath != "" {
-				failf("--allow only applies when restoring to the original path, not with --to.")
+				return failf("--allow only applies when restoring to the original path, not with --to.")
 			}
 
 			ctx, cancel := context.WithCancel(context.Background())
@@ -185,14 +193,14 @@ The argument can be:
 			quarantinePath, err := qm.ResolveByID(ref)
 			if err != nil {
 				log.Error("Failed to resolve quarantine entry", "ref", ref, "error", err)
-				os.Exit(1)
+				return errReported
 			}
 
 			if toPath != "" {
 				destPath, err := qm.ExportTo(ctx, quarantinePath, toPath, force)
 				if err != nil {
 					log.Error("Failed to export quarantined file", "quarantine_path", quarantinePath, "error", err)
-					os.Exit(1)
+					return errReported
 				}
 				fmt.Fprintf(os.Stderr,
 					"Exported quarantined file to %s.\n"+
@@ -200,7 +208,7 @@ The argument can be:
 						"Original path recorded in %s.original-path.txt\n",
 					destPath, destPath)
 				log.Info("File exported for analysis", "exported_to", destPath, "quarantine_path", quarantinePath)
-				return
+				return nil
 			}
 
 			// The allowlist entry is made from the quarantined copy before the
@@ -210,33 +218,38 @@ The argument can be:
 			if allow {
 				digest, err := qm.Digest(quarantinePath)
 				if err != nil {
-					failf("Could not read the quarantined file to allow it: %v", err)
+					return failf("Could not read the quarantined file to allow it: %v", err)
 				}
 
-				updateAllowlist(cfg, func(d *allowlist.Data) string {
+				err = updateAllowlist(cfg, func(d *allowlist.Data) (string, error) {
 					entry, added := d.AddHash(digest.SHA256, digest.Size, digest.OriginalPath)
 					if added {
 						addedID = entry.ID
 					}
 
-					return fmt.Sprintf("Allowed %s (id %s). LMD-NG will leave this exact file alone.", entry.Path, entry.ID)
+					return fmt.Sprintf("Allowed %s (id %s). LMD-NG will leave this exact file alone.", entry.Path, entry.ID), nil
 				})
+				if err != nil {
+					return err
+				}
 			}
 
 			originalPath, err := qm.Restore(ctx, quarantinePath, force)
 			if err != nil {
 				if addedID != "" {
-					updateAllowlist(cfg, func(d *allowlist.Data) string {
+					updateAllowlist(cfg, func(d *allowlist.Data) (string, error) {
 						d.Remove(addedID)
-						return "The file was not restored, so it is no longer allowed."
+						return "The file was not restored, so it is no longer allowed.", nil
 					})
 				}
 
 				log.Error("Failed to restore quarantined file", "quarantine_path", quarantinePath, "error", err)
-				os.Exit(1)
+				return errReported
 			}
 
 			log.Info("File restored successfully", "restored_to", originalPath)
+
+			return nil
 		},
 	}
 
@@ -268,10 +281,10 @@ The argument can be:
 
 You must pass --force to confirm the deletion.`,
 		Args: cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			if !force {
 				fmt.Fprintln(os.Stderr, "ERROR: quarantine remove is irreversible. Pass --force to confirm permanent deletion.")
-				os.Exit(1)
+				return errReported
 			}
 
 			ref := args[0]
@@ -285,15 +298,17 @@ You must pass --force to confirm the deletion.`,
 			quarantinePath, err := qm.ResolveByID(ref)
 			if err != nil {
 				log.Error("Failed to resolve quarantine entry", "ref", ref, "error", err)
-				os.Exit(1)
+				return errReported
 			}
 
 			if err := qm.Remove(ctx, quarantinePath); err != nil {
 				log.Error("Failed to remove quarantined file", "quarantine_path", quarantinePath, "error", err)
-				os.Exit(1)
+				return errReported
 			}
 
 			log.Info("Quarantined file permanently deleted", "quarantine_path", quarantinePath)
+
+			return nil
 		},
 	}
 

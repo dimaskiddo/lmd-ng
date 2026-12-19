@@ -34,6 +34,30 @@ type yparser struct {
 	name string
 	strs map[string]*yString
 	list []*yString
+
+	// depth and nodes bound one condition: the rule file may be hostile, and a
+	// run of "(" or a million "and" terms would overflow the stack, here or
+	// when the condition is evaluated.
+	depth, nodes int
+}
+
+const (
+	maxCondDepth = 200
+	maxCondNodes = 20000
+)
+
+func (p *yparser) enter() {
+	if p.depth++; p.depth > maxCondDepth {
+		p.fail("condition nested too deeply")
+	}
+}
+
+func (p *yparser) leave() { p.depth-- }
+
+func (p *yparser) grow() {
+	if p.nodes++; p.nodes > maxCondNodes {
+		p.fail("condition too large")
+	}
 }
 
 func (p *yparser) fail(format string, a ...any) { panic(yparseFail{fmt.Errorf(format, a...)}) }
@@ -94,9 +118,10 @@ func (s *YARAStore) parseRule(lx *ylexer, first ytok) (err error) {
 
 	defer func() {
 		if r := recover(); r != nil {
+			// A bug in the parser must cost one rule, not the daemon.
 			f, ok := r.(yparseFail)
 			if !ok {
-				panic(r)
+				f = yparseFail{fmt.Errorf("internal parser error: %v", r)}
 			}
 
 			if p.name != "" {

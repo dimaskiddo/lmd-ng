@@ -123,9 +123,9 @@ Every backend only schedules paths; nothing scans inside the event loop.
 
 **Coalescer** (`coalesce.go`): a path waits `settle_time` after its last event (never longer than `max_wait`, so a file written forever is still scanned). A change during a scan marks the path dirty and it is scanned once more, so the final content is always checked. At most `max_pending` paths wait; extra events are counted and logged.
 
-**Worker** (`processPath`): skips orphan inodes, feeds the burst check, waits while `max_load` is exceeded (at most 10 s per file), then scans.
+**Worker** (`processPath`): feeds the burst check, waits while `max_load` is exceeded (at most 10 s per file), then scans.
 
-**Filtering (all backends):** quarantine artifacts, `lmd-scan-*` temp files (including archive spill files), `#*` orphan temp files in system temp dirs, `.#*` lock files, orphan inodes, excluded dirs.
+**Filtering (all backends):** quarantine artifacts, `lmd-scan-*` temp files (including archive spill files), `.#*` lock files, orphan inodes, excluded dirs.
 
 **Burst check** (`burst.go`): counts existing documents rewritten with content that no longer fits their extension (magic bytes, or text with entropy above 7.5 bits per byte), or renamed to one new ending. It alerts, once an hour at most, only when `threshold` of them occur within `window` across at least `min_dirs` folders and no package manager is working (flock on dpkg/apt/dnf/rpm locks, pacman `db.lck`, plus a 10 minute grace). System, game, cache and build folders are excluded. New files, valid re-saves and bulk uploads never count. At most 20 files per second are opened. It never scans, blocks or changes files.
 
@@ -201,7 +201,7 @@ flowchart TD
 - ClamAVSignatureEngine is only present in the engine list when `clamav_enabled: true`
 
 **Pass 2 details:**
-- Only runs if Pass 1 found no match, and not for paths in `heuristic_exclude_paths` (Wine/Proton/Steam prefixes under home directories)
+- Only runs if Pass 1 found no match. For paths in `heuristic_exclude_paths` (Wine/Proton/Steam prefixes under home directories) HEX and NDB are skipped, and YARA and web-shell scoring look only at scripts
 - A match on a file still identical to its dpkg, rpm or pacman package record is dropped; so are signatures in `ignore_signatures`
 - Each engine must implement `HeuristicScanner` interface — engines without it are skipped
 - Each engine's `ScanHeuristics()` is individually gated by `enabled_heuristics` config

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -185,5 +186,43 @@ func TestAFailedSendIsRetriedOnTheNextScan(t *testing.T) {
 
 	if counter.count() != 1 {
 		t.Error("a finding whose alert was never delivered must not be muted for a day")
+	}
+}
+
+func TestASummaryOfOneFileStillReadsAsASummary(t *testing.T) {
+	d := Detection{Count: 1, Samples: []string{"/up/6.php"}}
+
+	if got := d.Title(); got != "LMD-NG: 1 more file needs attention" {
+		t.Errorf("title = %q", got)
+	}
+
+	if strings.Contains(d.Summary("h"), "threat") || strings.Contains(d.Advice(), "quarantine add ''") {
+		t.Errorf("a one-file summary was rendered as a detection: %q / %q", d.Summary("h"), d.Advice())
+	}
+
+	if fields := d.Fields(); len(fields) != 1 || fields[0].Label != "Files" {
+		t.Errorf("fields = %v", fields)
+	}
+}
+
+func TestAFailedSummaryDoesNotMuteTheFindingsItHeld(t *testing.T) {
+	inner, clock := &sink{}, time.Now()
+	l := newTestLimiter(inner, &clock)
+
+	for i := 0; i < burstLimit+2; i++ {
+		l.SendDetection(context.Background(), Detection{FilePath: fmt.Sprintf("/up/%d.php", i), Signature: "Sig"})
+	}
+
+	l.inner = &flaky{fail: true}
+	l.Flush(context.Background())
+
+	l.inner = inner
+	clock = clock.Add(2 * time.Minute)
+	before := inner.count()
+
+	l.SendDetection(context.Background(), Detection{FilePath: fmt.Sprintf("/up/%d.php", burstLimit), Signature: "Sig"})
+
+	if inner.count() != before+1 {
+		t.Error("a finding whose summary never arrived stayed muted")
 	}
 }

@@ -114,7 +114,11 @@ func EnsureCerts(cfg *config.Config) error {
 		return fmt.Errorf("failed to create certs directory %s: %w", certsDir, err)
 	}
 
-	setDefaultCertPaths(tlsCfg, certsDir)
+	// Best effort: a user who does not own the folder cannot change its ACL and
+	// still has to be able to run read-only commands.
+	if err := util.RestrictDir(certsDir); err != nil {
+		log.Warn("Could not restrict the certificates folder to administrators", "certs_dir", certsDir, "error", err)
+	}
 
 	if !certFilesMissing(certsDir) {
 		log.Debug("TLS certificates already exist, skipping generation", "certs_dir", certsDir)
@@ -123,9 +127,9 @@ func EnsureCerts(cfg *config.Config) error {
 
 	// Two processes starting together on a fresh install would otherwise each
 	// generate a CA and leave a mix of files signed by different ones.
-	unlock, err := lockCertsDir(certsDir)
+	unlock, err := util.Lock(filepath.Join(certsDir, ".generate.lck"), 15*time.Second)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to wait for another process generating certificates in %s: %w", certsDir, err)
 	}
 	defer unlock()
 
@@ -265,54 +269,14 @@ func loadCA(certPath, keyPath string) (*x509.Certificate, *ecdsa.PrivateKey, err
 	return caCert, caKey, nil
 }
 
-// lockCertsDir takes an exclusive lock by creating a directory, which is
-// atomic on every platform. A lock older than a minute is from a crashed
-// process and is taken over.
-func lockCertsDir(certsDir string) (unlock func(), err error) {
-	lock := filepath.Join(certsDir, ".generate.lock")
-
-	for deadline := time.Now().Add(15 * time.Second); ; {
-		err := os.Mkdir(lock, 0o700)
-		if err == nil {
-			return func() { os.Remove(lock) }, nil
-		}
-
-		if !os.IsExist(err) {
-			return nil, fmt.Errorf("failed to lock certs directory: %w", err)
-		}
-
-		if info, statErr := os.Stat(lock); statErr == nil && time.Since(info.ModTime()) > time.Minute {
-			os.Remove(lock)
-			continue
-		}
-
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("timed out waiting for another process to finish generating certificates in %s", certsDir)
-		}
-
-		time.Sleep(100 * time.Millisecond)
-	}
-}
-
 // ServerCertPaths returns the resolved server cert, key, and CA file paths.
 func ServerCertPaths(cfg *config.Config) (certFile, keyFile, caFile string) {
 	tlsCfg := &cfg.Server.TLS
 	certsDir := tlsCfg.CertsDir
 
-	certFile = tlsCfg.CertFile
-	if certFile == "" {
-		certFile = filepath.Join(certsDir, serverCertFile)
-	}
-
-	keyFile = tlsCfg.KeyFile
-	if keyFile == "" {
-		keyFile = filepath.Join(certsDir, serverKeyFile)
-	}
-
-	caFile = tlsCfg.CAFile
-	if caFile == "" {
-		caFile = filepath.Join(certsDir, caCertFile)
-	}
+	certFile = cmp.Or(tlsCfg.CertFile, filepath.Join(certsDir, serverCertFile))
+	keyFile = cmp.Or(tlsCfg.KeyFile, filepath.Join(certsDir, serverKeyFile))
+	caFile = cmp.Or(tlsCfg.CAFile, filepath.Join(certsDir, caCertFile))
 
 	return certFile, keyFile, caFile
 }
@@ -353,6 +317,7 @@ func generateCA() (certPEM, keyPEM []byte, privKey *ecdsa.PrivateKey, err error)
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 		MaxPathLen:            0,
+		MaxPathLenZero:        true, // signs leaf certificates only
 	}
 
 	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &privKey.PublicKey, privKey)
@@ -460,21 +425,6 @@ func validateCustomCerts(tlsCfg *config.TLSConfig) error {
 	}
 
 	return nil
-}
-
-// setDefaultCertPaths populates empty TLS config paths with the auto-generated defaults.
-func setDefaultCertPaths(tlsCfg *config.TLSConfig, certsDir string) {
-	if tlsCfg.CertFile == "" {
-		tlsCfg.CertFile = filepath.Join(certsDir, serverCertFile)
-	}
-
-	if tlsCfg.KeyFile == "" {
-		tlsCfg.KeyFile = filepath.Join(certsDir, serverKeyFile)
-	}
-
-	if tlsCfg.CAFile == "" {
-		tlsCfg.CAFile = filepath.Join(certsDir, caCertFile)
-	}
 }
 
 // fileExists returns true if the given path exists and is a regular file.

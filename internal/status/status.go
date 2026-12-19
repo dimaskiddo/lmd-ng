@@ -280,7 +280,7 @@ func (c *collector) signatures() {
 
 func (c *collector) clamav(sec string) {
 	cfg := c.env.Cfg
-	dir := cfg.Scanner.ClamAVDBPath
+	dir := cfg.App.ClamAVDir
 
 	var versions []string
 	missing := 0

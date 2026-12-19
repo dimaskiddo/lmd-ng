@@ -3,8 +3,11 @@ package service
 import (
 	"context"
 	"errors"
+	"os"
 
 	kservice "github.com/kardianos/service"
+
+	"github.com/dimaskiddo/lmd-ng/internal/log"
 )
 
 // runner adapts a component's blocking run function to kardianos/service's
@@ -14,6 +17,12 @@ type runner struct {
 	run    func(ctx context.Context) error
 	cancel context.CancelFunc
 	done   chan error
+
+	// exit ends the process when the component stops without being asked to,
+	// so the service manager sees a failed service and applies its recovery
+	// action. Without it the service would stay "Running" and protect nothing.
+	// nil only reports the failure through Stop.
+	exit func(code int)
 }
 
 func (r *runner) Start(kservice.Service) error {
@@ -21,7 +30,16 @@ func (r *runner) Start(kservice.Service) error {
 	r.cancel = cancel
 	r.done = make(chan error, 1)
 
-	go func() { r.done <- r.run(ctx) }()
+	go func() {
+		err := r.run(ctx)
+
+		if r.exit != nil && ctx.Err() == nil {
+			log.Error("LMD-NG component stopped on its own, exiting so the service manager restarts it", "error", err)
+			r.exit(1)
+		}
+
+		r.done <- err
+	}()
 
 	return nil
 }
@@ -40,7 +58,7 @@ func (r *runner) Stop(kservice.Service) error {
 // manager stops it. Windows requires this: a process the SCM starts must
 // connect to the service dispatcher, or the SCM kills it with error 1053.
 func RunAsService(comp Component, run func(ctx context.Context) error) error {
-	svc, err := kservice.New(&runner{run: run}, &kservice.Config{Name: ServiceName(comp)})
+	svc, err := kservice.New(&runner{run: run, exit: os.Exit}, &kservice.Config{Name: ServiceName(comp)})
 	if err != nil {
 		return err
 	}

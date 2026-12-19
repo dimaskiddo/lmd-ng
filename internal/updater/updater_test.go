@@ -3,6 +3,7 @@ package updater
 import (
 	"crypto/md5"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
+	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
 
 // newTestUpdater starts an httptest server serving the sigpack plus its
@@ -114,5 +116,82 @@ func TestVerifySignaturePackChecksum_PassesAndFails(t *testing.T) {
 		t.Fatal("expected checksum mismatch error for tampered pack")
 	} else {
 		_ = strings.Contains(err.Error(), "mismatch")
+	}
+}
+
+func TestFetchSigpackChecksum_ServerErrorDoesNotFallBackToMD5(t *testing.T) {
+	content := []byte("test pack bytes")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sigpack.tgz.sha256":
+			http.Error(w, "busy", http.StatusInternalServerError)
+		case "/sigpack.tgz.md5":
+			_, _ = w.Write([]byte(fmt.Sprintf("%x  sigpack.tgz\n", md5.Sum(content))))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := &config.Config{}
+	cfg.Updater.SignaturePackURL = srv.URL + "/sigpack.tgz"
+	cfg.Updater.SignatureChecksumSuffix = ".sha256"
+	cfg.Updater.RemoteURITimeout = "5s"
+
+	if _, hex, err := NewUpdater(cfg).fetchSigpackChecksum(t.Context()); err == nil {
+		t.Fatalf("settled for the weaker checksum %q while the strong one was only unavailable", hex)
+	}
+}
+
+func TestSignaturePackLargerThanTheLimitIsRefused(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(make([]byte, 4096))
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := &config.Config{}
+	cfg.Updater.RemoteURITimeout = "5s"
+	u := NewUpdater(cfg)
+
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+	dir := t.TempDir()
+
+	if _, err := u.fetchToTemp(req, dir, "p-*.tmp", 1024); !errors.Is(err, util.ErrDownloadTooLarge) {
+		t.Fatalf("err = %v, want ErrDownloadTooLarge", err)
+	}
+
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("a refused download left %d files behind", len(entries))
+	}
+}
+
+func writeCVDHeader(t *testing.T, path string, version int) {
+	t.Helper()
+
+	hdr := fmt.Sprintf("ClamAV-VDB:01 Jan 2024 10-00 +0000:%d:1:90:md5:sig:builder:1700000000", version)
+	if err := os.WriteFile(path, []byte(hdr+strings.Repeat(" ", 512-len(hdr))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestADatabaseOlderThanTheInstalledOneIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	installed, newer, older := filepath.Join(dir, "installed"), filepath.Join(dir, "newer"), filepath.Join(dir, "older")
+
+	writeCVDHeader(t, installed, 100)
+	writeCVDHeader(t, newer, 101)
+	writeCVDHeader(t, older, 99)
+
+	if err := notOlder(newer, installed); err != nil {
+		t.Errorf("a newer database was refused: %v", err)
+	}
+
+	if err := notOlder(older, installed); err == nil {
+		t.Error("an older database replaced the installed one")
+	}
+
+	if err := notOlder(older, filepath.Join(dir, "missing")); err != nil {
+		t.Errorf("a first install was refused: %v", err)
 	}
 }

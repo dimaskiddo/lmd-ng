@@ -36,11 +36,7 @@ type Updater struct {
 
 // NewUpdater creates and initializes a new Updater.
 func NewUpdater(cfg *config.Config) *Updater {
-	timeout, err := time.ParseDuration(cfg.Updater.RemoteURITimeout)
-	if err != nil || timeout <= 0 {
-		log.Warn("Invalid remote URI timeout in config, using default 30s", "error", err)
-		timeout = 30 * time.Second
-	}
+	timeout := cfg.Updater.Timeout()
 
 	return &Updater{
 		cfg:        cfg,
@@ -111,8 +107,21 @@ func (u *Updater) updateLMDSignatures(ctx context.Context) (bool, error) {
 
 	log.Info("New LMD signature version found", "current", currentVer, "remote", remoteVer)
 
-	packagePath := filepath.Join(u.cfg.App.SignaturesDir, filepath.Base(u.cfg.Updater.SignaturePackURL)+".tmp")
-	if err := u.downloadFile(ctx, u.cfg.Updater.SignaturePackURL, packagePath); err != nil {
+	sigDirPath := u.cfg.App.SignaturesDir
+
+	if err := os.MkdirAll(sigDirPath, 0755); err != nil {
+		return false, fmt.Errorf("failed to create signatures directory %s: %w", sigDirPath, err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.cfg.Updater.SignaturePackURL, nil)
+	if err != nil {
+		return false, fmt.Errorf("failed to create HTTP request for %s: %w", u.cfg.Updater.SignaturePackURL, err)
+	}
+
+	// A temp name of its own: `lmd-ng update` and the scheduled update can run
+	// together, and must not truncate or delete each other's download.
+	packagePath, err := u.fetchToTemp(req, sigDirPath, "sigpack-*.tmp", maxSigpackSize)
+	if err != nil {
 		return false, fmt.Errorf("failed to download signature package from %s: %w", u.cfg.Updater.SignaturePackURL, err)
 	}
 	defer os.Remove(packagePath)
@@ -125,12 +134,6 @@ func (u *Updater) updateLMDSignatures(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("signature pack checksum verification failed: %w", err)
 	}
 	log.Info("Signature pack checksum verified")
-
-	sigDirPath := u.cfg.App.SignaturesDir
-
-	if err := os.MkdirAll(sigDirPath, 0755); err != nil {
-		return false, fmt.Errorf("failed to create signatures directory %s: %w", sigDirPath, err)
-	}
 
 	if err := u.extractTarGz(packagePath, sigDirPath); err != nil {
 		return false, fmt.Errorf("failed to extract signature package to %s: %w", sigDirPath, err)
@@ -151,7 +154,7 @@ func (u *Updater) updateLMDSignatures(ctx context.Context) (bool, error) {
 // It uses HTTP If-Modified-Since to avoid redundant downloads.
 // Returns true if any database was actually updated.
 func (u *Updater) updateClamAV(ctx context.Context) (bool, error) {
-	clamDBPath := u.cfg.Scanner.ClamAVDBPath
+	clamDBPath := u.cfg.App.ClamAVDir
 
 	if err := os.MkdirAll(clamDBPath, 0755); err != nil {
 		return false, fmt.Errorf("failed to create ClamAV database directory %s: %w", clamDBPath, err)
@@ -222,50 +225,30 @@ func (u *Updater) downloadClamAVDatabase(ctx context.Context, url, localPath, cl
 		req.Header.Set("If-Modified-Since", info.ModTime().UTC().Format(http.TimeFormat))
 	}
 
-	resp, err := u.dlClient.Do(req)
-	if err != nil {
-		return false, fmt.Errorf("failed to perform HTTP request for %s: %w", url, err)
-	}
-	defer resp.Body.Close()
+	tmpPath, err := u.fetchToTemp(req, filepath.Dir(localPath), filepath.Base(localPath)+".tmp.*", maxClamAVDatabaseSize)
 
-	switch resp.StatusCode {
-	case http.StatusNotModified:
+	var status *util.HTTPStatusError
+	if errors.As(err, &status) && status.Code == http.StatusNotModified {
 		return false, nil
-	case http.StatusOK:
-	default:
-		return false, fmt.Errorf("remote server returned status %d for %s", resp.StatusCode, url)
 	}
 
-	dir := filepath.Dir(localPath)
-	tmpFile, err := os.CreateTemp(dir, filepath.Base(localPath)+".tmp.*")
 	if err != nil {
-		return false, fmt.Errorf("failed to create temp file in %s: %w", dir, err)
+		return false, err
 	}
 
-	tmpPath := tmpFile.Name()
-
-	defer func() {
-		tmpFile.Close()
-		os.Remove(tmpPath)
-	}()
-
-	if _, err := io.Copy(tmpFile, resp.Body); err != nil {
-		return false, fmt.Errorf("failed to download %s: %w", url, err)
-	}
-
-	if err := tmpFile.Sync(); err != nil {
-		return false, fmt.Errorf("failed to sync temp file %s: %w", tmpPath, err)
-	}
-
-	if err := tmpFile.Close(); err != nil {
-		return false, fmt.Errorf("failed to close temp file %s: %w", tmpPath, err)
-	}
+	defer os.Remove(tmpPath)
 
 	// A 200 response with an HTML error page, or a cut-off download, must not
 	// replace a working database.
 	if isCVD := strings.HasSuffix(localPath, ".cvd"); isCVD || strings.HasSuffix(localPath, ".cld") {
 		if err := clamav.VerifyCVD(tmpPath, isCVD); err != nil {
 			return false, fmt.Errorf("downloaded %s is not a valid ClamAV database: %w", url, err)
+		}
+
+		// A mirror can replay an older, validly signed database to hold back
+		// the fixes in the newer one.
+		if err := notOlder(tmpPath, localPath); err != nil {
+			return false, fmt.Errorf("downloaded %s: %w", url, err)
 		}
 	}
 
@@ -307,61 +290,66 @@ func (u *Updater) LastUpdateTime() time.Time {
 
 // getRemoteVersion fetches the remote version string from a URL.
 func (u *Updater) getRemoteVersion(ctx context.Context, url string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	data, err := util.FetchText(ctx, u.httpClient, url)
 	if err != nil {
-		return "", fmt.Errorf("failed to create HTTP request for remote version %s: %w", url, err)
+		return "", err
 	}
 
-	resp, err := u.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("failed to perform HTTP request for remote version %s: %w", url, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("remote server returned status %d for %s", resp.StatusCode, url)
-	}
-
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("failed to read response body for remote version %s: %w", url, err)
-	}
-
-	return strings.TrimSpace(string(data)), nil
+	return strings.TrimSpace(data), nil
 }
 
-// downloadFile downloads a file from a URL to a local path.
-func (u *Updater) downloadFile(ctx context.Context, url, outputPath string) error {
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+// Largest downloads accepted: a broken or hostile server must not fill the disk.
+const (
+	maxSigpackSize        = 256 << 20
+	maxClamAVDatabaseSize = 1 << 30
+)
+
+// fetchToTemp downloads req into a new temp file in dir and returns its path.
+// The file is gone again when it returns an error.
+func (u *Updater) fetchToTemp(req *http.Request, dir, pattern string, limit int64) (string, error) {
+	tmp, err := os.CreateTemp(dir, pattern)
 	if err != nil {
-		return fmt.Errorf("failed to create HTTP request for download %s: %w", url, err)
+		return "", fmt.Errorf("failed to create temp file in %s: %w", dir, err)
 	}
 
-	resp, err := u.dlClient.Do(req)
+	path := tmp.Name()
+
+	err = util.Download(u.dlClient, req, tmp, limit)
+	if err == nil {
+		err = tmp.Sync()
+	}
+
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+
 	if err != nil {
-		return fmt.Errorf("failed to perform HTTP request for download %s: %w", url, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("remote server returned status %d for %s", resp.StatusCode, url)
+		os.Remove(path)
+		return "", err
 	}
 
-	out, err := os.Create(outputPath)
+	log.Info("Downloaded file", "url", req.URL.String(), "path", path)
+
+	return path, nil
+}
+
+// notOlder refuses a database whose version is below the one installed. A
+// missing or unreadable installed copy is no reason to refuse.
+func notOlder(downloaded, installed string) error {
+	newHdr, err := clamav.ReadCVDHeader(downloaded)
 	if err != nil {
-		return fmt.Errorf("failed to create output file %s: %w", outputPath, err)
+		return nil
 	}
 
-	if _, err := io.Copy(out, resp.Body); err != nil {
-		out.Close()
-		return fmt.Errorf("failed to save downloaded file to %s: %w", outputPath, err)
+	oldHdr, err := clamav.ReadCVDHeader(installed)
+	if err != nil {
+		return nil
 	}
 
-	if err := out.Close(); err != nil {
-		return fmt.Errorf("failed to finish writing %s: %w", outputPath, err)
+	if newHdr.Version < oldHdr.Version {
+		return fmt.Errorf("version %d is older than the installed %d", newHdr.Version, oldHdr.Version)
 	}
 
-	log.Info("Downloaded file", "url", url, "path", outputPath)
 	return nil
 }
 
@@ -401,17 +389,27 @@ func (u *Updater) fetchSigpackChecksum(ctx context.Context) (url, expected strin
 	if s := u.cfg.Updater.SignatureChecksumSuffix; s != "" {
 		candidates = append(candidates, u.cfg.Updater.SignaturePackURL+s)
 	}
-	// MD5 fallback when the stronger .sha256 sibling is unavailable.
+	// MD5 only when the stronger .sha256 sibling does not exist.
 	candidates = append(candidates, u.cfg.Updater.SignaturePackURL+".md5")
 
 	for _, cand := range candidates {
 		if cand == "" {
 			continue
 		}
+
 		data, err := util.FetchText(ctx, u.httpClient, cand)
 		if err != nil {
-			continue // try next candidate
+			// Only a file that is not there is a reason to settle for a weaker
+			// checksum. A server error or a timeout could be an attacker keeping
+			// the strong one out of reach.
+			var status *util.HTTPStatusError
+			if errors.As(err, &status) && status.Code == http.StatusNotFound {
+				continue
+			}
+
+			return "", "", fmt.Errorf("cannot read checksum %s: %w", cand, err)
 		}
+
 		hex, ok := util.ChecksumFor(data, base)
 		if !ok {
 			continue
@@ -453,12 +451,6 @@ func (u *Updater) extractTarGz(archivePath, destDir string) error {
 		}
 
 		name := header.Name
-		// Tar entries always use forward slashes regardless of OS
-		sigDirName := filepath.ToSlash(filepath.Base(u.cfg.App.SignaturesDir)) + "/"
-		if after, ok := strings.CutPrefix(name, sigDirName); ok {
-			name = after
-		}
-
 		baseName := filepath.Base(name)
 		if baseName == "maldet.sigs.ver" {
 			name = baseName
@@ -546,6 +538,10 @@ func writeExtractedFile(targetPath string, r io.Reader) error {
 func (u *Updater) getClamAVVersion(ctx context.Context) string {
 	defaultVersion := "1.5.2"
 
+	// A short limit of its own: a slow GitHub API must not hold up the update.
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
 	req, err := http.NewRequestWithContext(ctx, "GET", "https://api.github.com/repos/Cisco-Talos/clamav/releases/latest", nil)
 	if err != nil {
 		return defaultVersion
@@ -553,10 +549,7 @@ func (u *Updater) getClamAVVersion(ctx context.Context) string {
 
 	req.Header.Set("Accept", "application/vnd.github.v3+json")
 
-	// Set a shorter timeout specifically for the API call to avoid hanging
-	// the whole update process if GitHub API is slow.
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := u.httpClient.Do(req)
 	if err != nil {
 		log.Debug("Failed to fetch ClamAV version from GitHub API, using fallback", "error", err)
 		return defaultVersion
@@ -572,7 +565,7 @@ func (u *Updater) getClamAVVersion(ctx context.Context) string {
 		TagName string `json:"tag_name"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
 		log.Debug("Failed to decode GitHub API response, using fallback", "error", err)
 		return defaultVersion
 	}

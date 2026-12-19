@@ -1,6 +1,7 @@
 package log
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -84,5 +85,42 @@ func TestConsoleCopyGoesWhereTheCommandSays(t *testing.T) {
 
 	if !strings.Contains(only.String(), "console-only") {
 		t.Errorf("console-only logging ignored Console: %q", only.String())
+	}
+}
+
+type brokenConsole struct{}
+
+func (brokenConsole) Write([]byte) (int, error) { return 0, errors.New("invalid handle") }
+
+func TestLogFileIsWrittenEvenWhenTheConsoleFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x.log")
+
+	InitLoggerWithPath(path, &Config{Level: "info", Output: "file", FilePath: path, MaxSize: 1, Console: brokenConsole{}})
+	Info("service started")
+
+	data, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), "service started") {
+		t.Fatalf("log file = %q, %v: a missing console must not stop file logging", data, err)
+	}
+}
+
+func TestOldLoggerStillWritesAfterAReload(t *testing.T) {
+	dir := t.TempDir()
+	first, second := filepath.Join(dir, "a.log"), filepath.Join(dir, "b.log")
+	cfg := &Config{Level: "info", Output: "file", MaxSize: 1, Console: brokenConsole{}}
+
+	InitLoggerWithPath(first, cfg)
+	held := logger.Load()
+
+	InitLoggerWithPath(second, cfg)
+	held.Info("late line")
+
+	data, err := os.ReadFile(second)
+	if err != nil || !strings.Contains(string(data), "late line") {
+		t.Fatalf("a logger from before the reload wrote %q, %v; want it in the new file", data, err)
+	}
+
+	if data, _ := os.ReadFile(first); strings.Contains(string(data), "late line") {
+		t.Fatal("a logger from before the reload reopened the closed file")
 	}
 }

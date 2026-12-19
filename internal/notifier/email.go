@@ -104,7 +104,7 @@ func (n *EmailNotifier) SendDetection(ctx context.Context, d Detection) error {
 		return err
 	}
 
-	host := hostname()
+	host := Hostname()
 
 	data := struct {
 		Title, Summary, Advice, Timestamp, Accent string

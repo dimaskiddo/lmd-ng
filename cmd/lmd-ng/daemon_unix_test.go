@@ -43,7 +43,9 @@ func TestRunWithReloadRestartsOnValidConfigOnly(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- runWithReload(ctx, "test", filepath.Join(dir, "x.log"), component) }()
+	go func() {
+		done <- runWithReload(ctx, "test", func(*config.Config) string { return filepath.Join(dir, "x.log") }, component)
+	}()
 
 	expect := func(want int) {
 		t.Helper()
@@ -96,7 +98,7 @@ func TestRunWithReloadReturnsComponentFailure(t *testing.T) {
 	}
 
 	want := context.DeadlineExceeded
-	got := runWithReload(context.Background(), "test", filepath.Join(dir, "x.log"),
+	got := runWithReload(context.Background(), "test", func(*config.Config) string { return filepath.Join(dir, "x.log") },
 		func(context.Context, *config.Config) error { return want })
 
 	if got != want {

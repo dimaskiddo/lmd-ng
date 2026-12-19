@@ -158,3 +158,48 @@ func TestPanicInEngineDoesNotCrashHandler(t *testing.T) {
 		t.Fatal("handler did not return after panic")
 	}
 }
+
+func TestHandshakeSlotsAreBounded(t *testing.T) {
+	s := &Server{handshakes: make(chan struct{}, 2)}
+
+	r1, ok1 := s.admit()
+	_, ok2 := s.admit()
+	_, ok3 := s.admit()
+
+	if !ok1 || !ok2 || ok3 {
+		t.Fatalf("admit gave %v %v %v, want true true false", ok1, ok2, ok3)
+	}
+
+	r1()
+
+	if _, ok := s.admit(); !ok {
+		t.Fatal("a released slot was not reusable")
+	}
+}
+
+func TestShutdownDoesNotWaitForAPeerThatNeverReads(t *testing.T) {
+	cli, srv := net.Pipe() // writes block until the other end reads
+	defer cli.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		newTestServer().handleConnection(ctx, srv)
+	}()
+
+	// The server's pong has nowhere to go, so its write is stuck.
+	if err := protocol.WriteFrame(cli, protocol.MsgPing, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the handler stayed stuck writing to a peer that never reads")
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -142,6 +143,31 @@ func streamSize(r io.Seeker) int64 {
 	return size
 }
 
+// readHead reads up to depth bytes from the start of r into one exactly sized
+// buffer (reading to the end and growing would leave about as much garbage
+// again), and returns them with the length of r, or -1 when it is unknown.
+func readHead(r io.ReadSeeker, depth int64) ([]byte, int64, error) {
+	size := streamSize(r)
+
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return nil, size, fmt.Errorf("failed to seek to the start: %w", err)
+	}
+
+	n := depth
+	if size >= 0 {
+		n = min(n, size)
+	}
+
+	buf := make([]byte, n)
+
+	got, err := io.ReadFull(r, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, size, err
+	}
+
+	return buf[:got], size, nil
+}
+
 // hashHit is a whole-file hash signature match.
 type hashHit struct {
 	name, kind, hash string
@@ -177,7 +203,7 @@ func lookupMDB(ctx context.Context, r io.ReadSeeker, mdb *clamav.MDBStore) (*mdb
 	}
 
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("failed to seek for MDB lookup: %w", err)
 	}
 
 	magic := make([]byte, 512)

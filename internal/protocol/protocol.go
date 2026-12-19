@@ -146,6 +146,15 @@ func WriteFrame(w io.Writer, msgType byte, payload []byte) error {
 // ReadFrame reads a single protocol frame from the reader.
 // Returns the message type, payload bytes, and any error.
 func ReadFrame(r io.Reader) (byte, []byte, error) {
+	var buf []byte
+
+	return ReadFrameInto(r, &buf)
+}
+
+// ReadFrameInto is ReadFrame reading the payload into *buf, which grows as
+// needed. The payload is only valid until the next call with the same buffer,
+// so a stream of chunks costs one allocation instead of one per chunk.
+func ReadFrameInto(r io.Reader, buf *[]byte) (byte, []byte, error) {
 	header := [frameHeaderSize]byte{}
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return 0, nil, fmt.Errorf("failed to read frame header: %w", err)
@@ -162,7 +171,11 @@ func ReadFrame(r io.Reader) (byte, []byte, error) {
 		return msgType, nil, nil
 	}
 
-	payload := make([]byte, payloadLen)
+	if uint32(cap(*buf)) < payloadLen {
+		*buf = make([]byte, payloadLen)
+	}
+
+	payload := (*buf)[:payloadLen]
 	if _, err := io.ReadFull(r, payload); err != nil {
 		return 0, nil, fmt.Errorf("failed to read frame payload (%d bytes): %w", payloadLen, err)
 	}

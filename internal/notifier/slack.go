@@ -30,8 +30,10 @@ func slackReady(c *config.SlackNotificationConfig) bool {
 // maxSlackText stays under Slack's 2000-character limit for a section field.
 const maxSlackText = 1800
 
-// slackText escapes s, then shortens it. Escaping can multiply a character by
-// five, so cutting first would still overshoot; a cut never leaves half an entity.
+// slackText escapes s, shortens it and shows it as code, so a file name such as
+// "*URGENT* https://evil.example" stays plain text instead of being formatted
+// or linked. Escaping can multiply a character by five, so cutting first would
+// still overshoot; a cut never leaves half an entity.
 func slackText(s string) string {
 	s = util.CutRunes(slackEscape.Replace(s), maxSlackText)
 
@@ -39,7 +41,7 @@ func slackText(s string) string {
 		s = s[:i]
 	}
 
-	return s
+	return "`" + strings.ReplaceAll(s, "`", "'") + "`"
 }
 
 // slackEscape applies Slack's required control-character escaping. Without it
@@ -52,7 +54,7 @@ func (n *SlackNotifier) SendDetection(ctx context.Context, d Detection) error {
 		return nil
 	}
 
-	host := slackEscape.Replace(hostname())
+	host := slackEscape.Replace(Hostname())
 
 	fields := []any{map[string]any{"type": "mrkdwn", "text": fmt.Sprintf("*Time:*\n%s", timestamp())}}
 	for _, f := range d.Fields() {

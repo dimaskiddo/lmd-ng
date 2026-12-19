@@ -35,6 +35,9 @@ func TestWebshellScoreCatchesShells(t *testing.T) {
 		{"asp eval request", "a.asp", `<%eval request("c")%>`, "Score.ASP.WebShell"},
 		{"perl cgi", "a.cgi", "#!/usr/bin/perl\nuse CGI; my $q = CGI->new; print `" + `system($cgi->param("c"));` + "`;\n", "Score.Perl.WebShell"},
 		{"python packed exec", "a.py", `exec(zlib.decompress(base64.b64decode("` + blob[:120] + `")))`, "Score.Python.Obfuscated"},
+		{"a loader word does not excuse a shell", "a.php", "<?php // ionCube\n@eval($_POST['x']);", "Score.PHP.WebShell"},
+		{"aspx shell saved as .cer", "a.cer", `<%@ Page Language="C#" %><% System.Reflection.Assembly.Load(Convert.FromBase64String(Request.Form["k"])).CreateInstance("x"); %>`, "Score.ASP.WebShell"},
+		{"aspx told apart from jsp by content", "page.txt", `<%@ Page Language="C#" %><% System.Reflection.Assembly.Load(Convert.FromBase64String(Request.Form["k"])).CreateInstance("x"); %>`, "Score.ASP.WebShell"},
 		{"python request to exec", "a.py", "from flask import request\nimport os\nos.system(request.args['c'])\n", "Score.Python.WebShell"},
 	}
 
@@ -63,7 +66,8 @@ exec('/usr/bin/convert ' . escapeshellarg($file));
 `},
 		{"inline image data", "tpl.php", `<?php ?><img src="data:image/png;base64,` + blob + `"><?php echo base64_decode($x); eval_cache($y);`},
 		{"ioncube encoded", "enc.php", `<?php //0046a
-if(!extension_loaded('ionCube Loader')){ eval(base64_decode('` + blob[:60] + `')); } $_POST['x']; system($_GET['c']);`},
+if(!extension_loaded('ionCube Loader')){ eval(base64_decode('` + blob[:60] + `')); } ?>
+` + blob},
 		{"minified benign line", "min.php", "<?php echo '" + strings.Repeat("a", 3000) + "'; ?>"},
 		{"python base64 for data", "tool.py", "import base64\nraw = base64.b64decode(open('k.txt').read())\nprint(len(raw))\n"},
 		{"python app with both words", "app.py", "from flask import request\nresult = eval_safe(request.args['q'])\nimport subprocess\nsubprocess.run(['ls'])\n"},
@@ -125,5 +129,30 @@ func TestWebshellHeuristicRunsOnlyWhenEnabledAndStaysHeuristic(t *testing.T) {
 
 	if !strings.HasPrefix(res[0].DetectionID, "webshell.php.") {
 		t.Fatalf("detection id = %q", res[0].DetectionID)
+	}
+}
+
+func TestTrustedZoneStillScoresScriptsButNotBinaries(t *testing.T) {
+	f := newEngineFixture(t, nil)
+	f.cfg.Scanner.EnabledHeuristics = []string{"webshell"}
+	f.cfg.Scanner.HexDepth = 4096
+
+	e, err := NewLMDSignatureScanner(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := withTrustedZone(context.Background())
+	shell := []byte(`<?php eval($_POST['x']);`)
+
+	if res, _ := e.ScanHeuristics(ctx, bytes.NewReader(shell), "/home/dev/Games/save.php"); len(res) != 1 {
+		t.Errorf("a web shell inside a trusted zone was not scored: %+v", res)
+	}
+
+	// A binary that merely carries script markers in its resources.
+	binary := append(append([]byte("MZ"), bytes.Repeat([]byte{0x90}, 128)...), append([]byte("<?xml "), shell...)...)
+
+	if res, _ := e.ScanHeuristics(ctx, bytes.NewReader(binary), "/home/dev/Games/game.exe"); len(res) != 0 {
+		t.Errorf("a binary in a trusted zone was scored: %+v", res)
 	}
 }

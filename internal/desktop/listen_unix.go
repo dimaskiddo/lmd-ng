@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/user"
 	"strconv"
+
+	"github.com/dimaskiddo/lmd-ng/internal/log"
 )
 
 // listen opens the alert socket. Its mode is 0666 so any user's agent can
@@ -42,27 +44,27 @@ func listen(path string, users []string) (net.Listener, func(net.Conn) bool, err
 	return ln, uidAuthorizer(users, peerUID), nil
 }
 
-// uidAuthorizer admits root and the listed accounts. Names are looked up per
-// connection so an account added later needs no restart.
+// uidAuthorizer admits root and the listed accounts. Names are resolved once:
+// a lookup per connection lets anyone who can connect make the daemon query
+// the user database in a loop. A reload re-resolves them.
 func uidAuthorizer(users []string, peer func(net.Conn) (uint32, error)) func(net.Conn) bool {
+	allowed := map[uint32]bool{0: true}
+
+	for _, name := range users {
+		u, err := user.Lookup(name)
+		if err != nil {
+			log.Warn("Desktop alert user not found, skipping it", "user", name, "error", err)
+			continue
+		}
+
+		if id, err := strconv.ParseUint(u.Uid, 10, 32); err == nil {
+			allowed[uint32(id)] = true
+		}
+	}
+
 	return func(c net.Conn) bool {
 		uid, err := peer(c)
-		if err != nil {
-			return false
-		}
 
-		if uid == 0 {
-			return true
-		}
-
-		for _, name := range users {
-			if u, err := user.Lookup(name); err == nil {
-				if id, err := strconv.ParseUint(u.Uid, 10, 32); err == nil && uint32(id) == uid {
-					return true
-				}
-			}
-		}
-
-		return false
+		return err == nil && allowed[uid]
 	}
 }

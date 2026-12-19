@@ -10,8 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
-	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
@@ -20,6 +20,31 @@ import (
 
 // maxBinarySize caps the extracted binary so a crafted archive cannot fill the disk.
 const maxBinarySize = 512 << 20
+
+// maxReleaseSize caps the downloaded archive, which holds that binary compressed.
+const maxReleaseSize = 600 << 20
+
+var versionNumbers = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)`)
+
+// Older reports whether version a is below version b. A version that is not a
+// release number (a development build) is never older, so it does not block.
+func Older(a, b string) bool {
+	x, y := versionNumbers.FindStringSubmatch(a), versionNumbers.FindStringSubmatch(b)
+	if x == nil || y == nil {
+		return false
+	}
+
+	for i := 1; i <= 3; i++ {
+		m, _ := strconv.Atoi(x[i])
+		n, _ := strconv.Atoi(y[i])
+
+		if m != n {
+			return m < n
+		}
+	}
+
+	return false
+}
 
 const (
 	githubRepoOwner = "dimaskiddo"
@@ -52,10 +77,7 @@ type commitResponse struct {
 // NewUpgrader creates a new Upgrader with the given configuration.
 func NewUpgrader(cfg *config.Config) *Upgrader {
 	// Bound the HTTP client so a hung GitHub/CDN connection cannot hang an upgrade.
-	timeout := 30 * time.Second
-	if d, err := time.ParseDuration(cfg.Updater.RemoteURITimeout); err == nil && d > 0 {
-		timeout = d
-	}
+	timeout := cfg.Updater.Timeout()
 
 	owner, repo := repoFromAPIURL(cfg.Updater.ReleaseAPIURL)
 
@@ -102,7 +124,7 @@ func (u *Upgrader) LatestVersion(ctx context.Context) (string, string, error) {
 	}
 
 	var rel releaseResponse
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&rel); err != nil {
 		return "", "", fmt.Errorf("failed to decode release API response: %w", err)
 	}
 
@@ -145,7 +167,7 @@ func (u *Upgrader) resolveTagCommit(ctx context.Context, tag string) (string, er
 	}
 
 	var cr commitResponse
-	if err := json.NewDecoder(resp.Body).Decode(&cr); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&cr); err != nil {
 		return "", fmt.Errorf("failed to decode commit API response: %w", err)
 	}
 
@@ -163,7 +185,7 @@ func (u *Upgrader) resolveTagCommit(ctx context.Context, tag string) (string, er
 // The goos and goarch parameters are runtime.GOOS and runtime.GOARCH from the
 // caller — they specify which platform's binary to download.
 func (u *Upgrader) DownloadRelease(ctx context.Context, version, goos, goarch string) (binaryPath string, cleanup func(), err error) {
-	tmpDir := filepath.Join(u.cfg.App.BasePath, "tmp")
+	tmpDir := u.cfg.ScanTempDir()
 	if mkdirErr := os.MkdirAll(tmpDir, 0o700); mkdirErr != nil {
 		return "", nil, fmt.Errorf("failed to create tmp directory: %w", mkdirErr)
 	}
@@ -190,22 +212,17 @@ func (u *Upgrader) DownloadRelease(ctx context.Context, version, goos, goarch st
 		return "", nil, fmt.Errorf("failed to create download request: %w", err)
 	}
 
-	resp, err := u.dlClient.Do(req)
+	err = util.Download(u.dlClient, req, tmpFile, maxReleaseSize)
+	if err == nil {
+		err = tmpFile.Sync()
+	}
+
+	if closeErr := tmpFile.Close(); err == nil {
+		err = closeErr
+	}
+
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to download release from %s: %w", downloadURL, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", nil, fmt.Errorf("download returned status %d for %s", resp.StatusCode, downloadURL)
-	}
-
-	if _, err := io.Copy(tmpFile, resp.Body); err != nil {
-		return "", nil, fmt.Errorf("failed to save download to %s: %w", tmpPath, err)
-	}
-
-	if err := tmpFile.Close(); err != nil {
-		return "", nil, fmt.Errorf("failed to finish writing %s: %w", tmpPath, err)
 	}
 
 	checksumURL := buildDownloadURL(u.owner, u.repo, version, "checksums.txt")
@@ -306,8 +323,18 @@ func extractBinaryFromZip(archivePath, destDir string) (string, error) {
 			return "", fmt.Errorf("failed to create binary file %s: %w", binPath, err)
 		}
 
-		_, copyErr := io.Copy(out, io.LimitReader(rc, maxBinarySize))
+		// One byte past the limit tells a binary that is too big from one that
+		// fits; cutting it silently would install a truncated executable.
+		n, copyErr := io.Copy(out, io.LimitReader(rc, maxBinarySize+1))
 		rc.Close()
+
+		if copyErr == nil && n > maxBinarySize {
+			copyErr = fmt.Errorf("binary is larger than %d bytes", maxBinarySize)
+		}
+
+		if copyErr == nil {
+			copyErr = out.Sync()
+		}
 
 		if closeErr := out.Close(); copyErr == nil {
 			copyErr = closeErr

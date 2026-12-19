@@ -24,11 +24,20 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return fmt.Errorf("failed to create destination %s: %w", dst, err)
 	}
-	defer dstFile.Close()
 
-	if _, err := io.Copy(dstFile, srcFile); err != nil {
+	_, err = io.Copy(dstFile, srcFile)
+	if err == nil {
+		err = dstFile.Sync()
+	}
+
+	// A failed close can mean the last bytes never reached the disk.
+	if closeErr := dstFile.Close(); err == nil {
+		err = closeErr
+	}
+
+	if err != nil {
 		return fmt.Errorf("failed to copy %s to %s: %w", src, dst, err)
 	}
 
-	return dstFile.Sync()
+	return nil
 }

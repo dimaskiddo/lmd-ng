@@ -53,12 +53,7 @@ var (
 // directory, so the file system monitor ignores quarantine's own writes.
 // Matching by location, not by name, keeps attacker-named files scannable.
 func IsQuarantineArtifact(path, quarantineDir string) bool {
-	if quarantineDir == "" {
-		return false
-	}
-
-	dir := filepath.Clean(quarantineDir) + string(filepath.Separator)
-	return strings.HasPrefix(filepath.Clean(path), dir)
+	return quarantineDir != "" && util.HasPathPrefix(filepath.Clean(path), filepath.Clean(quarantineDir))
 }
 
 // Metadata stores information about a quarantined file, including the POSIX
@@ -183,14 +178,28 @@ func (qm *QuarantineManager) Quarantine(ctx context.Context, filePath string, de
 		return "", err
 	}
 
-	resolved, err := util.ResolveSymlink(filePath, 0)
+	abs, err := filepath.Abs(filePath)
 	if err != nil {
 		return "", fmt.Errorf("failed to resolve %s before quarantine: %w", filePath, err)
 	}
 
-	// The handle, not the path, is what gets size-checked, read and compared,
-	// so a swap after this point cannot redirect the copy.
-	src, info, err := util.OpenRegular(resolved)
+	resolved, err := util.ResolveChecked(abs)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve %s before quarantine: %w", filePath, err)
+	}
+
+	// The folder is pinned and the file opened and removed through it, so a
+	// path component swapped after this point cannot redirect the copy or the
+	// removal to another file.
+	root, err := util.PinDir(filepath.Dir(resolved))
+	if err != nil {
+		return "", fmt.Errorf("failed to open the folder of %s for quarantine: %w", resolved, err)
+	}
+	defer root.Close()
+
+	base := filepath.Base(resolved)
+
+	src, info, err := util.OpenRegularIn(root, base)
 	if err != nil {
 		return "", fmt.Errorf("failed to open %s for quarantine: %w", resolved, err)
 	}
@@ -227,7 +236,7 @@ func (qm *QuarantineManager) Quarantine(ctx context.Context, filePath string, de
 		util.CutRunes(filepath.Base(originalPath), maxBaseNameLen), hex.EncodeToString(idBytes), quarantinedSuffix))
 	metadata.QuarantinePath = quarantinePath
 
-	stagedPath, err := qm.stage(src, maxSize, &metadata)
+	stagedPath, err := qm.stage(ctx, src, maxSize, &metadata)
 	if err != nil {
 		return "", err
 	}
@@ -259,7 +268,7 @@ func (qm *QuarantineManager) Quarantine(ctx context.Context, filePath string, de
 	}
 
 	// The original goes last: every earlier failure leaves it untouched.
-	if err := removeIfSame(resolved, info); err != nil {
+	if err := removeIfSame(root, base, info); err != nil {
 		rollback()
 		return "", err
 	}
@@ -279,7 +288,7 @@ func (qm *QuarantineManager) Quarantine(ctx context.Context, filePath string, de
 // stage writes src (encrypted when configured) to a fresh file inside the
 // quarantine directory and returns its path. O_EXCL creation in the 0700
 // directory means no planted symlink can be followed.
-func (qm *QuarantineManager) stage(src io.Reader, maxSize int64, metadata *Metadata) (string, error) {
+func (qm *QuarantineManager) stage(ctx context.Context, src io.Reader, maxSize int64, metadata *Metadata) (string, error) {
 	tmp, err := os.CreateTemp(qm.cfg.Path, "q-*.tmp")
 	if err != nil {
 		return "", fmt.Errorf("failed to create quarantine staging file: %w", err)
@@ -293,7 +302,7 @@ func (qm *QuarantineManager) stage(src io.Reader, maxSize int64, metadata *Metad
 	}
 
 	// One byte more than the limit tells a file that grew from one that fits.
-	limited := io.LimitReader(src, maxSize+1)
+	limited := io.LimitReader(ctxReader{ctx, src}, maxSize+1)
 
 	var (
 		n       int64
@@ -344,9 +353,11 @@ func (qm *QuarantineManager) stage(src io.Reader, maxSize int64, metadata *Metad
 	return tmpPath, nil
 }
 
-// removeIfSame deletes path only if it is still the file that was quarantined.
-func removeIfSame(path string, quarantined os.FileInfo) error {
-	current, err := os.Lstat(path)
+// removeIfSame deletes name from root only if it is still the file that was quarantined.
+func removeIfSame(root *os.Root, name string, quarantined os.FileInfo) error {
+	path := filepath.Join(root.Name(), name)
+
+	current, err := root.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -358,7 +369,7 @@ func removeIfSame(path string, quarantined os.FileInfo) error {
 		return fmt.Errorf("original %s changed during quarantine, leaving it in place", path)
 	}
 
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("failed to remove original %s after quarantine copy: %w", path, err)
 	}
 
@@ -374,11 +385,19 @@ func (qm *QuarantineManager) Restore(ctx context.Context, quarantinePath string,
 		return "", err
 	}
 
-	if err := checkRestoreTarget(metadata.OriginalPath, force); err != nil {
+	root, err := pinRestoreDir(metadata.OriginalPath)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+
+	base := filepath.Base(metadata.OriginalPath)
+
+	if err := checkTarget(root, base, force); err != nil {
 		return "", err
 	}
 
-	if err := qm.extract(quarantinePath, &metadata, metadata.OriginalPath, force); err != nil {
+	if err := qm.extract(ctx, root, base, quarantinePath, &metadata, force, false); err != nil {
 		return "", err
 	}
 
@@ -411,19 +430,27 @@ func (qm *QuarantineManager) ExportTo(ctx context.Context, quarantinePath, destP
 		return "", fmt.Errorf("failed to create destination directory for %s: %w", destPath, err)
 	}
 
-	if err := checkTarget(destPath, force); err != nil {
+	root, err := util.PinDir(filepath.Dir(destPath))
+	if err != nil {
+		return "", fmt.Errorf("failed to open destination directory for %s: %w", destPath, err)
+	}
+	defer root.Close()
+
+	base := filepath.Base(destPath)
+
+	if err := checkTarget(root, base, force); err != nil {
 		return "", err
 	}
 
-	if err := qm.extract(quarantinePath, &metadata, destPath, force); err != nil {
+	if err := qm.extract(ctx, root, base, quarantinePath, &metadata, force, true); err != nil {
 		return "", err
 	}
 
-	notePath := destPath + ".original-path.txt"
-	if err := checkTarget(notePath, true); err != nil {
-		log.Warn("Skipping original-path note", "file", notePath, "error", err)
-	} else if err := os.WriteFile(notePath, []byte(metadata.OriginalPath+"\n"), 0o600); err != nil {
-		log.Warn("Failed to write original-path note", "file", notePath, "error", err)
+	noteName := base + ".original-path.txt"
+	if err := checkTarget(root, noteName, true); err != nil {
+		log.Warn("Skipping original-path note", "file", destPath+".original-path.txt", "error", err)
+	} else if err := root.WriteFile(noteName, []byte(metadata.OriginalPath+"\n"), 0o600); err != nil {
+		log.Warn("Failed to write original-path note", "file", destPath+".original-path.txt", "error", err)
 	}
 
 	log.Info("File exported for analysis",
@@ -566,83 +593,111 @@ func (qm *QuarantineManager) Digest(quarantinePath string) (Digest, error) {
 	return Digest{SHA256: hex.EncodeToString(h.Sum(nil)), Size: size, OriginalPath: metadata.OriginalPath}, nil
 }
 
-// extract writes the plaintext of a quarantined file to dest through a temp
-// file created beside it, then renames it into place. The temp file is
-// created exclusively, so nothing planted at dest or the temp name is followed.
-func (qm *QuarantineManager) extract(quarantinePath string, metadata *Metadata, dest string, force bool) error {
+// extract writes the plaintext of a quarantined file to name inside root
+// through a temp file created beside it, then renames it into place. The temp
+// file is created exclusively, so nothing planted at name is followed. An
+// export keeps no ownership or setuid bits, so a sample cannot run as its owner.
+func (qm *QuarantineManager) extract(ctx context.Context, root *os.Root, name, quarantinePath string, metadata *Metadata, force, export bool) error {
 	plain, release, err := qm.openPlain(quarantinePath, metadata)
 	if err != nil {
 		return err
 	}
 	defer release()
 
-	tmp, err := os.CreateTemp(filepath.Dir(dest), ".lmd-restore-*.tmp")
+	tmp, tmpName, err := createTempIn(root)
 	if err != nil {
-		return fmt.Errorf("failed to create temp file beside %s: %w", dest, err)
+		return fmt.Errorf("failed to create temp file beside %s: %w", filepath.Join(root.Name(), name), err)
 	}
 
-	tmpPath := tmp.Name()
 	fail := func(err error) error {
 		tmp.Close()
-		os.Remove(tmpPath)
+		root.Remove(tmpName)
 		return err
 	}
 
-	if _, err := io.Copy(tmp, plain); err != nil {
+	if _, err := io.Copy(tmp, ctxReader{ctx, plain}); err != nil {
 		return fail(fmt.Errorf("failed to restore the data: %w", err))
 	}
 
-	applyFileAttrs(tmp, metadata)
+	if !export {
+		applyFileAttrs(tmp, metadata)
+	} else if err := tmp.Chmod(0o600); err != nil {
+		return fail(fmt.Errorf("failed to set permissions on the exported file: %w", err))
+	}
 
 	if err := tmp.Sync(); err != nil {
 		return fail(fmt.Errorf("failed to sync restored data: %w", err))
 	}
 
 	if err := tmp.Close(); err != nil {
-		os.Remove(tmpPath)
+		root.Remove(tmpName)
 		return fmt.Errorf("failed to close restored file: %w", err)
 	}
 
-	// Check-then-rename is racy only against a local attacker who can already
-	// write in dest's directory; os.Link would be no-clobber but not portable.
-	if err := checkTarget(dest, force); err != nil {
-		os.Remove(tmpPath)
+	if err := checkTarget(root, name, force); err != nil {
+		root.Remove(tmpName)
 		return err
 	}
 
-	if err := os.Rename(tmpPath, dest); err != nil {
-		os.Remove(tmpPath)
-		return fmt.Errorf("failed to move restored file to %s: %w", dest, err)
+	if err := root.Rename(tmpName, name); err != nil {
+		root.Remove(tmpName)
+		return fmt.Errorf("failed to move restored file to %s: %w", filepath.Join(root.Name(), name), err)
 	}
 
 	return nil
 }
 
-// checkRestoreTarget validates the original path of a restore: its parent must
-// not have become a symlink since the file was quarantined (the stored path is
-// symlink-free), and the target itself must be safe to replace.
-func checkRestoreTarget(dest string, force bool) error {
+// createTempIn creates an exclusive temp file inside root.
+func createTempIn(root *os.Root) (*os.File, string, error) {
+	for range 100 {
+		var b [8]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return nil, "", err
+		}
+
+		name := ".lmd-restore-" + hex.EncodeToString(b[:]) + ".tmp"
+
+		f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+
+		return f, name, err
+	}
+
+	return nil, "", errors.New("no free temp file name")
+}
+
+// pinRestoreDir creates the original folder if it is gone and pins it. The
+// stored path has no symlinks, so a folder that now resolves elsewhere has
+// been swapped since the file was quarantined.
+func pinRestoreDir(dest string) (*os.Root, error) {
 	parent := filepath.Dir(dest)
 
 	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return fmt.Errorf("failed to recreate parent directory for %s: %w", dest, err)
+		return nil, fmt.Errorf("failed to recreate parent directory for %s: %w", dest, err)
 	}
 
-	real, err := filepath.EvalSymlinks(parent)
+	root, err := util.PinDir(parent)
 	if err != nil {
-		return fmt.Errorf("failed to resolve parent directory of %s: %w", dest, err)
+		return nil, fmt.Errorf("failed to open parent directory of %s: %w", dest, err)
 	}
 
-	if !samePath(real, filepath.Clean(parent)) {
-		return fmt.Errorf("%w: %s resolves to %s", ErrUnsafeTarget, parent, real)
+	if !samePath(root.Name(), filepath.Clean(parent)) {
+		real := root.Name()
+		root.Close()
+
+		return nil, fmt.Errorf("%w: %s resolves to %s", ErrUnsafeTarget, parent, real)
 	}
 
-	return checkTarget(dest, force)
+	return root, nil
 }
 
-// checkTarget rejects symlinks and directories at dest, and existing files unless force.
-func checkTarget(dest string, force bool) error {
-	info, err := os.Lstat(dest)
+// checkTarget rejects symlinks and directories at name, and existing files unless force.
+func checkTarget(root *os.Root, name string, force bool) error {
+	dest := filepath.Join(root.Name(), name)
+
+	info, err := root.Lstat(name)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return nil
@@ -661,6 +716,20 @@ func checkTarget(dest string, force bool) error {
 	}
 
 	return nil
+}
+
+// ctxReader stops a long copy when the caller gives up.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	return c.r.Read(p)
 }
 
 func samePath(a, b string) bool {

@@ -301,6 +301,13 @@ func (db *ClamAVSignatureDB) loadCVD(filePath string) error {
 
 	// The rest of the file is a tar.gz archive; some CLD files hold a plain tar.
 	if err := db.extractAndLoadTarGz(file, filePath); err != nil {
+		// Only a file that does not start like gzip can be a plain tar. A gzip
+		// stream that broke half way has already added signatures; running a
+		// second parser over it would add them again.
+		if !errors.Is(err, gzip.ErrHeader) {
+			return fmt.Errorf("failed to extract CVD/CLD file %s: %w", filePath, err)
+		}
+
 		if _, seekErr := file.Seek(cvdHeaderSize, io.SeekStart); seekErr != nil {
 			return fmt.Errorf("failed to seek in CVD file %s: %w", filePath, seekErr)
 		}
@@ -413,17 +420,9 @@ func parseCVDHeader(headerStr string) (*CVDHeader, error) {
 		Builder:   parts[7],
 	}
 
-	if v, err := strconv.Atoi(strings.TrimSpace(parts[2])); err == nil {
-		header.Version = v
-	}
-
-	if v, err := strconv.Atoi(strings.TrimSpace(parts[3])); err == nil {
-		header.NumSigs = v
-	}
-
-	if v, err := strconv.Atoi(strings.TrimSpace(parts[4])); err == nil {
-		header.FLevel = v
-	}
+	header.Version = atoiOr(parts[2], 0)
+	header.NumSigs = atoiOr(parts[3], 0)
+	header.FLevel = atoiOr(parts[4], 0)
 
 	if len(parts) > 8 {
 		if v, err := strconv.ParseInt(strings.TrimSpace(parts[8]), 10, 64); err == nil {

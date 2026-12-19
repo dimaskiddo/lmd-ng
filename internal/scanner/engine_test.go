@@ -30,8 +30,6 @@ func newEngineFixture(t *testing.T, files map[string]string) *engineFixture {
 	cfg := &config.Config{}
 	cfg.App.SignaturesDir = dir
 	cfg.App.ClamAVDir = filepath.Join(dir, "clamav")
-	cfg.Scanner.ClamAVDBPath = cfg.App.ClamAVDir
-	cfg.Scanner.HashAllowlistPaths = []string{"/usr/bin"}
 
 	content := []byte("this is the sample malware body")
 	m := md5.Sum(content)
@@ -88,7 +86,7 @@ func TestLMDEngineDetectsMD5AndSHA256(t *testing.T) {
 	}
 }
 
-func TestLMDEngineRFXNHashAndAllowlist(t *testing.T) {
+func TestLMDEngineRFXNHash(t *testing.T) {
 	f := newEngineFixture(t, map[string]string{"rfxn/rfxn.hdb": "{MD5}:31:Rfxn.Test.Sig\n"})
 
 	res := f.scan(t, "/var/www/a.php")
@@ -96,13 +94,6 @@ func TestLMDEngineRFXNHashAndAllowlist(t *testing.T) {
 		t.Fatalf("rfxn detection: %+v", res)
 	}
 
-	if res := f.scan(t, "/usr/bin/tool"); len(res) != 0 {
-		t.Fatalf("allowlisted path must suppress RFXN match: %+v", res)
-	}
-
-	if res := f.scan(t, "/usr/binx/tool"); len(res) != 1 {
-		t.Fatalf("/usr/binx is outside the /usr/bin allowlist: %+v", res)
-	}
 }
 
 func TestLMDEngineNoMatch(t *testing.T) {
@@ -253,7 +244,7 @@ func clamavEngine(t *testing.T, files map[string]string, heuristics ...string) *
 	}
 
 	cfg := &config.Config{}
-	cfg.Scanner.ClamAVDBPath = dir
+	cfg.App.ClamAVDir = dir
 	cfg.Scanner.EnabledHeuristics = heuristics
 
 	e, err := NewClamAVSignatureEngine(cfg)

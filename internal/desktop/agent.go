@@ -67,10 +67,8 @@ func sleep(ctx context.Context, d time.Duration) bool {
 func readAlerts(ctx context.Context, conn net.Conn, show func(Alert)) {
 	defer conn.Close()
 
-	go func() {
-		<-ctx.Done()
-		conn.Close()
-	}()
+	// Not a goroutine: one per reconnect would outlive its connection.
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
 
 	r := bufio.NewReaderSize(conn, maxLine)
 

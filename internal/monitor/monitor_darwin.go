@@ -66,6 +66,11 @@ func newPlatformMonitor(m *Monitor) (monitorImpl, error) {
 // handleEvent processes a single FSEvents event. Files are only scheduled;
 // directory work goes to the directory worker.
 func (dm *darwinMonitor) handleEvent(ctx context.Context, path string, flags fsevents.EventFlags) {
+	// Dropped events leave files unscanned that no later event mentions.
+	if flags&(fsevents.MustScanSubDirs|fsevents.KernelDropped|fsevents.UserDropped) != 0 {
+		dm.parent.requestRecheck(ctx, time.Now().Add(-overflowLookback))
+	}
+
 	isCreate := flags&fsevents.ItemCreated != 0
 	isModify := flags&fsevents.ItemModified != 0
 	isRename := flags&fsevents.ItemRenamed != 0

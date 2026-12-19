@@ -86,7 +86,7 @@ func (n *DiscordNotifier) SendDetection(ctx context.Context, d Detection) error 
 		return nil
 	}
 
-	host := hostname()
+	host := Hostname()
 
 	fields := []DiscordField{{Name: "Time", Value: timestamp()}}
 	for _, f := range d.Fields() {

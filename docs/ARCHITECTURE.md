@@ -183,7 +183,7 @@ Policy around the engines, built once from config and shared by DBS and the loca
 1. **Allowlist:** a file whose SHA-256 and size are allowed returns clean (this also applies to files inside archives). Allowed signature names are never reported.
 2. **Hash pass:** every engine's `Scan()`. Digests are computed once for all engines and only for the algorithms some loaded store can match.
 3. **Archive pass** (`archive/`): if the file is an archive (recognised by magic bytes), each file inside is scanned with the same hash and heuristic passes. A hash match returns at once; a pattern match is kept while the walk continues, and returned only if nothing stronger turns up. The result names the archive; the inner path travels in `DetectionID` as `archive:<path> :: <id>`. An archive up to 1 MiB also gets the pattern pass on its own bytes (a script with a small archive glued on must not hide); bigger archives are only opened, since their packed bytes would cost CPU for nothing. An allowlisted file skips every pass.
-4. **Heuristic pass:** `ScanHeuristics()`, skipped for paths in `heuristic_exclude_paths` (Wine/Proton/Steam prefixes anchored to home directories, so an upload folder named `.wine` cannot hide a web shell), ignoring `ignore_signatures` (`PUA.*` by default), and dropping a match on a file that still equals its dpkg, rpm or pacman package record.
+4. **Heuristic pass:** `ScanHeuristics()`, for paths in `heuristic_exclude_paths` (Wine/Proton/Steam prefixes anchored to home directories, so an upload folder named `.wine` cannot hide a web shell) the HEX and NDB patterns are skipped, while YARA and web-shell scoring still run on scripts (by extension, `#!` or `<?php` in the first bytes), ignoring `ignore_signatures` (`PUA.*` by default), and dropping a match on a file that still equals its dpkg, rpm or pacman package record.
 
 Tiers: `MD5`, `SHA256`, `*-MD5/SHA1/SHA256`, `*-MDB` are **hash** tier (exact); `HEX` and `*-NDB` are **heuristic** tier. `scanner.Respond` quarantines on hash tier, and on heuristic tier only when `heuristic_action: quarantine`.
 
@@ -251,7 +251,7 @@ Filter pipeline applied per file:
 3. Min/max file size check (max is the larger of `max_filesize` and `archive.max_archive_size`; the exact test happens once the file is open)
 4. Owner filters (Unix: UID/GID via `syscall.Stat_t`; Windows: no-op)
 5. Scan-ignore file patterns: glob match against `filepath.Base(path)` using `scan_ignore_file_patterns` config. Extension shorthand (`.log` → `*.log`) auto-normalized. Default list covers unopenable archives (arj, cab, iso), VM/disk images, logs, cache/temp, editor/system artifacts, LMD-NG internal artifacts, and office temp lock files. While archive scanning is on, zip/tar/gz/bz2/xz/7z/rar patterns are ignored here, because archives are recognised by content.
-6. Skip orphan inodes and system temp artifacts (Nlink==0 or `#*` in `/tmp`, `/var/tmp`)
+6. Skip orphan inodes (Nlink==0); a `#*` name in `/tmp` is scanned like any other, since malware can pick any name
 7. Skip editor/tool lock files — `.#*` Emacs autosave and GnuPG agent lock files (silent)
 8. Exclude regex check (if set)
 9. Include regex check (if set)
@@ -303,6 +303,8 @@ Two modes are supported by `quarantine restore <id|path>`:
 
 The original path is stored with its directory symlink-resolved, so a later restore can tell a changed parent from the one that was quarantined.
 
+**Path safety.** The daemon runs as root and the file names come from users, so a user could swap a folder for a symlink between the scan and the quarantine and make root act on another file. Quarantine, restore and export therefore resolve the path with `util.ResolveChecked`, which refuses a symlink owned by a non-root user that points at something that user does not own, then pin the folder with `os.Root` (`util.PinDir`, re-checked after opening) and open, rename and remove only through that handle. A swap after the pin cannot redirect anything. Exported samples are written 0600 with no ownership or setuid bits.
+
 ### Short-ID Lookup
 
 Minimum 4 characters. Scans `*.quarantined` files, extracts hex ID after last `.` in basename. Returns unique match or errors on ambiguity.
@@ -315,12 +317,12 @@ Minimum 4 characters. Scans `*.quarantined` files, extracts hex ID after last `.
 
 | Section | Purpose |
 |---|---|
-| `app` | Base paths: signatures, clamav, quarantine, logs |
+| `app` | `base_path` and the folders for signatures, clamav, quarantine and logs. Each folder has this one setting and is relative to `base_path` unless absolute, so setting `base_path` alone moves them all |
 | `logging` | Level, output mode, file path, lumberjack rotation |
 | `server` | Network (unix/tcp), socket path/address, backlog, connection pool, stream buffer limit, TLS |
 | `quarantine` | Enabled, path, encryption toggle + key, `max_file_size` (default `100M`, keep it at or above `scanner.archive.max_archive_size`) |
 | `monitor` | Watch paths, exclude dirs (auto-appended: sigs, clamav, quarantine, logs), `settle_time`, `max_wait`, `max_pending`, `workers`, `burst_detection` |
-| `scanner` | Signature path, ClamAV toggle + DB path + hex depth, file size/depth filters, max symlink depth, hex depth, CPU/concurrency limits (0 = automatic), `max_load`, `cache_size`, owner/regex filters, hash allowlist, scan-ignore patterns, enabled heuristics, `heuristic_action`, `heuristic_exclude_paths`, `ignore_signatures`, `trust_system_packages`, `archive` |
+| `scanner` | ClamAV toggle + hex depth, file size/depth filters, max symlink depth, hex depth, CPU/concurrency limits (0 = automatic), `max_load`, `cache_size`, owner/regex filters, hash allowlist, scan-ignore patterns, enabled heuristics, `heuristic_action`, `heuristic_exclude_paths`, `ignore_signatures`, `trust_system_packages`, `archive` |
 | `scheduler` | Update interval (cron), scan interval (cron) |
 | `updater` | Auto-update, LMD URLs + checksum, ClamAV mirror/databases, binary auto-upgrade, release API |
 | `notification` | Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook) |

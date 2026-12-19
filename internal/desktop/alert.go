@@ -5,7 +5,6 @@
 package desktop
 
 import (
-	"os"
 	"strings"
 
 	"github.com/dimaskiddo/lmd-ng/internal/notifier"
@@ -29,14 +28,9 @@ type Alert struct {
 
 // FromDetection renders a detection with the same wording the other channels use.
 func FromDetection(d notifier.Detection) Alert {
-	host, err := os.Hostname()
-	if err != nil {
-		host = "this computer"
-	}
-
 	var b strings.Builder
 
-	b.WriteString(d.Summary(host))
+	b.WriteString(d.Summary(notifier.Hostname()))
 
 	for _, f := range d.Fields() {
 		b.WriteString("\n" + f.Label + ": " + f.Value)
@@ -49,6 +43,6 @@ func FromDetection(d notifier.Detection) Alert {
 	return Alert{
 		Title:  d.Title(),
 		Body:   util.CutRunes(b.String(), maxBody),
-		Urgent: d.Burst == "" && !d.Test && d.Count <= 1 && !d.Quarantined && !d.Heuristic,
+		Urgent: d.Burst == "" && !d.Test && d.Count == 0 && !d.Quarantined && !d.Heuristic,
 	}
 }

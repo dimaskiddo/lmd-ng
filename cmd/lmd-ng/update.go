@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -15,9 +17,9 @@ func updateCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "update",
 		Short: "LMD-NG Signature Update",
-		Run: func(cmd *cobra.Command, args []string) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
 
 			cfg := cfgMgr.GetConfig()
 
@@ -25,12 +27,12 @@ func updateCmd() *cobra.Command {
 			changed, err := updaterSvc.Update(ctx)
 			if err != nil {
 				log.Error("Signatures update failed", "error", err)
-				os.Exit(1)
+				return errReported
 			}
 
 			if !changed {
 				log.Info("Signatures are already up to date.")
-				return
+				return nil
 			}
 
 			log.Info("Signatures updated successfully.")
@@ -39,13 +41,17 @@ func updateCmd() *cobra.Command {
 			client, err := dbs.NewClient(cfg)
 			if err != nil {
 				log.Warn("Could not create DBS client for reload", "error", err)
-			} else {
-				if err := client.SendReload(ctx); err != nil {
-					log.Warn("Could not notify DBS to reload engines (DBS may not be running)", "error", err)
-				} else {
-					log.Info("DBS server notified to reload engines")
-				}
+				return nil
 			}
+			defer client.Close()
+
+			if err := client.SendReload(ctx); err != nil {
+				log.Warn("Could not notify DBS to reload engines (DBS may not be running)", "error", err)
+			} else {
+				log.Info("DBS server notified to reload engines")
+			}
+
+			return nil
 		},
 	}
 }

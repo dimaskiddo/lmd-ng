@@ -2,6 +2,7 @@ package rtp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -108,6 +109,11 @@ func (r *RTP) scanAndAct(ctx context.Context, filePath string) ([]*scanner.ScanR
 
 	var results []*scanner.ScanResult
 	filterErr := r.walker.ApplyFilters(ctx, filePath, info, func(path string, info os.FileInfo) error {
+		if path != filePath && !r.monitor.InScope(path) {
+			log.Debug("Symlink target is outside the monitored folders, skipping", "link", filePath, "target", path)
+			return nil
+		}
+
 		res, scanErr := r.dbsClient.ScanFile(ctx, path)
 		results = res
 		return scanErr
@@ -115,6 +121,13 @@ func (r *RTP) scanAndAct(ctx context.Context, filePath string) ([]*scanner.ScanR
 
 	if filterErr != nil {
 		log.Warn("Failed to scan file via DBS (skipping)", "filepath", filePath, "error", filterErr)
+
+		// The event is spent, so without this the file stays unscanned until it
+		// changes again.
+		if errors.Is(filterErr, dbs.ErrServerUnavailable) {
+			r.monitor.Recheck(ctx, info.ModTime())
+		}
+
 		return nil, false
 	}
 

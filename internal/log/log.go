@@ -31,7 +31,40 @@ var (
 	// mu guards rotator, which is replaced on re-init (config reload).
 	mu      sync.Mutex
 	rotator *lumberjack.Logger
+
+	out = &sink{w: os.Stdout}
 )
+
+// sink is the one writer every logger writes to. A re-init (config reload)
+// points it somewhere else under its own lock, so a goroutine that still holds
+// an older logger can never write to a file that was just closed.
+type sink struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *sink) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.w.Write(p)
+}
+
+func (s *sink) set(w io.Writer) {
+	s.mu.Lock()
+	s.w = w
+	s.mu.Unlock()
+}
+
+// bestEffort never fails. A Windows service has no console, so writing to it
+// fails, and a multi-writer stops at the first failure.
+type bestEffort struct{ w io.Writer }
+
+func (b bestEffort) Write(p []byte) (int, error) {
+	b.w.Write(p)
+
+	return len(p), nil
+}
 
 func init() {
 	logger.Store(slog.Default())
@@ -67,7 +100,7 @@ func InitLoggerWithPath(logFilePath string, cfg *Config) {
 			MaxAge:     cfg.MaxAge,
 			Compress:   cfg.Compress,
 		}
-		logWriter = io.MultiWriter(console, newRotator)
+		logWriter = io.MultiWriter(newRotator, bestEffort{console})
 	}
 
 	level := slog.LevelInfo
@@ -75,11 +108,14 @@ func InitLoggerWithPath(logFilePath string, cfg *Config) {
 		level = slog.LevelInfo
 	}
 
-	l := slog.New(slog.NewTextHandler(logWriter, &slog.HandlerOptions{Level: level}))
+	out.set(logWriter)
+
+	l := slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: level}))
 	logger.Store(l)
 	slog.SetDefault(l)
 
-	// Close the previous file handle so repeated re-init does not leak one per reload.
+	// Close the previous file handle so repeated re-init does not leak one per
+	// reload; nothing writes to it any more, because out was repointed above.
 	mu.Lock()
 	old := rotator
 	rotator = newRotator

@@ -3,7 +3,7 @@
 # Copy this file to `config.yaml` to customize your settings.
 
 app:
-  base_path: "."
+  base_path: "."                      # Folders below are relative to this one; set it alone to move them all
   signatures_dir: "./sigs"
   clamav_dir: "./clamav"
   quarantine_dir: "./quarantine"
@@ -41,7 +41,6 @@ server:
 
 quarantine:
   enabled: true
-  path: "./quarantine"
   enable_encryption: true
   encryption_key: "CHANGE-THIS-TO-YOUR-SECRET-KEY"
   # Max file size to quarantine. Larger files are refused (ErrFileTooLarge) and
@@ -97,13 +96,11 @@ monitor:
   workers: 0                          # Concurrent real-time scans. 0 = follow scanner.concurrency_limit
 
 scanner:
-  signature_path: "./sigs"
   clamav_enabled: false
-  clamav_db_path: "./clamav"
   clamav_hex_depth: 65536
   ignore_signatures:                  # Signature names (globs) that are never reported. ClamAV does not alert on PUA by default either
     - "PUA.*"
-  heuristic_exclude_paths:            # Only hash signatures run here; HEX/NDB pattern signatures are skipped. Anchored to home
+  heuristic_exclude_paths:            # HEX/NDB patterns are skipped here; YARA and web-shell scoring still check scripts. Anchored to home
                                       # directories on purpose: a pattern like "**/.wine/**" would let an upload dir named ".wine" hide web shells
     - "/home/*/.wine/**"
     - "/home/*/.local/share/wineprefixes/**"
@@ -156,12 +153,10 @@ scanner:
   ignore_groups: []
   include_regex: ""
   exclude_regex: ""
-  hash_allowlist_paths: []            # Suppress hash detections under these directories (matched on path boundaries: /usr/bin does not cover /usr/binx)
+  hash_allowlist_paths: []            # Suppress hash detections of every engine under these directories (matched on path boundaries: /usr/bin does not cover /usr/binx)
   scan_ignore_file_patterns:          # Glob patterns for filename exclusion (empty = defaults below)
     # Extension shorthand: ".log" auto-expands to "*.log"
     # --- Archives LMD-NG cannot open ---
-    # zip, tar, gz, bz2, xz, 7z and rar are scanned by content while scanner.archive.enabled is true,
-    # even if their extension is listed here.
     - ".arj"
     - ".cab"
     - ".iso"
@@ -208,6 +203,13 @@ updater:
     - "main.cvd"
 
 notification:
+  # Desktop popups. The daemon only offers alerts on a local socket; each user who wants
+  # popups runs `lmd-ng desktop enable` once (it starts at login) or `lmd-ng desktop`.
+  desktop:
+    enabled: false
+    socket_path: "./lmd-ng-alerts.sock"  # Windows: \\.\pipe\lmd-ng-alerts
+    users: []                            # Accounts allowed to receive alerts besides root, e.g. ["alice"]
+
   email:
     enabled: false
     smtp_host: "smtp.example.com"
@@ -234,10 +236,3 @@ notification:
     enabled: false
     # Create via api.slack.com > Apps > Incoming Webhooks. Treat URL as secret.
     webhook_url: "YOUR_SLACK_WEBHOOK_URL"
-
-  # Desktop popups. The daemon only offers alerts on a local socket; each user who wants
-  # popups runs `lmd-ng desktop enable` once (it starts at login) or `lmd-ng desktop`.
-  desktop:
-    enabled: false
-    socket_path: "./lmd-ng-alerts.sock"  # Windows: \\.\pipe\lmd-ng-alerts
-    users: []                           # Accounts allowed to receive alerts besides root, e.g. ["alice"]

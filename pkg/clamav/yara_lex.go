@@ -2,6 +2,7 @@ package clamav
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -34,6 +35,11 @@ type ylexer struct {
 	src    string
 	pos    int
 	peeked *ytok
+
+	// lineAt is called once per syntax error, in increasing order, so it counts
+	// from the last answer instead of from the start of a file a hostile
+	// source can make full of errors.
+	linePos, lineNum int
 }
 
 var ruleStart = regexp.MustCompile(`(?m)^[ \t]*(?:(?:private|global)[ \t]+)*rule[ \t]+[A-Za-z_]`)
@@ -45,7 +51,19 @@ func isIdentStart(c byte) bool {
 func isIdentChar(c byte) bool { return isIdentStart(c) || c >= '0' && c <= '9' }
 
 func (l *ylexer) lineAt(pos int) int {
-	return 1 + strings.Count(l.src[:min(pos, len(l.src))], "\n")
+	pos = min(pos, len(l.src))
+	if pos < l.linePos {
+		l.linePos, l.lineNum = 0, 1
+	}
+
+	if l.lineNum == 0 {
+		l.lineNum = 1
+	}
+
+	l.lineNum += strings.Count(l.src[l.linePos:pos], "\n")
+	l.linePos = pos
+
+	return l.lineNum
 }
 
 func (l *ylexer) skipSpace() {
@@ -140,9 +158,11 @@ func (l *ylexer) lex() ytok {
 		end = min(end, len(l.src))
 		l.pos = end
 
-		if end < len(l.src) && l.src[end] == '"' {
-			l.pos++
+		if end >= len(l.src) || l.src[end] != '"' {
+			return ytok{kind: ytPunct, text: "unterminated string", pos: start}
 		}
+
+		l.pos++
 
 		return ytok{kind: ytStr, text: l.src[start+1 : end], pos: start}
 	}
@@ -175,21 +195,24 @@ func (l *ylexer) number() ytok {
 	}
 
 	n, err := strconv.ParseInt(l.src[digits:l.pos], base, 64)
-	if err != nil {
-		n = -1
-	}
+
+	var shift uint
 
 	switch {
 	case strings.HasPrefix(l.src[l.pos:], "KB"):
-		n *= 1 << 10
+		shift = 10
 		l.pos += 2
 
 	case strings.HasPrefix(l.src[l.pos:], "MB"):
-		n *= 1 << 20
+		shift = 20
 		l.pos += 2
 	}
 
-	return ytok{kind: ytNum, num: n, text: l.src[start:l.pos], pos: start}
+	if err != nil || n > math.MaxInt64>>shift {
+		return ytok{kind: ytPunct, text: "number out of range", pos: start}
+	}
+
+	return ytok{kind: ytNum, num: n << shift, text: l.src[start:l.pos], pos: start}
 }
 
 // rawValue reads the value after "=" in the strings section: a quoted string,

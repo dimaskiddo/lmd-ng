@@ -205,3 +205,11 @@ func TestLoadRefusesWorldWritableFileWhenRoot(t *testing.T) {
 		t.Fatalf("err = %v, want ErrUntrusted", err)
 	}
 }
+
+func TestHandEditedUppercaseHashStillMatches(t *testing.T) {
+	d := &Data{Files: []FileEntry{{ID: "x", SHA256: "ABCDEF0123", Size: 7}}}
+
+	if !d.Matcher().HasFile("abcdef0123", 7) {
+		t.Fatal("an uppercase hash in allowlist.json never matched the lowercase digest")
+	}
+}

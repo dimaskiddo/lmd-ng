@@ -30,8 +30,12 @@ func (e *markerEngine) Scan(_ context.Context, r io.ReadSeeker, _ string) ([]*Sc
 	return nil, nil
 }
 
-func (e *markerEngine) ScanHeuristics(_ context.Context, r io.ReadSeeker, _ string) ([]*ScanResult, error) {
+func (e *markerEngine) ScanHeuristics(ctx context.Context, r io.ReadSeeker, _ string) ([]*ScanResult, error) {
 	e.heuristicRuns++
+
+	if InTrustedZone(ctx) {
+		return nil, nil
+	}
 
 	data, _ := io.ReadAll(r)
 	if bytes.Contains(data, []byte("PATTERN")) {

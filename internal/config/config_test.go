@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/dimaskiddo/lmd-ng/internal/util"
@@ -35,7 +36,7 @@ func writeConfig(t *testing.T, dir, body string) string {
 
 func TestNewConfigManagerResolvesRelativePathsAgainstBasePath(t *testing.T) {
 	dir := t.TempDir()
-	path := writeConfig(t, dir, "app:\n  base_path: "+dir+"\nquarantine:\n  path: q\nscanner:\n  concurrency_limit: 8\n")
+	path := writeConfig(t, dir, "app:\n  base_path: "+dir+"\n  quarantine_dir: q\nscanner:\n  concurrency_limit: 8\n")
 
 	m, err := NewConfigManager(path)
 	if err != nil {
@@ -348,17 +349,13 @@ func TestReloadRejectsABadSizeAndKeepsTheRunningConfig(t *testing.T) {
 	}
 }
 
-func TestBlankClamAVPathAndDatabaseListGetTheirDefaults(t *testing.T) {
-	m, err := NewConfigManager(writeConfig(t, t.TempDir(), "scanner:\n  clamav_db_path: \"\"\nupdater:\n  clamav_databases: []\n"))
+func TestBlankDatabaseListGetsItsDefault(t *testing.T) {
+	m, err := NewConfigManager(writeConfig(t, t.TempDir(), "updater:\n  clamav_databases: []\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	cfg := m.GetConfig()
-
-	if cfg.Scanner.ClamAVDBPath == "" || cfg.Scanner.ClamAVDBPath != cfg.App.ClamAVDir {
-		t.Errorf("clamav_db_path = %q, want the clamav directory %q", cfg.Scanner.ClamAVDBPath, cfg.App.ClamAVDir)
-	}
 
 	if !slices.Equal(cfg.Updater.ClamAVDatabases, []string{"daily.cvd", "main.cvd"}) {
 		t.Errorf("databases = %v", cfg.Updater.ClamAVDatabases)
@@ -379,5 +376,56 @@ func TestAutoValuesDoNotShrinkOnReload(t *testing.T) {
 
 	if b.CPULimit != first {
 		t.Errorf("cpu_limit became %d after a reload, was %d", b.CPULimit, first)
+	}
+}
+
+func TestBasePathAloneMovesEveryFolder(t *testing.T) {
+	dir := t.TempDir()
+
+	m, err := NewConfigManager(writeConfig(t, dir, "app:\n  base_path: "+dir+"/base\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, base := m.GetConfig(), filepath.Join(dir, "base")
+
+	for name, got := range map[string]string{
+		"signatures": cfg.App.SignaturesDir, "clamav": cfg.App.ClamAVDir, "quarantine": cfg.App.QuarantineDir,
+		"logs": cfg.App.LogsDir, "log file": cfg.Logging.FilePath, "socket": cfg.Server.SocketPath, "certs": cfg.Server.TLS.CertsDir,
+	} {
+		if !strings.HasPrefix(got, base+string(filepath.Separator)) {
+			t.Errorf("%s = %q, want it under base_path %q", name, got, base)
+		}
+	}
+
+	if cfg.Quarantine.Path != cfg.App.QuarantineDir {
+		t.Errorf("quarantine path %q differs from app.quarantine_dir %q", cfg.Quarantine.Path, cfg.App.QuarantineDir)
+	}
+}
+
+func TestRemovedDuplicateFolderKeysAreIgnored(t *testing.T) {
+	dir := t.TempDir()
+
+	m, err := NewConfigManager(writeConfig(t, dir, "app:\n  base_path: "+dir+"\nquarantine:\n  path: /elsewhere\nscanner:\n  signature_path: /elsewhere\n  clamav_db_path: /elsewhere\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := m.GetConfig()
+	if cfg.Quarantine.Path != filepath.Join(dir, "quarantine") || cfg.App.SignaturesDir != filepath.Join(dir, "sigs") || cfg.App.ClamAVDir != filepath.Join(dir, "clamav") {
+		t.Errorf("a removed key still moved a folder: %q %q %q", cfg.Quarantine.Path, cfg.App.SignaturesDir, cfg.App.ClamAVDir)
+	}
+}
+
+func TestInvalidDownloadAndLogSettingsAreRefused(t *testing.T) {
+	for name, body := range map[string]string{
+		"http pack":     "updater:\n  signature_pack_url: http://cdn.example/sigs.tgz\n",
+		"http mirror":   "updater:\n  clamav_mirror_url: http://mirror.example\n",
+		"database path": "updater:\n  clamav_databases: [\"../etc/passwd\"]\n",
+		"unknown level": "logging:\n  level: verbose\n",
+	} {
+		if _, err := NewConfigManager(writeConfig(t, t.TempDir(), body)); err == nil {
+			t.Errorf("%s: the config was accepted", name)
+		}
 	}
 }

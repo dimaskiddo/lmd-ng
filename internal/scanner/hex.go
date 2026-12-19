@@ -12,6 +12,7 @@ import (
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
+	"github.com/dimaskiddo/lmd-ng/pkg/clamav"
 )
 
 // hexSegment is a run of literal bytes at a fixed offset inside a wildcard
@@ -35,10 +36,14 @@ type hexSignatureEntry struct {
 // hexScanner is responsible for loading and checking hex signatures.
 type hexScanner struct {
 	signatures []hexSignatureEntry
+
+	// index rules out most signatures for a buffer in one pass. It is built
+	// once loading is done; nil (a scanner assembled by hand) runs them all.
+	index *clamav.AtomIndex
 }
 
 // newHexScanner creates and initializes a new hex scanner.
-func newHexScanner(cfg *config.Config) (*hexScanner, error) {
+func newHexScanner(cfg *config.Config) *hexScanner {
 	s := &hexScanner{
 		signatures: make([]hexSignatureEntry, 0, 50000),
 	}
@@ -60,14 +65,32 @@ func newHexScanner(cfg *config.Config) (*hexScanner, error) {
 
 	customSigPath := filepath.Join(cfg.App.SignaturesDir, "custom.hex")
 	if err := s.loadSignatures(customSigPath); err != nil {
-		if os.IsNotExist(err) {
-			log.Debug("No custom HEX signatures found", "error", err)
-		} else {
-			log.Warn("Failed to load custom HEX signatures", "error", err)
+		log.Warn("Failed to load custom HEX signatures", "error", err)
+	}
+
+	s.buildIndex()
+
+	return s
+}
+
+// buildIndex files every signature under the literal runs it must contain.
+func (s *hexScanner) buildIndex() {
+	runs := make([][][]byte, len(s.signatures))
+
+	for i := range s.signatures {
+		sig := &s.signatures[i]
+
+		if sig.fixed {
+			runs[i] = [][]byte{sig.pattern}
+			continue
+		}
+
+		for _, seg := range sig.segments {
+			runs[i] = append(runs[i], seg.data)
 		}
 	}
 
-	return s, nil
+	s.index = clamav.NewAtomIndex(runs)
 }
 
 // loadSignatures reads a signature file and populates the internal slice.
@@ -282,13 +305,18 @@ func (s *hexScanner) Count() int {
 // Check returns the name of the first loaded hex signature found in content.
 // Callers report one detection per file, so scanning stops at the first hit.
 func (s *hexScanner) Check(ctx context.Context, content []byte, filePath string) []string {
+	var cand clamav.Candidates
+	if s.index != nil {
+		cand = s.index.Candidates(ctx, content)
+	}
+
 	for i := range s.signatures {
-		if i%256 == 0 {
-			select {
-			case <-ctx.Done():
-				return nil
-			default:
-			}
+		if cand != nil && !cand.Has(i) {
+			continue
+		}
+
+		if i%256 == 0 && ctx.Err() != nil {
+			return nil
 		}
 
 		sig := &s.signatures[i]

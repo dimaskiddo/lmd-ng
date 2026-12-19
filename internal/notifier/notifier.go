@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
@@ -92,22 +93,33 @@ func Flush(ctx context.Context, n Notifier) {
 // SendDetection broadcasts the detection to all configured notifiers and
 // aggregates any errors into a single error.
 func (m *MultiNotifier) SendDetection(ctx context.Context, d Detection) error {
-	var errs []error
+	// In parallel: a channel that is down takes up to a minute to give up, and
+	// the scan worker that sent the alert waits for all of them.
+	errs := make([]error, len(m.notifiers))
 
-	for _, n := range m.notifiers {
-		if err := n.SendDetection(ctx, d); err != nil {
-			errs = append(errs, err)
-		}
+	var wg sync.WaitGroup
+
+	for i, n := range m.notifiers {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			errs[i] = n.SendDetection(ctx, d)
+		}()
 	}
+
+	wg.Wait()
 
 	return errors.Join(errs...)
 }
 
-func hostname() string {
+// Hostname is this machine's name for messages, or a plain phrase when it cannot be read.
+func Hostname() string {
 	name, err := os.Hostname()
 	if err != nil {
 		log.Debug("Failed to get hostname, using fallback", "error", err)
-		return "Unknown"
+		return "this computer"
 	}
 
 	return name

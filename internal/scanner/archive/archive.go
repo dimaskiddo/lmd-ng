@@ -16,10 +16,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/ulikunitz/xz"
+	"github.com/ulikunitz/xz/lzma"
 )
 
 // Kind is an archive format.
@@ -66,6 +68,40 @@ func Detect(head []byte) (Kind, bool) {
 	return 0, false
 }
 
+// zipTailSize is how far from the end a zip trailer is looked for in a file
+// that does not start like an archive: a zip appended to an image or a phar
+// stub still opens in PHP, Python and Java.
+const zipTailSize = 64<<10 + 22
+
+var tailPool = sync.Pool{New: func() any { b := make([]byte, zipTailSize); return &b }}
+
+// Identify is Detect for a whole file: a file that does not start like an
+// archive still counts as a zip when it ends with a zip trailer.
+func Identify(r io.ReaderAt, size int64) (Kind, bool) {
+	head := make([]byte, HeadSize)
+	n, _ := r.ReadAt(head, 0)
+
+	if kind, ok := Detect(head[:n]); ok {
+		return kind, true
+	}
+
+	if size < 22 {
+		return 0, false
+	}
+
+	bp := tailPool.Get().(*[]byte)
+	defer tailPool.Put(bp)
+
+	tail := (*bp)[:min(size, zipTailSize)]
+	m, _ := r.ReadAt(tail, size-int64(len(tail)))
+
+	if bytes.Contains(tail[:m], []byte("PK\x05\x06")) {
+		return KindZip, true
+	}
+
+	return 0, false
+}
+
 // Limits bound what one archive may cost.
 type Limits struct {
 	MaxDepth     int           // nested archives followed
@@ -103,6 +139,10 @@ var ErrCorrupt = errors.New("archive is damaged or unreadable")
 type limitError struct{ reason string }
 
 func (e *limitError) Error() string { return "archive limit reached: " + e.reason }
+
+// decoderDictionaryLimit bounds the memory one xz or RAR stream may make the
+// decoder allocate; nested levels and parallel workers multiply it.
+const decoderDictionaryLimit = 64 << 20
 
 // ratioFloor is the output size below which the ratio limit is not applied,
 // so a small, very compressible file is not mistaken for a bomb.
@@ -144,10 +184,7 @@ func (s *Session) Walk(ctx context.Context, r io.ReaderAt, size int64, visit Vis
 }
 
 func (s *Session) walk(ctx context.Context, r io.ReaderAt, size int64, depth int, prefix string, visit Visitor) (bool, error) {
-	head := make([]byte, HeadSize)
-	n, _ := r.ReadAt(head, 0)
-
-	kind, ok := Detect(head[:n])
+	kind, ok := Identify(r, size)
 	if !ok {
 		return false, fmt.Errorf("%w: unknown format", ErrCorrupt)
 	}
@@ -173,7 +210,7 @@ func (s *Session) walk(ctx context.Context, r io.ReaderAt, size int64, depth int
 		return s.walkCompressed(ctx, bzip2.NewReader(io.NewSectionReader(r, 0, size)), "", depth, prefix, visit)
 
 	case KindXz:
-		xr, err := xz.NewReader(io.NewSectionReader(r, 0, size))
+		xr, err := xz.ReaderConfig{DictCap: decoderDictionaryLimit}.NewReader(io.NewSectionReader(r, 0, size))
 		if err != nil {
 			return false, fmt.Errorf("%w: %v", ErrCorrupt, err)
 		}
@@ -196,7 +233,20 @@ func (s *Session) walk(ctx context.Context, r io.ReaderAt, size int64, depth int
 func (s *Session) walkCompressed(ctx context.Context, dec io.Reader, name string, depth int, prefix string, visit Visitor) (bool, error) {
 	br := bufio.NewReaderSize(s.budget(ctx, dec), HeadSize*2)
 
-	head, _ := br.Peek(HeadSize)
+	// An error before the first byte must not look like an empty file.
+	head, err := br.Peek(HeadSize)
+	if len(head) == 0 && err != nil && !errors.Is(err, io.EOF) {
+		if isLimit(err) {
+			return false, err
+		}
+
+		if le := dictionaryLimit(err); le != nil {
+			return false, le
+		}
+
+		return false, fmt.Errorf("%w: %v", ErrCorrupt, err)
+	}
+
 	if kind, ok := Detect(head); ok && kind == KindTar {
 		return s.walkTar(ctx, br, true, depth, prefix, visit)
 	}
@@ -205,7 +255,7 @@ func (s *Session) walkCompressed(ctx context.Context, dec io.Reader, name string
 		name = "content"
 	}
 
-	return s.emit(ctx, depth, prefix, name, br, -1, true, visit)
+	return s.emit(ctx, depth, prefix, name, br, true, visit)
 }
 
 func (s *Session) walkTar(ctx context.Context, r io.Reader, charged bool, depth int, prefix string, visit Visitor) (bool, error) {
@@ -229,10 +279,21 @@ func (s *Session) walkTar(ctx context.Context, r io.Reader, charged bool, depth 
 			continue
 		}
 
-		if stop, err := s.emit(ctx, depth, prefix, h.Name, tr, h.Size, charged, visit); stop || err != nil {
+		if stop, err := s.emit(ctx, depth, prefix, h.Name, tr, charged, visit); stop || err != nil {
 			return stop, err
 		}
 	}
+}
+
+// dictionaryLimit maps a decoder's refusal of a huge dictionary to a limit, so
+// the archive is reported as only partly scanned instead of silently clean.
+func dictionaryLimit(err error) error {
+	var d *lzma.ErrDictSize
+	if errors.As(err, &d) {
+		return &limitError{"decoder dictionary too large"}
+	}
+
+	return nil
 }
 
 // isLimit reports whether err ends a walk because a limit was reached.
@@ -262,7 +323,7 @@ func (s *Session) drain(ctx context.Context, r io.Reader) error {
 // emit reads one file under the limits, shows it to the visitor, and descends
 // into it when it is an archive itself. charged says src was already counted
 // against the limits.
-func (s *Session) emit(ctx context.Context, depth int, prefix, name string, src io.Reader, declared int64, charged bool, visit Visitor) (bool, error) {
+func (s *Session) emit(ctx context.Context, depth int, prefix, name string, src io.Reader, charged bool, visit Visitor) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -272,15 +333,14 @@ func (s *Session) emit(ctx context.Context, depth int, prefix, name string, src 
 		return false, &limitError{"too many files"}
 	}
 
-	if declared > s.lim.MaxEntrySize && s.lim.MaxEntrySize > 0 {
-		s.Stats.Skipped++
-		return false, nil
-	}
-
 	c, size, cleanup, err := s.materialize(ctx, src, charged)
 	if err != nil {
 		if isLimit(err) {
 			return false, err
+		}
+
+		if le := dictionaryLimit(err); le != nil {
+			return false, le
 		}
 
 		s.Stats.Skipped++
@@ -301,10 +361,7 @@ func (s *Session) emit(ctx context.Context, depth int, prefix, name string, src 
 		return true, nil
 	}
 
-	head := make([]byte, HeadSize)
-	n, _ := c.ReadAt(head, 0)
-
-	if _, ok := Detect(head[:n]); !ok {
+	if _, ok := Identify(c, size); !ok {
 		return false, nil
 	}
 
