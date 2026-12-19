@@ -127,14 +127,17 @@ scanner:
     - "/var/lib/flatpak/**"
     - "/var/lib/snapd/**"
   trust_system_packages: true         # Pattern matches on files still identical to what dpkg, rpm or pacman installed are not reported
-  heuristic_action: alert             # alert = report pattern-based (HEX/NDB) matches but leave the file alone; quarantine = move it
+  heuristic_action: alert             # alert = report pattern-based (HEX/NDB/YARA) matches but leave the file alone; quarantine = move it
   enabled_heuristics:                 # Heuristic detection methods
-    - "hex"                           # Possible values: "hex", "ndb"
+    - "hex"                           # Possible values: "hex", "ndb", "yara", "webshell"
+    - "yara"                          # sigs/rfxn/rfxn.yara plus your own sigs/custom.yara and sigs/custom.yara.d/*.yar|*.yara
+    - "webshell"                      # Scores PHP, JSP, ASP, Perl and Python files for obfuscation and request-to-code paths
   min_filesize: 0
   max_filesize: 20M
   max_depth: 0                        # Same as find -maxdepth: 1 = only files directly in the scan root (0 = unlimited)
   max_symlink_depth: 0                # Max symlink recursion depth (0 = no limit, hard cap 255)
   hex_depth: 262144                   # Maldet default: 256KB (~98.9% pattern coverage)
+  yara_depth: 1048576                 # Bytes of each file YARA rules see (1 MiB); filesize in a rule is still the real size
   cpu_limit: 0                        # 0 = auto-detect (uses half of available CPU cores)
   concurrency_limit: 0                # Max concurrent scans. 0 = auto (twice cpu_limit)
   archive:                            # Look inside zip, tar, gz, bz2, xz, 7z and rar archives; a detection marks the whole archive
@@ -231,3 +234,10 @@ notification:
     enabled: false
     # Create via api.slack.com > Apps > Incoming Webhooks. Treat URL as secret.
     webhook_url: "YOUR_SLACK_WEBHOOK_URL"
+
+  # Desktop popups. The daemon only offers alerts on a local socket; each user who wants
+  # popups runs `lmd-ng desktop enable` once (it starts at login) or `lmd-ng desktop`.
+  desktop:
+    enabled: false
+    socket_path: "./lmd-ng-alerts.sock"  # Windows: \\.\pipe\lmd-ng-alerts
+    users: []                           # Accounts allowed to receive alerts besides root, e.g. ["alice"]

@@ -14,13 +14,15 @@ A centralized **Database Signature Service (DBS)** loads signature databases int
 *   **🔄 Intelligent Updates:** Automated signature updates with hot-reload—DBS stays current without restarting active scans.
 *   **⬆️ Self-Upgrade:** One-command binary upgrade from GitHub releases. Downloads, stops services, replaces the binary, restarts — with automatic checksum verification.
 *   **📦 Archive Scanning:** Looks inside zip, tar, gz, bz2, xz, 7z and rar archives (recognised by content, nested archives included). A detection marks the whole archive, which is quarantined. Password-protected archives are skipped. Limits on depth, size, ratio and time stop archive bombs.
-*   **🎯 Few False Alarms:** Pattern-based (HEX/NDB) matches are reported but never quarantine a file on their own; only exact hash matches do. Wine, Proton and Steam folders only get exact-match signatures, files unchanged since their dpkg, rpm or pacman package are trusted, ClamAV's own false-positive lists are honoured, and `lmd-ng allow` clears anything else in one command.
+*   **🎯 Few False Alarms:** Pattern-based (HEX/NDB/YARA/web-shell score) matches are reported but never quarantine a file on their own; only exact hash matches do. Wine, Proton and Steam folders only get exact-match signatures, files unchanged since their dpkg, rpm or pacman package are trusted, ClamAV's own false-positive lists are honoured, and `lmd-ng allow` clears anything else in one command.
 *   **🪶 Low Footprint:** Event coalescing, hash only what the loaded signatures need, skip files unchanged since the last clean scan, hold background scans while the machine is busy, and run services at low CPU and I/O priority.
 *   **🩺 Plain-Language Status:** `lmd-ng status` says whether you are protected, what is wrong in words anyone can follow, and the command that fixes it. `lmd-ng doctor` tests the setup for real. Both have `--json` and `--check` for scripts.
 *   **📦 Native ClamAV Loader:** Pure Go support for ClamAV databases (`.cvd`, `.cld`, `.ndb`, `.hdb`, `.mdb`). A `.cvd` must carry ClamAV's digital signature, so a forged or damaged download is refused. No `libclamav` or `os/exec` dependencies.
 *   **📥 Secure Quarantine:** AES-256-GCM encryption in 64 KiB chunks (memory use does not grow with file size), POSIX attribute preservation, short-ID lookup.
 *   **🔒 Secure Streaming:** TLS mutual authentication over Unix domain sockets or TCP.
 *   **📧 Calm Multi-Channel Alerts:** Email (SMTP), Telegram, Discord, and Slack. Messages say what happened and what to do, repeats are not re-sent, and a burst becomes one summary. An early warning (alert only) fires when many existing documents change in an unusual way at once.
+*   **🧬 YARA Rules and Web-Shell Scoring:** LMD's `rfxn.yara` set (about 3,700 rules) and your own `custom.yara` run in pure Go, with no `libyara`, CGO or `os/exec`. Rules that need YARA modules are skipped and counted at start. PHP, JSP, ASP, Perl and Python files also get an obfuscation score that flags packed or request-driven web shells no signature knows yet. Both only alert unless `heuristic_action: quarantine`.
+*   **🖥️ Desktop Popups:** `lmd-ng desktop enable` shows alerts in your desktop session at every login: D-Bus notifications on Linux, notification banners on macOS, message boxes on Windows. The daemon only offers alerts on a local socket, and only root and the accounts you list can receive them.
 *   **📊 Structured Logging:** Go `slog` with lumberjack rotation.
 *   **🌍 Cross-Platform:** Linux, macOS, Windows. No legacy bash dependencies.
 *   **🛠️ Zig CGO Toolchain:** Compiled with `CGO_ENABLED=1` using the **Zig compiler** for reproducible cross-platform builds.
@@ -175,6 +177,7 @@ Each daemon component writes to its **own log file** (default `<logs_dir>/lmd-ng
 *   **`lmd-ng upgrade [--force]`**: Self-upgrade binary from GitHub releases. Without `--force`, exits early if already up-to-date.
 *   **`lmd-ng status [--json] [--verbose] [--no-color] [--check]`**: Plain-language health report: protected or not, what needs attention and how to fix it. `--check` sets the exit code (0 healthy, 1 worth a look, 2 protection down, 3 the check itself could not run). `--json` keeps stdout pure JSON; log lines go to stderr.
 *   **`lmd-ng doctor [--test-notify]`**: Everything `status` checks, plus real tests: folders writable, certificates, disk space, a scan through the server, and optionally a test alert.
+*   **`lmd-ng desktop [enable|disable]`**: Popup agent for the current user. Set `notification.desktop.enabled: true` and `users: [<you>]` in the daemon's config, then run `lmd-ng desktop enable` as that user.
 *   **`lmd-ng allow file|signature|burst|list|remove`**: Tell LMD-NG to leave something alone after a false alarm. `allow file <path>` recognises the exact content, wherever the file goes. It asks for `--yes` when the file matches a known-malware signature or cannot be checked. `quarantine restore <id> --allow` allows the content from the quarantined copy and then restores it. When run as root, LMD-NG ignores an allowlist that is not owned by root or is writable by others.
 *   **`lmd-ng version`**: Display binary version and commit hash.
 
@@ -245,6 +248,8 @@ go test ./...
 *   **[fsnotify/fsnotify](https://github.com/fsnotify/fsnotify)** - File system watcher (Linux/Windows)
 *   **[fsnotify/fsevents](https://github.com/fsnotify/fsevents)** - FSEvents watcher (macOS)
 *   **[kardianos/service](https://github.com/kardianos/service)** - OS service management
+*   **[godbus/dbus](https://github.com/godbus/dbus)** - Desktop notifications over D-Bus (Linux)
+*   **[Microsoft/go-winio](https://github.com/microsoft/go-winio)** - Named pipe for desktop popups (Windows)
 *   **[natefinch/lumberjack](https://github.com/natefinch/lumberjack)** - Log rotation
 
 ---

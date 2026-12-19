@@ -3,10 +3,12 @@ module github.com/dimaskiddo/lmd-ng
 go 1.26.0
 
 require (
+	github.com/Microsoft/go-winio v0.6.4
 	github.com/bodgit/sevenzip v1.6.5
 	github.com/fsnotify/fsevents v0.2.0
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/glebarez/go-sqlite v1.23.0
+	github.com/godbus/dbus/v5 v5.2.4
 	github.com/kardianos/service v1.2.4
 	github.com/knqyf263/go-rpmdb v0.1.2-0.20260720080917-eb60160a4db8
 	github.com/nwaples/rardecode/v2 v2.4.6
@@ -14,8 +16,8 @@ require (
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/viper v1.21.0
 	github.com/ulikunitz/xz v0.5.18
-	golang.org/x/sync v0.22.0
-	golang.org/x/sys v0.46.0
+	golang.org/x/sync v0.23.0
+	golang.org/x/sys v0.49.0
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1
 )
 

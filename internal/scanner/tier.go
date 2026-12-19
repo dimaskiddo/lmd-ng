@@ -12,14 +12,14 @@ type Tier uint8
 const (
 	// TierHash is an exact match on file or PE-section hash: reliable.
 	TierHash Tier = iota
-	// TierHeuristic is a pattern match (HEX, NDB): useful, but it can hit
+	// TierHeuristic is a pattern match (HEX, NDB, YARA): useful, but it can hit
 	// innocent files, so it is reported without acting on the file.
 	TierHeuristic
 )
 
 // TierOf classifies a signature type as reported in ScanResult.SignatureType.
 func TierOf(sigType string) Tier {
-	if sigType == "HEX" || strings.HasSuffix(sigType, "-NDB") {
+	if sigType == "HEX" || sigType == "YARA" || sigType == "WEBSHELL" || strings.HasSuffix(sigType, "-NDB") {
 		return TierHeuristic
 	}
 

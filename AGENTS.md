@@ -25,13 +25,13 @@ Rewrite Linux Malware Detect (LMD/Maldet) from Bash into a modern Golang applica
 |---|---|
 | **DBS** | Database Signature Server — TCP/TLS daemon holding signature engines in memory, streams scan requests from clients |
 | **RTP** | Real-Time Protector — file system monitor client, streams changed files to DBS for matching, handles quarantine locally |
-| **Scanner** | Core engine: `SignatureEngine` interface + optional `HeuristicScanner`, orchestrated by `scanner.Pipeline` (allowlist, hash pass, archive pass via `scanner/archive`, heuristic pass; heuristic matches are never auto-quarantined unless `heuristic_action: quarantine`; trusted zones and system-package files skip the heuristic pass). `LMDSignatureScanner` (LMD native MD5/SHA256/HEX + RFXN HDB/MDB/NDB), `ClamAVSignatureEngine` (ClamAV CVD HDB/MDB/NDB), `Walker`, `ScanCoordinator` |
+| **Scanner** | Core engine: `SignatureEngine` interface + optional `HeuristicScanner`, orchestrated by `scanner.Pipeline` (allowlist, hash pass, archive pass via `scanner/archive`, heuristic pass; heuristic matches (HEX, NDB, YARA, web-shell score) are never auto-quarantined unless `heuristic_action: quarantine`; trusted zones and system-package files skip the heuristic pass). `LMDSignatureScanner` (LMD native MD5/SHA256/HEX + RFXN HDB/MDB/NDB + YARA rules + web-shell scoring), `ClamAVSignatureEngine` (ClamAV CVD HDB/MDB/NDB), `Walker`, `ScanCoordinator` |
 | **Monitor** | Platform-specific FS events: native inotify (close-after-write and modify, settled by the coalescer) on Linux with fsnotify fallback, FSEvents on macOS, fsnotify on Windows. A coalescer scans each file once after it settles; `burst.go` warns (alert only) when many existing documents change in an unusual way |
 | **Scheduler** | Cron-based update + scan scheduling via `robfig/cron/v3` |
 | **Updater** | Downloads LMD signature packs (.tar.gz) and ClamAV CVD databases; version checking, atomic writes |
 | **Quarantine** | Chunked AES-256-GCM (64 KiB chunks, streamed), POSIX metadata capture/restore, short-ID lookup |
 | **Protocol** | Custom binary wire protocol: `[1-byte type][4-byte length][payload]` over TLS |
-| **Notifier** | `Notifier` interface + MultiNotifier + `Limiter` (repeat filter, burst summary); calm wording, tone follows the detection tier; Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook) |
+| **Notifier** | `Notifier` interface + MultiNotifier + `Limiter` (repeat filter, burst summary); calm wording, tone follows the detection tier; Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook), Desktop (local socket feed, shown by the per-user `lmd-ng desktop` agent) |
 | **Service** | OS service install/uninstall via `kardianos/service` — `dbs` and `rtp` as separate services with a startup dependency (RTP requires DBS); every operation checks the service registry first and skips (exit 0) when not installed / already installed; verified via `StatusService` when a component starts as a service (`--service`) |
 | **Upgrade** | Binary self-upgrade — GitHub Releases API, platform-specific swap (Unix: atomic rename; Windows: batch trampoline) |
 | **Config** | Viper YAML config, path resolution, SIGHUP reload (validated, then components restart with the new config) |
@@ -54,6 +54,8 @@ Scan runs in two passes. Pass 1 (hash-based, deterministic) runs all engines' `S
 | `ClamAV-MD5/SHA1/SHA256` | ClamAVSignatureEngine | ClamAV CVD via `pkg/clamav` HDB | 1 (Scan) | `clamav_enabled` |
 | `ClamAV-MDB` | ClamAVSignatureEngine | ClamAV CVD via `pkg/clamav` MDB | 1 (Scan) | `clamav_enabled` |
 | `HEX` | LMDSignatureScanner | LMD native `dat/hex*.dat` | 2 (ScanHeuristics) | `enabled_heuristics: ["hex"]` |
+| `YARA` | LMDSignatureScanner | `sigs/rfxn/rfxn.yara`, `sigs/custom.yara`, `sigs/custom.yara.d/*.yar\|*.yara` via `pkg/clamav` YARA (module-free subset) | 2 (ScanHeuristics) | `enabled_heuristics: ["yara"]` |
+| `WEBSHELL` | LMDSignatureScanner | `internal/scanner/webshell.go`: obfuscation score of PHP, JSP, ASP, Perl and Python files | 2 (ScanHeuristics) | `enabled_heuristics: ["webshell"]` |
 | `RFXN-NDB` | LMDSignatureScanner | RFXN `sigs/rfxn/` via `pkg/clamav` NDB | 2 (ScanHeuristics) | `enabled_heuristics: ["ndb"]` |
 | `ClamAV-NDB` | ClamAVSignatureEngine | ClamAV CVD via `pkg/clamav` NDB | 2 (ScanHeuristics) | `clamav_enabled` + `enabled_heuristics: ["ndb"]` |
 
@@ -69,6 +71,7 @@ lmd-ng [--config <path>]
   upgrade [--force]       # Self-upgrade binary from GitHub releases
   status [--json|--verbose|--check]  # Plain-language health report with fixes (--check exit: 0 ok, 1 look, 2 down, 3 could not run)
   doctor [--test-notify]  # status plus active checks (folders, certs, disk, test scan, test alert)
+  desktop [enable|disable] [--socket P]  # Per-user popup agent: shows alerts from the daemon in your desktop session; enable/disable autostart at login
   allow file|signature|burst <x> | list | remove <id>  # Leave a file/signature/path alone
   service
     install [dbs|rtp] [--log-file P]  # Install as OS service
@@ -95,7 +98,7 @@ Each daemon component has its own log file: `daemon dbs/rtp --log-file` (default
 ### Native Implementation (No os/exec in core)
 - File traversal: `filepath.WalkDir`, not `find`.
 - File monitoring: `fsnotify` (Linux/Windows), `fsnotify/fsevents` (macOS FSE via CGO).
-- Signature matching: `crypto` for MD5/SHA256 hashes; `internal/scanner/hex.go` for LMD native HEX patterns; `pkg/clamav` for RFXN/ClamAV HDB, MDB, and NDB signatures.
+- Signature matching: `crypto` for MD5/SHA256 hashes; `internal/scanner/hex.go` for LMD native HEX patterns; `pkg/clamav` for RFXN/ClamAV HDB, MDB, and NDB signatures and for YARA rules (`yara*.go`, a pure-Go subset without modules; unsupported rules are skipped and counted).
 
 ### ClamAV
 - Fully implemented: `ClamAVSignatureEngine`, pure-Go CVD/CLD/HDB/MDB/NDB parsers in `pkg/clamav/`. A `.cvd` is loaded only when its payload matches the header MD5 and ClamAV's RSA signature of that MD5 (`pkg/clamav/dsig.go`).
@@ -136,7 +139,7 @@ Each daemon component has its own log file: `daemon dbs/rtp --log-file` (default
 - Every function must be complete and production-ready. No `// TODO`, `// rest of code`, or placeholder logic.
 
 ### Dependencies
-- Stdlib first. Third-party deps must be justified, widely adopted, CGO-free. Archive formats beyond the stdlib (xz, 7z, rar) use the pure-Go `ulikunitz/xz`, `bodgit/sevenzip` (with its codec libraries) and `nwaples/rardecode/v2`. rpm package trust reads the rpm database (SQLite, Berkeley DB or NDB) with `knqyf263/go-rpmdb` and the pure-Go SQLite driver `glebarez/go-sqlite`, linked on Linux only.
+- Stdlib first. Third-party deps must be justified, widely adopted, CGO-free. Archive formats beyond the stdlib (xz, 7z, rar) use the pure-Go `ulikunitz/xz`, `bodgit/sevenzip` (with its codec libraries) and `nwaples/rardecode/v2`. rpm package trust reads the rpm database (SQLite, Berkeley DB or NDB) with `knqyf263/go-rpmdb` and the pure-Go SQLite driver `glebarez/go-sqlite`, linked on Linux only. Desktop popups use `godbus/dbus/v5` (Linux only) and `Microsoft/go-winio` (Windows named pipe, Windows only); macOS uses `/usr/bin/osascript` in the user agent, the only `os/exec` outside the Windows upgrader.
 
 ### Build Artifacts
 - Output to `dist/` via Makefile. Integration tests validate compiled binary.
@@ -179,6 +182,7 @@ lmd-ng/
 │   ├── quarantine/       # Streamed AES-256-GCM quarantine, metadata capture
 │   ├── protocol/         # Binary wire protocol + TLS
 │   ├── notifier/         # Email, Telegram, Discord, and Slack notifications
+│   ├── desktop/          # Desktop popups: alert socket feed (daemon side), per-user agent, autostart (D-Bus / osascript / MessageBox)
 │   ├── service/          # OS service management (kardianos/service)
 │   ├── log/              # slog wrapper + lumberjack rotation
 │   └── util/             # Helpers (size parsing, symlink resolution, safe open, checksums)

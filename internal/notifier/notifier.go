@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
@@ -38,6 +39,7 @@ func Channels(cfg *config.NotificationConfig) (ready, incomplete []string) {
 		{"Telegram", cfg.Telegram.Enabled, telegramReady(&cfg.Telegram)},
 		{"Discord", cfg.Discord.Enabled, discordReady(&cfg.Discord)},
 		{"Slack", cfg.Slack.Enabled, slackReady(&cfg.Slack)},
+		{"Desktop", cfg.Desktop.Enabled, cfg.Desktop.SocketPath != ""},
 	} {
 		switch {
 		case c.enabled && c.usable:
@@ -51,9 +53,10 @@ func Channels(cfg *config.NotificationConfig) (ready, incomplete []string) {
 }
 
 // FromConfig builds a notifier for every channel that is set up, with repeats
-// and bursts kept in check.
-func FromConfig(cfg *config.NotificationConfig) Notifier {
-	var notifiers []Notifier
+// and bursts kept in check. extra are channels the caller runs itself, such as
+// the desktop feed; they sit behind the same limits.
+func FromConfig(cfg *config.NotificationConfig, extra ...Notifier) Notifier {
+	notifiers := slices.Clone(extra)
 
 	if emailReady(&cfg.Email) {
 		notifiers = append(notifiers, NewEmailNotifier(&cfg.Email))

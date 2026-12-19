@@ -123,6 +123,7 @@ func main() {
 	rootCmd.AddCommand(allowCmd())
 	rootCmd.AddCommand(statusCmd())
 	rootCmd.AddCommand(doctorCmd())
+	rootCmd.AddCommand(desktopCmd())
 	rootCmd.AddCommand(versionCmd())
 
 	// Use slog.Default() here (not internal/log) because the internal logger

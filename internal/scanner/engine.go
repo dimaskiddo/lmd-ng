@@ -51,6 +51,7 @@ type LMDSignatureScanner struct {
 	sha256Scanner *hashScanner
 	hexScanner    *hexScanner
 	clamavScanner *clamav.ClamAVSignatureDB
+	yara          *clamav.YARAStore
 }
 
 // NewLMDSignatureScanner creates a new LMD native signature scanner.
@@ -89,12 +90,18 @@ func NewLMDSignatureScanner(cfg *config.Config) (*LMDSignatureScanner, error) {
 			"ndb_sigs", clamavS.NDB.TotalCount())
 	}
 
+	var yaraS *clamav.YARAStore
+	if cfg.Scanner.IsHeuristicEnabled("yara") {
+		yaraS = loadYARA(cfg)
+	}
+
 	return &LMDSignatureScanner{
 		cfg:           cfg,
 		md5Scanner:    md5S,
 		sha256Scanner: sha256S,
 		hexScanner:    hexS,
 		clamavScanner: clamavS,
+		yara:          yaraS,
 	}, nil
 }
 
@@ -176,13 +183,15 @@ func single(name, sigType, filePath, detectionID string) []*ScanResult {
 	}}
 }
 
-// ScanHeuristics performs heuristic pattern scanning (HEX + NDB) for the LMD
-// engine. Called in the heuristic pass after all engines complete hash-based Scan.
+// ScanHeuristics performs heuristic pattern scanning (HEX, NDB, YARA, web-shell scoring) for the
+// LMD engine. Called in the heuristic pass after all engines complete hash-based Scan.
 func (s *LMDSignatureScanner) ScanHeuristics(ctx context.Context, r io.ReadSeeker, filePath string) ([]*ScanResult, error) {
 	hexOn := s.cfg.Scanner.IsHeuristicEnabled("hex") && s.hexScanner != nil && s.hexScanner.Count() > 0
 	ndbOn := s.cfg.Scanner.IsHeuristicEnabled("ndb") && s.clamavScanner != nil && s.clamavScanner.NDB.TotalCount() > 0
+	yaraOn := s.yara != nil
+	shellOn := s.cfg.Scanner.IsHeuristicEnabled("webshell")
 
-	if !hexOn && !ndbOn {
+	if !hexOn && !ndbOn && !yaraOn && !shellOn {
 		return nil, nil
 	}
 
@@ -200,10 +209,18 @@ func (s *LMDSignatureScanner) ScanHeuristics(ctx context.Context, r io.ReadSeeke
 	if hexDepth <= 0 {
 		hexDepth = 65536
 	}
-	content, err := io.ReadAll(io.LimitReader(r, hexDepth))
+
+	readDepth := hexDepth
+	if yaraOn {
+		readDepth = max(readDepth, int64(s.cfg.Scanner.YARADepth))
+	}
+
+	buf, err := io.ReadAll(io.LimitReader(r, readDepth))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read content for heuristic scan: %w", err)
 	}
+
+	content := buf[:min(int64(len(buf)), hexDepth)]
 
 	if hexOn {
 		if matches := s.hexScanner.Check(ctx, content, filePath); len(matches) > 0 {
@@ -211,10 +228,24 @@ func (s *LMDSignatureScanner) ScanHeuristics(ctx context.Context, r io.ReadSeeke
 		}
 	}
 
+	// Size is read after the content so the file cursor position is irrelevant.
+	size := streamSize(r)
+
 	if ndbOn {
-		// Size is read after the content so the file cursor position is irrelevant.
-		if matches := s.clamavScanner.NDB.Match(ctx, content, streamSize(r)); len(matches) > 0 {
+		if matches := s.clamavScanner.NDB.Match(ctx, content, size); len(matches) > 0 {
 			return single(matches[0], "RFXN-NDB", filePath, "rfxn.ndb."+matches[0]), nil
+		}
+	}
+
+	if yaraOn {
+		if matches := s.yara.Match(ctx, buf, size); len(matches) > 0 {
+			return single(matches[0], "YARA", filePath, "yara."+matches[0]), nil
+		}
+	}
+
+	if shellOn {
+		if name, score := webshellScore(content, filePath); name != "" {
+			return single(name, "WEBSHELL", filePath, webshellDetectionID(name, score)), nil
 		}
 	}
 
@@ -248,6 +279,15 @@ func (s *LMDSignatureScanner) HEXCount() int {
 		return 0
 	}
 	return s.hexScanner.Count()
+}
+
+// YARACount returns the number of loaded YARA rules.
+func (s *LMDSignatureScanner) YARACount() int {
+	if s.yara == nil {
+		return 0
+	}
+
+	return s.yara.TotalCount()
 }
 
 // WeakSkipped counts RFXN pattern signatures dropped at load for being too short.

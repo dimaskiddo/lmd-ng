@@ -584,7 +584,8 @@ func (s *Server) handleStatusRequest(conn net.Conn) bool {
 			data.SignatureCounts["SHA256 Hashes"] += e.SHA256Count()
 			data.SignatureCounts["HEX Patterns"] += e.HEXCount()
 			data.SignatureCounts["RFXN Signatures"] += e.RFXNCount()
-			totalSigs += e.MD5Count() + e.SHA256Count() + e.HEXCount() + e.RFXNCount()
+			data.SignatureCounts["YARA Rules"] += e.YARACount()
+			totalSigs += e.MD5Count() + e.SHA256Count() + e.HEXCount() + e.RFXNCount() + e.YARACount()
 			data.WeakSignaturesSkips += e.WeakSkipped()
 
 		case *scanner.ClamAVSignatureEngine:

@@ -313,3 +313,45 @@ func TestClamAVEngineSkipsBodySignaturesWhenTheHeuristicIsOff(t *testing.T) {
 		t.Error("NDB signatures were loaded although the ndb heuristic is off")
 	}
 }
+
+func TestYARARulesLoadFromEveryLMDLocationAndStayHeuristic(t *testing.T) {
+	f := newEngineFixture(t, map[string]string{
+		"rfxn/rfxn.yara":         `rule Shipped { strings: $a = "sample malware" condition: $a }`,
+		"custom.yara":            `rule Custom { strings: $a = "never in the sample" condition: $a }`,
+		"custom.yara.d/one.yar":  `rule DirYar { strings: $a = "this is" condition: $a }`,
+		"custom.yara.d/two.yara": `rule DirYara { strings: $a = "no such text" condition: $a }`,
+		"custom.yara.d/skip.txt": `rule NotLoaded { condition: true }`,
+	})
+
+	f.cfg.Scanner.EnabledHeuristics = []string{"yara"}
+	f.cfg.Scanner.YARADepth = 1 << 20
+
+	e, err := NewLMDSignatureScanner(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if e.YARACount() != 4 {
+		t.Fatalf("YARACount = %d, want 4 (rfxn, custom, and both custom.yara.d extensions)", e.YARACount())
+	}
+
+	res, err := e.ScanHeuristics(context.Background(), bytes.NewReader(f.content), "/x")
+	if err != nil || len(res) != 1 || res[0].SignatureType != "YARA" || res[0].SignatureName != "Shipped" {
+		t.Fatalf("yara hit: %+v err=%v", res, err)
+	}
+
+	if TierOf("YARA") != TierHeuristic {
+		t.Fatal("a YARA match must stay in the heuristic tier: alert only, never auto-quarantined")
+	}
+
+	f.cfg.Scanner.EnabledHeuristics = []string{"hex"}
+
+	off, err := NewLMDSignatureScanner(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if off.YARACount() != 0 {
+		t.Fatalf("YARA rules must not load unless enabled_heuristics has yara, got %d", off.YARACount())
+	}
+}

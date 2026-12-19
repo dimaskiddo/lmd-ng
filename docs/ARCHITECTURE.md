@@ -121,7 +121,7 @@ sequenceDiagram
 | **Updater** | `internal/updater/` | Download LMD/ClamAV signatures, version check, atomic install |
 | **Upgrade** | `internal/upgrade/` | Binary self-upgrade — GitHub Releases API, zip extraction, platform-specific swap |
 | **Scheduler** | `internal/scheduler/` | Cron-based update + scan scheduling |
-| **Notifier** | `internal/notifier/` | Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook) on quarantine events |
+| **Notifier** | `internal/notifier/` | Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook), desktop popups (local feed) on quarantine events |
 | **Service** | `internal/service/` | OS service install via `kardianos/service` |
 | **Config** | `internal/config/` | YAML via Viper, path resolution, SIGHUP reload |
 | **Log** | `internal/log/` | `log/slog` + lumberjack rotation, dual stdout+file output. `InitLoggerWithPath` splits per-component logs (DBS/RTP/scan), all sharing the same rotation config |
@@ -203,7 +203,7 @@ Dispatched in two passes by `Pipeline.Scan`:
 MD5 → SHA256 → RFXN HDB (MD5/SHA1/SHA256 file-hash lookup) → RFXN MDB (PE section hash). Short-circuits on first match. SHA1 computed alongside MD5+SHA256 in single `io.MultiWriter` pass.
 
 **Pass 2 — `ScanHeuristics()` (pattern-based, gated by `enabled_heuristics`):**
-HEX → RFXN NDB. Only runs if no hash match was found in Pass 1. Short-circuits on first match.
+HEX → RFXN NDB → YARA → web-shell score. Only runs if no hash match was found in Pass 1. Short-circuits on first match.
 
 | Sub-scanner | Source | Matching | Pass |
 |---|---|---|---|
@@ -213,12 +213,16 @@ HEX → RFXN NDB. Only runs if no hash match was found in Pass 1. Short-circuits
 | **RFXN MDB** | `signatures/rfxn/` via `pkg/clamav` | PE section hash lookup (PE files only) | 1 (Scan) |
 | **HEX** | `signatures/dat/hex*.dat` + `custom.hex` | `bytes.Contains` + wildcard matching (depth 256KB) | 2 (ScanHeuristics) |
 | **RFXN NDB** | `signatures/rfxn/` via `pkg/clamav` | Body hex patterns (depth 256KB) | 2 (ScanHeuristics) |
+| **YARA** | `signatures/rfxn/rfxn.yara`, `custom.yara`, `custom.yara.d/` via `pkg/clamav` | Atom index plus verification (depth `yara_depth`, 1 MiB) | 2 (ScanHeuristics) |
+| **Web-shell score** | `internal/scanner/webshell.go` | Weighted signals, threshold 10 (depth 256KB) | 2 (ScanHeuristics) |
 
 **Guards:**
 - `HashAllowlistPaths`: files under these prefixes skip hash detection (protects `/usr/bin/*`)
 - PE detection (`clamav.DetectFileType`) decides whether to hash PE sections for MDB lookups. HEX signatures apply to every file type.
 - Hash engines share one MD5/SHA1/SHA256 pass per file (`sharedDigests`), so enabling ClamAV does not hash the file twice.
-- HEX and NDB heuristic sub-scanners gated by `enabled_heuristics` config. Default: `["hex"]`. Add `"ndb"` to enable NDB body-pattern matching (accepts FP risk).
+- HEX and NDB heuristic sub-scanners gated by `enabled_heuristics` config. Default: `["hex", "yara", "webshell"]`. Add `"ndb"` to enable NDB body-pattern matching (accepts FP risk).
+- **YARA** (`pkg/clamav/yara*.go`) is a pure-Go matcher for the module-free subset real rule sets use: text (`ascii`, `wide`, `nocase`, `fullword`), hex (wildcards, nibbles, jumps, alternation) and regex strings; `and`/`or`/`not`, `N of`, `filesize`, `uintN`, `at`, `in`, `#a`, `@a`, arithmetic and bit operators. Rules using modules, `for`, `xor`/`base64`, `!a` or `global` are skipped and counted in the start-up log. Each string gets a 3-byte atom chosen to be rare; one pass over the buffer finds atoms and verifies only those candidates (the byte matcher is shared with NDB). A file cut off at `yara_depth` is evaluated with YARA's unknown-value logic, so `$a and not $b` cannot fire on a string that may sit in the unread part. On the 3,706-rule `rfxn.yara` the hit set equals libyara's on 11,680 generated samples (except one rule using an unsupported alternation).
+- **Web-shell score** (`internal/scanner/webshell.go`) adds weak signals (decoder, code-execution call, request input; each +1), language combinations (request input inside `eval`/`exec`, a decoder chain inside `eval`, `defineClass` or `Assembly.Load` of a decoded blob; +3 to +10) and capped generic signals (long unbroken runs, high-entropy string blobs, dense escapes; at most +6 together). A file scores at 10 or more to be reported, so no single weak signal does it. ionCube, SourceGuardian and Zend-encoded files are exempt. Each pattern runs only after a cheap literal check, so a large tree stays affordable.
 - NDB body signatures are matched on raw bytes by `pkg/clamav/bytepattern.go` (literal and masked bytes, `*` and `{n}` `{-n}` `{n-}` `{n-m}` gaps, `(aa|bbcc)` alternates). Go's `regexp` is not used: it works on UTF-8 runes, so it cannot match bytes >= 0x80 and rejects gaps above 1000. A step budget bounds the search, patterns need at least 4 static bytes, and offsets that need PE/ELF header parsing (`EP+n`, `Sx+n`) are rejected at load instead of matching anywhere. `EOF-n` offsets are only evaluated when the whole file was read.
 - PE section hashing (MDB) is bounded: sections extending past end of file are skipped, total hashed bytes stay within the file size, and zero-filled sections are capped.
 
@@ -347,6 +351,7 @@ Triggered on **every detection**: from the real-time monitor, scheduled scans an
 | **Telegram** | POST to `api.telegram.org/bot<token>/sendMessage`. HTML-formatted message with host, time, file path, signature name. |
 | **Discord** | POST to webhook URL. Rich embed whose colour follows the tone (green, amber, red), structured fields, next step, footer, timestamp. |
 | **Slack** | POST to incoming webhook URL. Block Kit layout with header, dividers, 2-column section fields, context footer. |
+| **Desktop** | `internal/desktop`. The RTP daemon listens on `notification.desktop.socket_path` (a Unix socket, mode 0666; a named pipe with an ACL on Windows) and sends each alert as one JSON line. The peer uid is read with `SO_PEERCRED` (`LOCAL_PEERCRED` on macOS) and only root and `notification.desktop.users` stay connected. Each user runs `lmd-ng desktop` (autostart with `desktop enable`), which dials the socket, reconnects with a growing pause and shows alerts: `org.freedesktop.Notifications.Notify` on the session bus (Linux), `osascript` with the text as arguments (macOS), `MessageBox` (Windows). A slow agent loses alerts, never the daemon (16 queued per agent, 32 agents). The popups sit behind the same `Limiter` as the other channels. Only the running daemon feeds them: a one-off `lmd-ng scan` does not. |
 
 `MultiNotifier` broadcasts to every enabled provider and aggregates their errors; each provider has its own timeout, so an unreachable one never blocks the others or daemon shutdown. Untrusted values (file paths, signature names) are escaped for each platform (HTML for Telegram, `& < >` for Slack, markdown for Discord), truncated to platform limits, and any URL is stripped from error text because webhook URLs and bot tokens are secrets.
 

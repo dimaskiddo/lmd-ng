@@ -205,7 +205,7 @@ flowchart TD
 - A match on a file still identical to its dpkg, rpm or pacman package record is dropped; so are signatures in `ignore_signatures`
 - Each engine must implement `HeuristicScanner` interface — engines without it are skipped
 - Each engine's `ScanHeuristics()` is individually gated by `enabled_heuristics` config
-- LMDSignatureScanner: HEX patterns + RFXN NDB (if `"ndb"` enabled)
+- LMDSignatureScanner: HEX patterns, RFXN NDB (if `"ndb"` enabled), YARA rules (if `"yara"` enabled), then the web-shell score (if `"webshell"` enabled); one read serves all four
 - ClamAVSignatureEngine: ClamAV NDB (if `"ndb"` enabled)
 - Short-circuits on first detection across all engines
 - If all engines error, returns aggregated error via `errors.Join`
@@ -220,7 +220,7 @@ flowchart TD
 6. **Atomic move:** `os.Rename` to quarantine dir (fallback copy+delete for cross-device)
 7. **Lock:** `chmod 0o000`
 8. **Sidecar:** Write `.metadata.json` (permission `0o600`)
-9. **Notify:** `notifier.SendDetection()` — Email + Telegram + Discord + Slack (all gated by `enabled` config flags). Sent for every detection, also when the file was not quarantined, with wording that matches the outcome (removed / found / review suggested) and a next step. The `Limiter` drops repeats of a finding that stays on disk (24 h) and groups bursts into one summary.
+9. **Notify:** `notifier.SendDetection()` — Email + Telegram + Discord + Slack (all gated by `enabled` config flags) + the desktop feed (`notification.desktop.enabled`; connected `lmd-ng desktop` agents show it as a popup). Sent for every detection, also when the file was not quarantined, with wording that matches the outcome (removed / found / review suggested) and a next step. The `Limiter` drops repeats of a finding that stays on disk (24 h) and groups bursts into one summary.
 
 ### 6. Scheduled Scans
 

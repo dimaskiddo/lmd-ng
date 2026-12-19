@@ -17,6 +17,7 @@ import (
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/dbs"
+	"github.com/dimaskiddo/lmd-ng/internal/desktop"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/internal/notifier"
 	"github.com/dimaskiddo/lmd-ng/internal/protocol"
@@ -99,7 +100,21 @@ func runDBS(ctx context.Context, cfg *config.Config) error {
 
 // runRTP runs the Real-Time Protector and its scan scheduler.
 func runRTP(ctx context.Context, cfg *config.Config) error {
-	n := notifier.FromConfig(&cfg.Notification)
+	var extra []notifier.Notifier
+
+	if d := cfg.Notification.Desktop; d.Enabled {
+		feed, err := desktop.NewFeed(d.SocketPath, d.Users)
+		if err != nil {
+			log.Warn("Desktop popups are off: the alert socket could not be opened", "error", err)
+		} else {
+			go feed.Serve(ctx)
+			defer feed.Close()
+
+			extra = append(extra, feed)
+		}
+	}
+
+	n := notifier.FromConfig(&cfg.Notification, extra...)
 
 	defer func() {
 		flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)

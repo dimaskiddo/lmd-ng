@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/notifier"
@@ -168,7 +169,18 @@ func (d *doctor) testAlerts(sec string) {
 		return
 	}
 
-	if ready, _ := notifier.Channels(&d.c.env.Cfg.Notification); len(ready) == 0 {
+	ready, _ := notifier.Channels(&d.c.env.Cfg.Notification)
+
+	// Desktop popups are shown by the running daemon, which this command is not.
+	desktop := slices.Contains(ready, "Desktop")
+	ready = slices.DeleteFunc(ready, func(name string) bool { return name == "Desktop" })
+
+	if len(ready) == 0 && desktop {
+		d.c.add(sec, "Alerts", "only desktop popups are set up; they come from the running daemon, so there is nothing to test here", Note)
+		return
+	}
+
+	if len(ready) == 0 {
 		it := d.c.add(sec, "Alerts", "no alert channel is set up, so no test message was sent", Warn)
 		it.Why = "Detections would only be written to the log."
 		it.Fix = "Turn on and fill in a channel (email, Telegram, Discord or Slack) in the notification settings"

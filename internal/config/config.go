@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -248,17 +249,20 @@ func (a *ArchiveConfig) Parsed() (ParsedArchive, error) {
 
 // ScannerConfig holds malware scanning settings.
 type ScannerConfig struct {
-	SignaturePath    string `yaml:"signature_path" mapstructure:"signature_path"`
-	ClamAVEnabled    bool   `yaml:"clamav_enabled" mapstructure:"clamav_enabled"`
-	ClamAVDBPath     string `yaml:"clamav_db_path" mapstructure:"clamav_db_path"`
-	ClamAVHexDepth   int    `yaml:"clamav_hex_depth" mapstructure:"clamav_hex_depth"`
-	MaxFilesize      string `yaml:"max_filesize" mapstructure:"max_filesize"`
-	MinFilesize      int64  `yaml:"min_filesize" mapstructure:"min_filesize"`
-	MaxDepth         int    `yaml:"max_depth" mapstructure:"max_depth"`
-	MaxSymlinkDepth  int    `yaml:"max_symlink_depth" mapstructure:"max_symlink_depth"`
-	HexDepth         int    `yaml:"hex_depth" mapstructure:"hex_depth"`
-	CPULimit         int    `yaml:"cpu_limit" mapstructure:"cpu_limit"`
-	ConcurrencyLimit int    `yaml:"concurrency_limit" mapstructure:"concurrency_limit"`
+	SignaturePath   string `yaml:"signature_path" mapstructure:"signature_path"`
+	ClamAVEnabled   bool   `yaml:"clamav_enabled" mapstructure:"clamav_enabled"`
+	ClamAVDBPath    string `yaml:"clamav_db_path" mapstructure:"clamav_db_path"`
+	ClamAVHexDepth  int    `yaml:"clamav_hex_depth" mapstructure:"clamav_hex_depth"`
+	MaxFilesize     string `yaml:"max_filesize" mapstructure:"max_filesize"`
+	MinFilesize     int64  `yaml:"min_filesize" mapstructure:"min_filesize"`
+	MaxDepth        int    `yaml:"max_depth" mapstructure:"max_depth"`
+	MaxSymlinkDepth int    `yaml:"max_symlink_depth" mapstructure:"max_symlink_depth"`
+	HexDepth        int    `yaml:"hex_depth" mapstructure:"hex_depth"`
+	// YARADepth is how many bytes of a file YARA rules see; rules that look at
+	// filesize still get the real size.
+	YARADepth        int `yaml:"yara_depth" mapstructure:"yara_depth"`
+	CPULimit         int `yaml:"cpu_limit" mapstructure:"cpu_limit"`
+	ConcurrencyLimit int `yaml:"concurrency_limit" mapstructure:"concurrency_limit"`
 	// MaxLoad holds background scans back while the 1-minute load average per
 	// core is above it (Linux only); 0 disables.
 	MaxLoad float64       `yaml:"max_load" mapstructure:"max_load"`
@@ -275,7 +279,7 @@ type ScannerConfig struct {
 	// system package (dpkg, rpm, pacman) installed and that still match its record.
 	TrustSystemPackages bool `yaml:"trust_system_packages" mapstructure:"trust_system_packages"`
 	// HeuristicAction is what happens to a file only a pattern-based rule (HEX,
-	// NDB) matched: "alert" reports it and leaves it alone, "quarantine" moves it.
+	// NDB, YARA) matched: "alert" reports it and leaves it alone, "quarantine" moves it.
 	HeuristicAction string `yaml:"heuristic_action" mapstructure:"heuristic_action"`
 	// CacheSize is how many clean-file verdicts DBS remembers (path scans only); 0 disables.
 	CacheSize    int      `yaml:"cache_size" mapstructure:"cache_size"`
@@ -313,6 +317,9 @@ func (sc *ScannerConfig) Validate() error {
 	}
 	if sc.HexDepth < 0 {
 		return fmt.Errorf("hex_depth must be >= 0, got %d", sc.HexDepth)
+	}
+	if sc.YARADepth < 0 {
+		return fmt.Errorf("yara_depth must be >= 0, got %d", sc.YARADepth)
 	}
 	if sc.ClamAVHexDepth < 0 {
 		return fmt.Errorf("clamav_hex_depth must be >= 0, got %d", sc.ClamAVHexDepth)
@@ -442,6 +449,19 @@ type NotificationConfig struct {
 	Telegram TelegramNotificationConfig `yaml:"telegram" mapstructure:"telegram"`
 	Discord  DiscordNotificationConfig  `yaml:"discord" mapstructure:"discord"`
 	Slack    SlackNotificationConfig    `yaml:"slack" mapstructure:"slack"`
+	Desktop  DesktopNotificationConfig  `yaml:"desktop" mapstructure:"desktop"`
+}
+
+// DesktopNotificationConfig holds the settings of the desktop popups: the
+// daemon offers alerts on a local socket (a named pipe on Windows) and the
+// per-user `lmd-ng desktop` agent shows them.
+type DesktopNotificationConfig struct {
+	Enabled bool `yaml:"enabled" mapstructure:"enabled"`
+	// SocketPath is where the agent connects.
+	SocketPath string `yaml:"socket_path" mapstructure:"socket_path"`
+	// Users lists the accounts whose agents may receive alerts besides root.
+	// Alerts name files, so an empty list means administrators only.
+	Users []string `yaml:"users" mapstructure:"users"`
 }
 
 // EmailNotificationConfig holds email notification settings.
@@ -548,6 +568,7 @@ func setDefaultConfig(config *Config) {
 	config.Scanner.MaxDepth = 0
 	config.Scanner.MaxSymlinkDepth = 0
 	config.Scanner.HexDepth = 262144
+	config.Scanner.YARADepth = 1 << 20
 	config.Scanner.CPULimit = 0
 	config.Scanner.ConcurrencyLimit = 0
 	config.Scanner.MaxLoad = 1.5
@@ -608,7 +629,7 @@ func setDefaultConfig(config *Config) {
 		// Office Temp Lock Files
 		"~$*",
 	}
-	config.Scanner.EnabledHeuristics = []string{"hex"}
+	config.Scanner.EnabledHeuristics = []string{"hex", "yara", "webshell"}
 
 	config.Scheduler.UpdateInterval = "@daily"
 	config.Scheduler.ScanInterval = "@every 4h"
@@ -645,6 +666,13 @@ func setDefaultConfig(config *Config) {
 
 	config.Notification.Slack.Enabled = false
 	config.Notification.Slack.WebhookURL = ""
+
+	config.Notification.Desktop.Enabled = false
+	config.Notification.Desktop.SocketPath = filepath.Join(config.App.BasePath, "lmd-ng-alerts.sock")
+
+	if runtime.GOOS == "windows" {
+		config.Notification.Desktop.SocketPath = `\\.\pipe\lmd-ng-alerts`
+	}
 }
 
 // ResolvePaths ensures all directory and file paths in the configuration
@@ -672,6 +700,11 @@ func (c *Config) ResolvePaths() {
 	resolve(&c.Server.TLS.ClientKeyFile)
 
 	resolve(&c.Quarantine.Path)
+
+	// A Windows pipe name is not a file path.
+	if !strings.HasPrefix(c.Notification.Desktop.SocketPath, `\\`) {
+		resolve(&c.Notification.Desktop.SocketPath)
+	}
 
 	resolve(&c.Scanner.SignaturePath)
 	resolve(&c.Scanner.ClamAVDBPath)
