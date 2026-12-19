@@ -18,6 +18,7 @@ A centralized **Database Signature Service (DBS)** loads signature databases int
 *   **🪶 Low Footprint:** Event coalescing, hash only what the loaded signatures need, skip files unchanged since the last clean scan, hold background scans while the machine is busy, and run services at low CPU and I/O priority.
 *   **🩺 Plain-Language Status:** `lmd-ng status` says whether you are protected, what is wrong in words anyone can follow, and the command that fixes it. `lmd-ng doctor` tests the setup for real. Both have `--json` and `--check` for scripts.
 *   **📦 Native ClamAV Loader:** Pure Go support for ClamAV databases (`.cvd`, `.cld`, `.ndb`, `.hdb`, `.mdb`). A `.cvd` must carry ClamAV's digital signature, so a forged or damaged download is refused. No `libclamav` or `os/exec` dependencies.
+*   **🧹 Disinfection:** With `quarantine.clean: true`, a file whose pattern-based detection has a maldet cleaner rule (the `sed` rules from `maldet-cleanv2.tgz`, downloaded by `lmd-ng update`) is cleaned instead of moved away: the injected code is removed, the copy is scanned again by every engine, and only a clean copy replaces the file. The infected original stays in quarantine (encrypted, marked `[cleaned]`), and a file that does not come out clean, or that matched a hash signature, is handled as before. Rules are read as data and never run as scripts.
 *   **📥 Secure Quarantine:** AES-256-GCM encryption in 64 KiB chunks (memory use does not grow with file size), POSIX attribute preservation, short-ID lookup.
 *   **🔒 Secure Streaming:** TLS mutual authentication over Unix domain sockets or TCP.
 *   **📧 Calm Multi-Channel Alerts:** Email (SMTP), Telegram, Discord, and Slack. Messages say what happened and what to do, repeats are not re-sent, and a burst becomes one summary. An early warning (alert only) fires when many existing documents change in an unusual way at once.
@@ -184,7 +185,7 @@ Each daemon component writes to its **own log file** (default `<logs_dir>/lmd-ng
 ### 📥 Quarantine Management
 *   **`lmd-ng quarantine list`**: List all quarantined files.
 *   **`lmd-ng quarantine add <file>`**: Manually move a suspicious file into quarantine.
-*   **`lmd-ng quarantine restore <id|path> [--force] [--allow]`**: Restore a file to its original location with full attribute preservation. An existing file at the target is never overwritten without `--force`, and a symlink at the target is always refused.
+*   **`lmd-ng quarantine restore <id|path> [--force] [--allow]`**: Restore a file to its original location with full attribute preservation. An existing file at the target is never overwritten without `--force`, and a symlink at the target is always refused. An entry marked `[cleaned]` is the infected original of a file that was cleaned in place, so putting it back needs `--force`.
 *   **`lmd-ng quarantine restore <id|path> --to <path>`**: Export the file to a custom path for analysis. The file **remains in quarantine** (evidence preserved); the original path is recorded in `<path>.original-path.txt`.
 *   **`lmd-ng quarantine remove <id|path>`**: Permanently delete a threat (requires `--force`).
 

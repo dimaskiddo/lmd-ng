@@ -54,12 +54,12 @@ func newInotifyHarness(t *testing.T, exclude ...string) *inotifyHarness {
 
 	h := &inotifyHarness{root: root, got: map[string]int{}}
 
-	m, err := NewMonitor(cfg, func(ctx context.Context, p string) ([]*scanner.ScanResult, bool) {
+	m, err := NewMonitor(cfg, func(ctx context.Context, p string) ([]*scanner.ScanResult, scanner.Action) {
 		h.mu.Lock()
 		h.got[p]++
 		h.mu.Unlock()
 
-		return nil, false
+		return nil, scanner.ActionNone
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -294,5 +294,30 @@ func TestRecheckScansOnlyFilesChangedSince(t *testing.T) {
 
 	if h.scans("old.php") != baseOld {
 		t.Error("a file unchanged since the lost events was rescanned")
+	}
+}
+
+func TestInotifyIgnoresAnonymousTempFiles(t *testing.T) {
+	h := newInotifyHarness(t)
+
+	fd, err := unix.Open(h.root, unix.O_TMPFILE|unix.O_RDWR, 0o600)
+	if err != nil {
+		t.Skipf("O_TMPFILE not supported here: %v", err)
+	}
+
+	f := os.NewFile(uintptr(fd), "anon")
+	defer f.Close()
+
+	for range 20 {
+		f.WriteString("tail output\n")
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// The marker proves the watch was live while the anonymous file changed.
+	h.write(t, "marker.php", "<?php echo 1;")
+	waitFor(t, "scan of the marker", func() bool { return h.scans("marker.php") >= 1 })
+
+	if n := h.mon.coal.events.Load(); n > 3 {
+		t.Errorf("the coalescer saw %d events; the anonymous file's must not reach it", n)
 	}
 }

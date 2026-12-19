@@ -118,7 +118,8 @@ sequenceDiagram
 | **Monitor** | `internal/monitor/` | Platform-specific FS events (inotify Linux, FSEvents macOS, fsnotify Windows), event coalescer, load throttle, burst (ransomware-like activity) alert |
 | **Protocol** | `internal/protocol/` | Binary wire format over TLS (unix socket or TCP) |
 | **Quarantine** | `internal/quarantine/` | Chunked AES-256-GCM encrypt, POSIX metadata capture, short-ID lookup |
-| **Updater** | `internal/updater/` | Download LMD/ClamAV signatures, version check, atomic install |
+| **Updater** | `internal/updater/` | Download LMD/ClamAV signatures and the cleaner rule pack, version check, atomic install |
+| **Disinfect** | `internal/disinfect/` | Read maldet cleaner rules as data; apply their `sed` expressions natively |
 | **Upgrade** | `internal/upgrade/` | Binary self-upgrade — GitHub Releases API, zip extraction, platform-specific swap |
 | **Scheduler** | `internal/scheduler/` | Cron-based update + scan scheduling |
 | **Notifier** | `internal/notifier/` | Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook), desktop popups (local feed) on quarantine events |
@@ -275,6 +276,12 @@ flowchart LR
     F --> G["Write<br/>.metadata.json"]
 ```
 
+### Cleaning (`Clean`, `internal/disinfect/`)
+
+With `quarantine.clean: true`, `scanner.Respond` first looks for a cleaner rule: each detection name loses its `{TYPE}` prefix and trailing `.N` (`{HEX}php.inject.n1zb.577` becomes `php.inject.n1zb`), and the folder `<signatures_dir>/clean/` is searched for that name and then `custom.<name>`. The rule files are maldet's bash scripts, but they are never executed: only the single-quoted `sed` expressions are read, and only `s/RE/TEXT/` (flag `g`), `/RE/d` and `/RE1/,/RE2/d` are understood. GNU basic regular expressions are rewritten to POSIX ERE and matched leftmost-longest like sed; a rule that needs anything else (`\<`, `\w`, a backreference, a `[\x41]` escape) is skipped, so it is never half applied, and `lmd-ng status` lists it. Only pattern-only detections are cleaned: a hash match is a known sample and is always quarantined. Archives are never cleaned.
+
+`QuarantineManager.Clean` opens the file through its pinned folder, writes the rewritten content to a private staging file in the quarantine folder (it keeps the original's extension, since web-shell scoring picks the language by it), and asks the caller to scan that copy with every engine. Only if nothing matches does it keep an encrypted backup of the original (marked `cleaned` in the metadata), write the copy beside the file with its owner and mode, and rename it over the original, but only while the original is still the same inode with the same size and mtime. A file written to meanwhile, or any failure, rolls the backup back and leaves the file as it was; `Respond` then continues with the usual quarantine or alert. A cleaned file is a new file (new inode, mtime now), as with `sed -i`. Cleaning is skipped, and `status` warns, when `heuristic_exclude_paths` or `hash_allowlist_paths` cover the quarantine folder: the copy would be checked less strictly than the file.
+
 ### Metadata Structure
 
 | Field | Source |
@@ -320,11 +327,11 @@ Minimum 4 characters. Scans `*.quarantined` files, extracts hex ID after last `.
 | `app` | `base_path` and the folders for signatures, clamav, quarantine and logs. Each folder has this one setting and is relative to `base_path` unless absolute, so setting `base_path` alone moves them all |
 | `logging` | Level, output mode, file path, lumberjack rotation |
 | `server` | Network (unix/tcp), socket path/address, backlog, connection pool, stream buffer limit, TLS |
-| `quarantine` | Enabled, path, encryption toggle + key, `max_file_size` (default `100M`, keep it at or above `scanner.archive.max_archive_size`) |
+| `quarantine` | Enabled, `clean` (disinfect files that have a cleaner rule), path, encryption toggle + key, `max_file_size` (default `100M`, keep it at or above `scanner.archive.max_archive_size`) |
 | `monitor` | Watch paths, exclude dirs (auto-appended: sigs, clamav, quarantine, logs), `settle_time`, `max_wait`, `max_pending`, `workers`, `burst_detection` |
 | `scanner` | ClamAV toggle + hex depth, file size/depth filters, max symlink depth, hex depth, CPU/concurrency limits (0 = automatic), `max_load`, `cache_size`, owner/regex filters, hash allowlist, scan-ignore patterns, enabled heuristics, `heuristic_action`, `heuristic_exclude_paths`, `ignore_signatures`, `trust_system_packages`, `archive` |
 | `scheduler` | Update interval (cron), scan interval (cron) |
-| `updater` | Auto-update, LMD URLs + checksum, ClamAV mirror/databases, binary auto-upgrade, release API |
+| `updater` | Auto-update, LMD URLs + checksum, cleaner rule pack URL, ClamAV mirror/databases, binary auto-upgrade, release API |
 | `notification` | Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook) |
 
 Files larger than `quarantine.max_file_size` are refused with `ErrFileTooLarge` and are **not** quarantined. The limit is a policy, not a memory bound: encryption and decryption stream in 64 KiB chunks, so raising it costs disk space only. Entries written before streaming (single `Nonce` in the metadata) are decrypted in memory and still capped by it.
@@ -345,7 +352,7 @@ On `SIGHUP` the daemon re-reads the YAML through the same `load()` used at start
 
 ## 6. Notification (`internal/notifier/`)
 
-Triggered on **every detection**: from the real-time monitor, scheduled scans and on-demand scans. Wording follows how far the match can be trusted and never shouts: *threat removed* (quarantined), *threat found* (hash match left in place) and *review suggested* (pattern match only: "may be a false alarm, nothing was changed", with the `lmd-ng allow` command). Every message ends with a next step. `Limiter` sends a finding that stays on disk once per 24 hours and folds more than 5 messages a minute into one summary. The same channels carry the "unusual document changes" notice from the burst check and `doctor --test-notify` messages.
+Triggered on **every detection**: from the real-time monitor, scheduled scans and on-demand scans. Wording follows how far the match can be trusted and never shouts: *threat removed* (quarantined), *threat cleaned* (injected code removed, original kept in quarantine), *threat found* (hash match left in place) and *review suggested* (pattern match only: "may be a false alarm, nothing was changed", with the `lmd-ng allow` command). Every message ends with a next step. `Limiter` sends a finding that stays on disk once per 24 hours and folds more than 5 messages a minute into one summary. The same channels carry the "unusual document changes" notice from the burst check and `doctor --test-notify` messages.
 
 | Provider | Implementation |
 |---|---|

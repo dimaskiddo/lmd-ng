@@ -265,7 +265,6 @@ func (im *inotifyMonitor) handle(ctx context.Context, ev inotifyEvent) {
 		fallthrough
 
 	case ev.mask&(unix.IN_CLOSE_WRITE|unix.IN_MODIFY) != 0:
-		log.Debug("File system event", "file", path, "backend", "inotify")
 		im.parent.event(ctx, path)
 	}
 }

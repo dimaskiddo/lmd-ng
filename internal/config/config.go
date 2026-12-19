@@ -115,6 +115,9 @@ type TLSConfig struct {
 // QuarantineConfig holds quarantine-related settings.
 type QuarantineConfig struct {
 	Enabled bool `yaml:"enabled" mapstructure:"enabled"`
+	// Clean removes the injected code from a file that has a cleaner rule,
+	// after the encrypted original is safe in quarantine. It needs Enabled.
+	Clean bool `yaml:"clean" mapstructure:"clean"`
 	// Path is app.quarantine_dir, filled in when the config loads: the folder
 	// has one setting, not two that could disagree.
 	Path             string `yaml:"-" mapstructure:"-"`
@@ -390,6 +393,7 @@ func (uc *UpdaterConfig) Validate() error {
 	for name, raw := range map[string]string{
 		"signature_pack_url":     uc.SignaturePackURL,
 		"signature_version_url":  uc.SignatureVersionURL,
+		"clean_pack_url":         uc.CleanPackURL,
 		"signature_checksum_url": uc.SignatureChecksumURL,
 		"clamav_mirror_url":      uc.ClamAVMirrorURL,
 		"release_api_url":        uc.ReleaseAPIURL,
@@ -477,6 +481,9 @@ type UpdaterConfig struct {
 	RemoteURITimeout     string `yaml:"remote_uri_timeout" mapstructure:"remote_uri_timeout"`
 	SignaturePackURL     string `yaml:"signature_pack_url" mapstructure:"signature_pack_url"`
 	SignatureVersionURL  string `yaml:"signature_version_url" mapstructure:"signature_version_url"`
+	// CleanPackURL is the cleaner rule pack (sed expressions, never run as
+	// scripts). Its checksum is found like the signature pack's.
+	CleanPackURL string `yaml:"clean_pack_url" mapstructure:"clean_pack_url"`
 	// SignatureChecksumSuffix is appended to SignaturePackURL to locate the
 	// archive's checksum file on the CDN (e.g. ".sha256"). The RFXN CDN
 	// publishes maldet-sigpack.tgz.sha256, so the checksum URL is derived
@@ -589,6 +596,7 @@ func setDefaultConfig(config *Config) {
 	config.Server.TLS.CertsDir = filepath.Join(config.App.BasePath, "certs")
 
 	config.Quarantine.Enabled = true
+	config.Quarantine.Clean = false
 	config.Quarantine.Path = config.App.QuarantineDir
 	config.Quarantine.EnableEncryption = true
 	config.Quarantine.EncryptionKey = DefaultEncryptionKey
@@ -685,6 +693,7 @@ func setDefaultConfig(config *Config) {
 
 	config.Updater.SignaturePackURL = "https://cdn.rfxn.com/downloads/maldet-sigpack.tgz"
 	config.Updater.SignatureVersionURL = "https://cdn.rfxn.com/downloads/maldet.sigs.ver"
+	config.Updater.CleanPackURL = "https://cdn.rfxn.com/downloads/maldet-cleanv2.tgz"
 	config.Updater.SignatureChecksumSuffix = ".sha256"
 	config.Updater.SignatureChecksumURL = ""
 
@@ -761,6 +770,9 @@ const ScanTempPrefix = "lmd-scan-"
 // archive entries and the upgrade download. It is inside the application's own
 // folder, not a system temp folder.
 func (c *Config) ScanTempDir() string { return filepath.Join(c.App.BasePath, "tmp") }
+
+// CleanRulesDir holds the cleaner rules, beside the signatures they belong to.
+func (c *Config) CleanRulesDir() string { return filepath.Join(c.App.SignaturesDir, "clean") }
 
 // EnsureDirectories creates all required application directories.
 func EnsureDirectories(cfg *Config) error {

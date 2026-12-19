@@ -43,6 +43,6 @@ func FromDetection(d notifier.Detection) Alert {
 	return Alert{
 		Title:  d.Title(),
 		Body:   util.CutRunes(b.String(), maxBody),
-		Urgent: d.Burst == "" && !d.Test && d.Count == 0 && !d.Quarantined && !d.Heuristic,
+		Urgent: d.Burst == "" && !d.Test && d.Count == 0 && !d.Quarantined && !d.Cleaned && !d.Heuristic,
 	}
 }

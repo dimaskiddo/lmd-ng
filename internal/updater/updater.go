@@ -11,11 +11,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
+	"github.com/dimaskiddo/lmd-ng/internal/disinfect"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/internal/util"
 	"github.com/dimaskiddo/lmd-ng/pkg/clamav"
@@ -68,6 +70,13 @@ func (u *Updater) Update(ctx context.Context) (bool, error) {
 		}
 
 		changed = changed || didUpdate
+
+		// A rule pack that cannot be fetched only disables cleaning.
+		if err == nil && u.cfg.Quarantine.Clean && (didUpdate || !hasStockRules(u.cfg.CleanRulesDir())) {
+			if cleanErr := u.updateCleanRules(ctx); cleanErr != nil {
+				log.Warn("Cleaner rule update failed", "error", cleanErr)
+			}
+		}
 	}
 
 	if u.cfg.Updater.ClamAVUpdateEnabled && u.cfg.Scanner.ClamAVEnabled {
@@ -130,7 +139,7 @@ func (u *Updater) updateLMDSignatures(ctx context.Context) (bool, error) {
 	// URL is derived from signature_pack_url (a sibling .sha256/.md5 file), so no
 	// manual configuration is required. An explicit signature_checksum_url, if
 	// set, takes precedence.
-	if err := u.verifySignaturePackChecksum(ctx, packagePath); err != nil {
+	if err := u.verifyChecksum(ctx, u.cfg.Updater.SignaturePackURL, u.cfg.Updater.SignatureChecksumURL, packagePath); err != nil {
 		return false, fmt.Errorf("signature pack checksum verification failed: %w", err)
 	}
 	log.Info("Signature pack checksum verified")
@@ -353,44 +362,43 @@ func notOlder(downloaded, installed string) error {
 	return nil
 }
 
-// verifySignaturePackChecksum verifies the downloaded pack against the CDN checksum.
-func (u *Updater) verifySignaturePackChecksum(ctx context.Context, packPath string) error {
-	checksumURL, expected, err := u.fetchSigpackChecksum(ctx)
+// verifyChecksum verifies a downloaded pack against the CDN checksum.
+func (u *Updater) verifyChecksum(ctx context.Context, packURL, explicitURL, packPath string) error {
+	checksumURL, expected, err := u.fetchChecksum(ctx, packURL, explicitURL)
 	if err != nil {
 		return err
 	}
 	if expected == "" {
 		return fmt.Errorf("no checksum found for %s at %s", filepath.Base(packPath), checksumURL)
 	}
-	log.Debug("Sigpack checksum located", "url", checksumURL, "hash", expected[:min(16, len(expected))]+"...")
+	log.Debug("Pack checksum located", "url", checksumURL, "hash", expected[:min(16, len(expected))]+"...")
 
 	actual, err := util.FileDigest(packPath, len(expected))
 	if err != nil {
-		return fmt.Errorf("cannot hash signature pack: %w", err)
+		return fmt.Errorf("cannot hash %s: %w", filepath.Base(packPath), err)
 	}
 
 	if actual != expected {
-		return fmt.Errorf("signature pack checksum mismatch: expected %s, got %s", expected, actual)
+		return fmt.Errorf("checksum mismatch for %s: expected %s, got %s", filepath.Base(packURL), expected, actual)
 	}
 	return nil
 }
 
-// fetchSigpackChecksum returns the checksum URL and expected hex digest for the
-// signature pack, trying sources in priority order (explicit URL, derived
-// suffix, .md5 fallback). Returns an error when no reachable source lists the
-// pack filename.
-func (u *Updater) fetchSigpackChecksum(ctx context.Context) (url, expected string, err error) {
-	base := filepath.Base(u.cfg.Updater.SignaturePackURL)
+// fetchChecksum returns the checksum URL and expected hex digest for a pack,
+// trying sources in priority order (explicit URL, derived suffix, .md5
+// fallback). Returns an error when no reachable source lists the pack filename.
+func (u *Updater) fetchChecksum(ctx context.Context, packURL, explicitURL string) (url, expected string, err error) {
+	base := filepath.Base(packURL)
 
 	var candidates []string
-	if u.cfg.Updater.SignatureChecksumURL != "" {
-		candidates = append(candidates, u.cfg.Updater.SignatureChecksumURL)
+	if explicitURL != "" {
+		candidates = append(candidates, explicitURL)
 	}
 	if s := u.cfg.Updater.SignatureChecksumSuffix; s != "" {
-		candidates = append(candidates, u.cfg.Updater.SignaturePackURL+s)
+		candidates = append(candidates, packURL+s)
 	}
 	// MD5 only when the stronger .sha256 sibling does not exist.
-	candidates = append(candidates, u.cfg.Updater.SignaturePackURL+".md5")
+	candidates = append(candidates, packURL+".md5")
 
 	for _, cand := range candidates {
 		if cand == "" {
@@ -422,6 +430,114 @@ func (u *Updater) fetchSigpackChecksum(ctx context.Context) (url, expected strin
 	}
 
 	return "", "", fmt.Errorf("no checksum source available for %s", base)
+}
+
+// Cleaner rule pack limits: the real pack is about 1 KiB.
+const (
+	maxCleanPackSize = 1 << 20
+	maxCleanRuleSize = 64 << 10
+)
+
+// cleanRuleName is a stock rule file name; "custom." names belong to the
+// operator and are never overwritten.
+var cleanRuleName = regexp.MustCompile(`^clean/([A-Za-z0-9][A-Za-z0-9._-]*)$`)
+
+// hasStockRules reports whether dir holds any rule other than the operator's.
+func hasStockRules(dir string) bool {
+	entries, _ := os.ReadDir(dir)
+
+	for _, e := range entries {
+		if e.Type().IsRegular() && !strings.HasPrefix(e.Name(), disinfect.CustomPrefix) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// updateCleanRules downloads and installs the cleaner rule pack. Rules are
+// data for the disinfect package; nothing in the pack is ever executed.
+func (u *Updater) updateCleanRules(ctx context.Context) error {
+	packURL := u.cfg.Updater.CleanPackURL
+	if packURL == "" {
+		return nil
+	}
+
+	dir := u.cfg.CleanRulesDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("failed to create %s: %w", dir, err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, packURL, nil)
+	if err != nil {
+		return fmt.Errorf("failed to create HTTP request for %s: %w", packURL, err)
+	}
+
+	packPath, err := u.fetchToTemp(req, u.cfg.App.SignaturesDir, "cleanpack-*.tmp", maxCleanPackSize)
+	if err != nil {
+		return fmt.Errorf("failed to download %s: %w", packURL, err)
+	}
+	defer os.Remove(packPath)
+
+	if err := u.verifyChecksum(ctx, packURL, "", packPath); err != nil {
+		return err
+	}
+
+	n, err := extractCleanRules(packPath, dir)
+	if err != nil {
+		return err
+	}
+
+	log.Info("Cleaner rules updated", "rules", n)
+
+	return nil
+}
+
+// extractCleanRules installs the regular "clean/<name>" entries of a rule pack
+// and returns how many it wrote. Files already in dir stay, as the original
+// maldet update does.
+func extractCleanRules(archivePath, dir string) (int, error) {
+	file, err := os.Open(archivePath)
+	if err != nil {
+		return 0, err
+	}
+	defer file.Close()
+
+	gz, err := gzip.NewReader(file)
+	if err != nil {
+		return 0, fmt.Errorf("failed to read %s: %w", filepath.Base(archivePath), err)
+	}
+	defer gz.Close()
+
+	tr := tar.NewReader(gz)
+	written := 0
+
+	for {
+		header, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return written, nil
+		}
+
+		if err != nil {
+			return written, fmt.Errorf("failed to read the rule pack: %w", err)
+		}
+
+		m := cleanRuleName.FindStringSubmatch(strings.TrimPrefix(header.Name, "./"))
+		if header.Typeflag != tar.TypeReg || m == nil || strings.HasPrefix(m[1], disinfect.CustomPrefix) {
+			continue
+		}
+
+		if header.Size > maxCleanRuleSize {
+			log.Warn("Skipping oversized cleaner rule", "rule", m[1], "bytes", header.Size)
+			continue
+		}
+
+		if err := writeExtractedFile(filepath.Join(dir, m[1]), tr); err != nil {
+			return written, err
+		}
+
+		written++
+	}
 }
 
 // extractTarGz extracts a .tar.gz archive to a destination directory.

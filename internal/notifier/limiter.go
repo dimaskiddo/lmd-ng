@@ -59,9 +59,9 @@ func (l *Limiter) SendDetection(ctx context.Context, d Detection) error {
 
 	l.mu.Lock()
 
-	// A quarantined file is gone, so a repeat is a new file. One that stays is
-	// found again on every scan.
-	if !d.Quarantined {
+	// A quarantined or cleaned file is no longer infected, so a repeat is a new
+	// infection. One that stays is found again on every scan.
+	if !d.Quarantined && !d.Cleaned {
 		key = d.FilePath + "\x00" + d.Entry + "\x00" + d.Signature
 		if at, ok := l.seen[key]; ok && now.Sub(at) < repeatTTL {
 			l.mu.Unlock()

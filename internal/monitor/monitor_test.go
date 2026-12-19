@@ -37,9 +37,9 @@ func newTestMonitor(cfg *config.Config, scan ScanFunc, n notifier.Notifier) *Mon
 
 func TestMonitorScansSettledFilesOnceAndStopsCleanly(t *testing.T) {
 	var scans atomic.Int64
-	m := newTestMonitor(&config.Config{}, func(ctx context.Context, p string) ([]*scanner.ScanResult, bool) {
+	m := newTestMonitor(&config.Config{}, func(ctx context.Context, p string) ([]*scanner.ScanResult, scanner.Action) {
 		scans.Add(1)
-		return nil, false
+		return nil, scanner.ActionNone
 	}, nil)
 
 	dir := t.TempDir()
@@ -109,11 +109,11 @@ func TestScanNewTreeScansFilesInMovedInDirectory(t *testing.T) {
 
 	var mu sync.Mutex
 	var scanned []string
-	m := newTestMonitor(cfg, func(ctx context.Context, p string) ([]*scanner.ScanResult, bool) {
+	m := newTestMonitor(cfg, func(ctx context.Context, p string) ([]*scanner.ScanResult, scanner.Action) {
 		mu.Lock()
 		scanned = append(scanned, filepath.Base(p))
 		mu.Unlock()
-		return nil, false
+		return nil, scanner.ActionNone
 	}, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -162,24 +162,41 @@ func (r *recorder) SendDetection(_ context.Context, d notifier.Detection) error 
 
 func TestScanAndNotifyReportsUnquarantinedDetections(t *testing.T) {
 	rec := &recorder{}
-	m := newTestMonitor(&config.Config{}, func(ctx context.Context, p string) ([]*scanner.ScanResult, bool) {
-		return []*scanner.ScanResult{{SignatureName: "Sig.X"}}, p == "/quarantined"
+	m := newTestMonitor(&config.Config{}, func(ctx context.Context, p string) ([]*scanner.ScanResult, scanner.Action) {
+		action := scanner.ActionNone
+
+		switch p {
+		case "/quarantined":
+			action = scanner.ActionQuarantined
+		case "/cleaned":
+			action = scanner.ActionCleaned
+		}
+
+		return []*scanner.ScanResult{{SignatureName: "Sig.X"}}, action
 	}, rec)
 
-	m.scanAndNotify(context.Background(), "/quarantined")
-	m.scanAndNotify(context.Background(), "/kept")
+	for _, p := range []string{"/quarantined", "/cleaned", "/kept"} {
+		m.scanAndNotify(context.Background(), p)
+	}
+
 	m.wg.Wait()
 
-	if len(rec.got) != 2 {
-		t.Fatalf("got %d notifications, want 2", len(rec.got))
+	if len(rec.got) != 3 {
+		t.Fatalf("got %d notifications, want 3", len(rec.got))
 	}
 
-	byPath := map[string]bool{}
+	type state struct{ quarantined, cleaned bool }
+
+	byPath := map[string]state{}
 	for _, d := range rec.got {
-		byPath[d.FilePath] = d.Quarantined
+		byPath[d.FilePath] = state{d.Quarantined, d.Cleaned}
 	}
-	if !byPath["/quarantined"] || byPath["/kept"] {
-		t.Fatalf("quarantine state wrong: %v", byPath)
+
+	want := map[string]state{"/quarantined": {true, false}, "/cleaned": {false, true}, "/kept": {}}
+	for p, w := range want {
+		if byPath[p] != w {
+			t.Fatalf("%s: got %+v, want %+v", p, byPath[p], w)
+		}
 	}
 }
 
@@ -204,5 +221,33 @@ func TestInScopeFollowsWatchedFoldersAndExclusions(t *testing.T) {
 		if got := m.InScope(path); got != want {
 			t.Errorf("InScope(%s) = %v, want %v", path, got, want)
 		}
+	}
+}
+
+func TestEventDropsAnonymousTempButKeepsRealHashNamedFile(t *testing.T) {
+	m := newTestMonitor(&config.Config{}, nil, nil)
+	dir := t.TempDir()
+
+	m.event(context.Background(), filepath.Join(dir, "#32117"))
+
+	if n := m.coal.events.Load(); n != 0 {
+		t.Fatalf("a #<number> name with no file behind it reached the coalescer (%d events)", n)
+	}
+
+	real := filepath.Join(dir, "#32117")
+	if err := os.WriteFile(real, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m.event(context.Background(), real)
+
+	if n := m.coal.events.Load(); n != 1 {
+		t.Fatalf("a real file named #32117 must still be scanned, got %d events", n)
+	}
+
+	m.event(context.Background(), filepath.Join(dir, "#notes"))
+
+	if n := m.coal.events.Load(); n != 2 {
+		t.Fatalf("a missing file with another # name is not an O_TMPFILE name, got %d events", n)
 	}
 }

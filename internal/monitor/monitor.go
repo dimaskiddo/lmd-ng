@@ -22,9 +22,8 @@ import (
 	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
 
-// ScanFunc scans one file and returns the results and whether the file was
-// quarantined.
-type ScanFunc func(ctx context.Context, filePath string) ([]*scanner.ScanResult, bool)
+// ScanFunc scans one file and returns the results and what was done to the file.
+type ScanFunc func(ctx context.Context, filePath string) ([]*scanner.ScanResult, scanner.Action)
 
 // Monitor turns file system events into scans. Events go through a coalescer,
 // so a file is scanned once, after it stops changing. The backend is inotify on
@@ -180,9 +179,29 @@ func (m *Monitor) startWorkers(ctx context.Context) {
 // event schedules the path of a file system event. A full coalescer loses the
 // event, so a later re-check picks the file up.
 func (m *Monitor) event(ctx context.Context, path string) {
+	if isAnonTemp(path) {
+		return
+	}
+
+	log.Debug("File system event", "file", path)
+
 	if !m.coal.touch(path) && ctx.Err() == nil {
 		m.requestRecheck(ctx, time.Now().Add(-recheckSlack))
 	}
+}
+
+// isAnonTemp reports an event for an O_TMPFILE inode (a pager, tail or tmpfile()
+// buffer). The kernel names it "#<inode>" but gives it no directory entry, so
+// it can never be opened again; a real file with such a name still exists.
+func isAnonTemp(path string) bool {
+	name := filepath.Base(path)
+	if len(name) < 2 || name[0] != '#' || strings.TrimFunc(name[1:], func(r rune) bool { return r >= '0' && r <= '9' }) != "" {
+		return false
+	}
+
+	_, err := os.Lstat(path)
+
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // enqueueDir hands directory work to the directory worker.
@@ -353,12 +372,12 @@ func (m *Monitor) onBurst(a BurstAlert) {
 
 // scanAndNotify scans one file and notifies on every detection, quarantined or not.
 func (m *Monitor) scanAndNotify(ctx context.Context, path string) {
-	results, quarantined := m.scanFunc(ctx, path)
+	results, action := m.scanFunc(ctx, path)
 	if len(results) == 0 || m.notifier == nil {
 		return
 	}
 
-	detection := scanner.NewDetection(path, results, quarantined)
+	detection := scanner.NewDetection(path, results, action)
 
 	// The alert for the last detections must survive a shutdown.
 	notifyCtx := context.WithoutCancel(ctx)

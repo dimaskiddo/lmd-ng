@@ -105,7 +105,7 @@ func TestRespond(t *testing.T) {
 		cfg := &config.Config{}
 		fq, rn := &fakeQuarantine{}, &recordNotifier{}
 
-		if Respond(context.Background(), cfg, fq, rn, "/x", results) {
+		if Respond(context.Background(), cfg, fq, rn, "/x", results, nil) != ActionNone {
 			t.Error("must report not quarantined")
 		}
 		if len(fq.paths) != 0 || len(rn.got) != 1 || rn.got[0].Quarantined {
@@ -118,7 +118,7 @@ func TestRespond(t *testing.T) {
 		cfg.Quarantine.Enabled = true
 		fq, rn := &fakeQuarantine{}, &recordNotifier{}
 
-		if !Respond(context.Background(), cfg, fq, rn, "/x", results) {
+		if Respond(context.Background(), cfg, fq, rn, "/x", results, nil) != ActionQuarantined {
 			t.Error("must report quarantined")
 		}
 		if len(rn.got) != 1 || !rn.got[0].Quarantined || rn.got[0].Signature != "Sig.A" {
@@ -131,7 +131,7 @@ func TestRespond(t *testing.T) {
 		cfg.Quarantine.Enabled = true
 		fq, rn := &fakeQuarantine{err: errors.New("disk full")}, &recordNotifier{}
 
-		if Respond(context.Background(), cfg, fq, rn, "/x", results) {
+		if Respond(context.Background(), cfg, fq, rn, "/x", results, nil) != ActionNone {
 			t.Error("must report not quarantined")
 		}
 		if len(rn.got) != 1 || rn.got[0].Quarantined {
@@ -146,7 +146,7 @@ func TestRespond(t *testing.T) {
 		fq, rn := &fakeQuarantine{}, &recordNotifier{}
 
 		heuristic := []*ScanResult{{SignatureName: "php.shell", SignatureType: "HEX"}, {SignatureName: "Win.X", SignatureType: "ClamAV-NDB"}}
-		if Respond(context.Background(), cfg, fq, rn, "/x", heuristic) {
+		if Respond(context.Background(), cfg, fq, rn, "/x", heuristic, nil) != ActionNone {
 			t.Error("a heuristic-only match must not be quarantined")
 		}
 		if len(fq.paths) != 0 || len(rn.got) != 1 || !rn.got[0].Heuristic || rn.got[0].Quarantined {
@@ -160,7 +160,7 @@ func TestRespond(t *testing.T) {
 		cfg.Scanner.HeuristicAction = "quarantine"
 		fq, rn := &fakeQuarantine{}, &recordNotifier{}
 
-		if !Respond(context.Background(), cfg, fq, rn, "/x", []*ScanResult{{SignatureName: "php.shell", SignatureType: "HEX"}}) {
+		if Respond(context.Background(), cfg, fq, rn, "/x", []*ScanResult{{SignatureName: "php.shell", SignatureType: "HEX"}}, nil) != ActionQuarantined {
 			t.Error("heuristic_action=quarantine must quarantine")
 		}
 	})
@@ -172,7 +172,7 @@ func TestRespond(t *testing.T) {
 		fq, rn := &fakeQuarantine{}, &recordNotifier{}
 
 		mixed := []*ScanResult{{SignatureName: "php.shell", SignatureType: "HEX"}, {SignatureName: "Known.Bad", SignatureType: "MD5"}}
-		if !Respond(context.Background(), cfg, fq, rn, "/x", mixed) {
+		if Respond(context.Background(), cfg, fq, rn, "/x", mixed, nil) != ActionQuarantined {
 			t.Fatal("a file with a hash match must be quarantined")
 		}
 		if rn.got[0].Heuristic || rn.got[0].Signature != "Known.Bad" {
@@ -182,7 +182,7 @@ func TestRespond(t *testing.T) {
 
 	t.Run("nil notifier", func(t *testing.T) {
 		cfg := &config.Config{}
-		Respond(context.Background(), cfg, nil, nil, "/x", results)
+		Respond(context.Background(), cfg, nil, nil, "/x", results, nil)
 	})
 }
 

@@ -25,7 +25,7 @@ func testRTP(t *testing.T) *RTP {
 	cfg.Monitor.MaxPending = 10
 	cfg.Scanner.ConcurrencyLimit = 1
 
-	mon, err := monitor.NewMonitor(cfg, func(context.Context, string) ([]*scanner.ScanResult, bool) { return nil, false }, nil)
+	mon, err := monitor.NewMonitor(cfg, func(context.Context, string) ([]*scanner.ScanResult, scanner.Action) { return nil, scanner.ActionNone }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -101,7 +101,7 @@ func TestArchiveWithMaliciousEntryIsDetectedAsTheArchive(t *testing.T) {
 		t.Errorf("result = %+v (entry %q id %q ok %v); the archive itself must be the reported file", r, entry, id, ok)
 	}
 
-	if got := NewDetection(r.FilePath, res, true); got.Entry != "dir/payload.php" || got.Heuristic {
+	if got := NewDetection(r.FilePath, res, ActionQuarantined); got.Entry != "dir/payload.php" || got.Heuristic {
 		t.Errorf("detection = %+v", got)
 	}
 }

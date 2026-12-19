@@ -106,7 +106,7 @@ func runDBSScan(ctx context.Context, dbsClient *dbs.Client, scanPath string) err
 
 	hits, walkErr := scanner.ScanTree(ctx, walker, scanPath, cfg.Scanner.ConcurrencyLimit, dbsClient.ScanFile,
 		func(ctx context.Context, path string, results []*scanner.ScanResult) {
-			scanner.Respond(ctx, cfg, qMgr, n, path, results)
+			scanner.Respond(ctx, cfg, qMgr, n, path, results, dbsClient.ScanFile)
 		})
 
 	return finishScan(ctx, n, hits, walkErr)
@@ -131,7 +131,7 @@ func runLocalScan(ctx context.Context, scanPath string) error {
 
 	coordinator := scanner.NewScanCoordinator(cfg, walker, engines)
 	results, err := coordinator.StartScan(ctx, scanPath, func(ctx context.Context, path string, results []*scanner.ScanResult) {
-		scanner.Respond(ctx, cfg, qMgr, n, path, results)
+		scanner.Respond(ctx, cfg, qMgr, n, path, results, coordinator.ScanFile)
 	})
 
 	return finishScan(ctx, n, int64(len(results)), err)

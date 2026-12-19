@@ -156,7 +156,7 @@ func (s *ScanScheduler) runScan(cfg *config.Config) {
 
 		hits, err := scanner.ScanTree(ctx, walker, root, cfg.Scanner.ConcurrencyLimit, s.scanFile,
 			func(ctx context.Context, path string, results []*scanner.ScanResult) {
-				scanner.Respond(ctx, cfg, s.quarantine, s.notifier, path, results)
+				scanner.Respond(ctx, cfg, s.quarantine, s.notifier, path, results, s.scanFile)
 			})
 		if err != nil {
 			log.Error("Scheduled scan job failed", "path", root, "error", err)

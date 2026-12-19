@@ -92,7 +92,6 @@ func (om *otherMonitor) handleEvent(ctx context.Context, name string, op fsnotif
 		return
 	}
 
-	log.Debug("File system event", "file", name, "event", op.String())
 	om.parent.event(ctx, name)
 }
 

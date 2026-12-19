@@ -226,3 +226,37 @@ func TestAFailedSummaryDoesNotMuteTheFindingsItHeld(t *testing.T) {
 		t.Error("a finding whose summary never arrived stayed muted")
 	}
 }
+
+func TestLimiterNeverHidesRepeatedCleanings(t *testing.T) {
+	s, clock := &sink{}, time.Now()
+	l := newTestLimiter(s, &clock)
+
+	d := Detection{FilePath: "/up/a.php", Signature: "Sig", Cleaned: true}
+	for range 3 {
+		l.SendDetection(context.Background(), d)
+	}
+
+	if s.count() != 3 {
+		t.Fatalf("a cleaned file is infected again each time, got %d of 3 notices", s.count())
+	}
+}
+
+func TestACleanedFileReadsAsHandledAndCalm(t *testing.T) {
+	d := Detection{FilePath: "/up/a.php", Signature: "php.inject.n1zb.1", Cleaned: true}
+
+	if got := d.Title(); got != "LMD-NG: threat cleaned" {
+		t.Errorf("title = %q", got)
+	}
+
+	if s := d.Summary("web1"); !strings.Contains(s, "removed") || strings.Contains(s, "quarantine.") {
+		t.Errorf("summary = %q", s)
+	}
+
+	if a := d.Advice(); !strings.Contains(a, "lmd-ng quarantine list") {
+		t.Errorf("advice = %q", a)
+	}
+
+	if d.tone() != toneRemoved {
+		t.Errorf("tone = %v", d.tone())
+	}
+}

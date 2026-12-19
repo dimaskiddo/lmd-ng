@@ -89,8 +89,13 @@ func quarantineListCmd() *cobra.Command {
 					engine = "manual"
 				}
 
+				detection := util.CleanLabel(e.DetectionInfo, listLabelMax)
+				if e.Cleaned {
+					detection += " [cleaned]"
+				}
+
 				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-					e.ShortID, util.CleanLabel(e.OriginalPath, listLabelMax), util.CleanLabel(e.DetectionInfo, listLabelMax),
+					e.ShortID, util.CleanLabel(e.OriginalPath, listLabelMax), detection,
 					util.CleanLabel(engine, 256), mode, owner, quarantinedAt, encrypted)
 			}
 
@@ -170,7 +175,9 @@ analysis but REMAINS in quarantine (evidence preserved); the original path is
 written to <path>.original-path.txt so it is not lost.
 
 An existing file at the target is never overwritten unless --force is given,
-and a symlink at the target is always refused.
+and a symlink at the target is always refused. An entry marked [cleaned] is the
+infected original of a file that was cleaned in place, so restoring it over
+the cleaned file needs --force.
 
 The argument can be:
   - A short ID (shown in 'quarantine list', minimum 4 chars)

@@ -163,6 +163,33 @@ func TestWarningsKeepTheVerdictButChangeTheExitCode(t *testing.T) {
 		"signatures too old": func(e *Env) { e.LastUpdate = func() time.Time { return now.Add(-9 * 24 * time.Hour) } },
 		"never updated":      func(e *Env) { e.LastUpdate = func() time.Time { return time.Time{} } },
 		"default key":        func(e *Env) { e.Cfg.Quarantine.EncryptionKey = config.DefaultEncryptionKey },
+		"cleaning without rules": func(e *Env) {
+			e.Cfg.Quarantine.Clean = true
+			e.Cfg.App.SignaturesDir = t.TempDir()
+		},
+		"cleaning where the copy is checked less": func(e *Env) {
+			e.Cfg.Quarantine.Clean = true
+			e.Cfg.Quarantine.Path = t.TempDir()
+			e.Cfg.Scanner.HashAllowlistPaths = []string{e.Cfg.Quarantine.Path}
+		},
+		"cleaning with an unusable rule": func(e *Env) {
+			e.Cfg.Quarantine.Clean = true
+			e.Cfg.App.SignaturesDir = t.TempDir()
+
+			if err := os.MkdirAll(e.Cfg.CleanRulesDir(), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			for name, body := range map[string]string{"perl.rule": "perl -pi -e 's/x//' \"$1\"\n", "good.rule": "sed -i 's/x//' \"$1\"\n"} {
+				if err := os.WriteFile(e.Cfg.CleanRulesDir()+"/"+name, []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		},
+		"cleaning without quarantine": func(e *Env) {
+			e.Cfg.Quarantine.Clean = true
+			e.Cfg.Quarantine.Enabled = false
+		},
 		"clamav missing": func(e *Env) {
 			e.Cfg.Scanner.ClamAVEnabled = true
 			e.CVDVersion = func(string) (int, error) { return 0, fs.ErrNotExist }
@@ -355,5 +382,57 @@ func TestClamAVStatusReadsTheNewerOfCvdAndCld(t *testing.T) {
 
 	if it := find(Collect(context.Background(), env), "ClamAV signatures"); it == nil || !strings.Contains(it.Value, "daily 28000") || it.Severity != Warn {
 		t.Errorf("a database that only exists as .cld must be found, and the missing main flagged: %+v", it)
+	}
+}
+
+func TestCleaningWithRulesIsHealthy(t *testing.T) {
+	env := healthy()
+	env.Cfg.Quarantine.Clean = true
+	env.Cfg.App.SignaturesDir = t.TempDir()
+
+	if err := os.MkdirAll(env.Cfg.CleanRulesDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(env.Cfg.CleanRulesDir()+"/php.inject.n1zb", []byte("sed -i 's/x//' \"$1\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r := Collect(context.Background(), env)
+	if r.Verdict != Protected || r.ExitCode() != 0 {
+		t.Fatalf("verdict %s exit %d", r.Verdict, r.ExitCode())
+	}
+
+	var found bool
+
+	for _, it := range r.Items {
+		if it.Label == "Cleaning" {
+			found = it.Value == "on, 1 rule"
+		}
+	}
+
+	if !found {
+		t.Fatalf("no \"on, 1 rule\" item in %+v", r.Items)
+	}
+}
+
+func TestCleaningNamesTheRulesItCannotUse(t *testing.T) {
+	env := healthy()
+	env.Cfg.Quarantine.Clean = true
+	env.Cfg.App.SignaturesDir = t.TempDir()
+
+	if err := os.MkdirAll(env.Cfg.CleanRulesDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, body := range map[string]string{"perl.rule": "perl -pi -e 's/x//' \"$1\"\n", "good.rule": "sed -i 's/x//' \"$1\"\n"} {
+		if err := os.WriteFile(env.Cfg.CleanRulesDir()+"/"+name, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	it := find(Collect(context.Background(), env), "Cleaning")
+	if it == nil || it.Severity != Warn || it.Value != "on, 1 rule, perl.rule cannot be used" {
+		t.Fatalf("%+v", it)
 	}
 }

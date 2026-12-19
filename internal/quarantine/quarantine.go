@@ -47,6 +47,13 @@ var (
 
 	// ErrUnsafeTarget is returned when a restore target is, or sits below, a symlink.
 	ErrUnsafeTarget = errors.New("refusing to restore through a symlink")
+
+	// ErrNotCleaned is returned when a cleaning attempt leaves the file as it
+	// was: nothing to remove, nothing left, or the result still matches.
+	ErrNotCleaned = errors.New("file could not be cleaned")
+
+	// errChanged is returned when the file was written to while it was cleaned.
+	errChanged = errors.New("file changed while it was being cleaned")
 )
 
 // IsQuarantineArtifact reports whether path lies inside the quarantine
@@ -75,6 +82,10 @@ type Metadata struct {
 
 	QuarantinedAt time.Time `json:"quarantined_at"`
 
+	// Cleaned marks the backup of a file that was cleaned in place. The file at
+	// OriginalPath is the cleaned copy, so a restore needs force.
+	Cleaned bool `json:"cleaned,omitempty"`
+
 	// EncryptionKey is the file key wrapped with the master key. ChunkSize marks
 	// the streamed format; entries from older versions carry a single Nonce for
 	// the whole file instead.
@@ -96,15 +107,25 @@ type ListEntry struct {
 	DetectionInfo   string
 	DetectionEngine string
 	Encrypted       bool
+	Cleaned         bool
 	FileMode        string
 	Username        string
 	GroupName       string
 	QuarantinedAt   time.Time
 }
 
+// RewriteFunc copies src to dst without the injected code and reports whether
+// it removed anything.
+type RewriteFunc func(src io.Reader, dst io.Writer) (changed bool, err error)
+
+// VerifyFunc scans the cleaned copy at path. An error means it still matches,
+// or could not be checked, and must not replace the original.
+type VerifyFunc func(ctx context.Context, path string) error
+
 // Manager defines the interface for quarantine operations.
 type Manager interface {
 	Quarantine(ctx context.Context, filePath string, detectionInfo string, detectionEngine string) (string, error)
+	Clean(ctx context.Context, filePath string, detectionInfo string, detectionEngine string, rewrite RewriteFunc, verify VerifyFunc) (string, error)
 	Restore(ctx context.Context, quarantinePath string, force bool) (string, error)
 	List(ctx context.Context) ([]ListEntry, error)
 	ResolveByID(id string) (string, error)
@@ -146,7 +167,7 @@ func (qm *QuarantineManager) sweepStaging() {
 
 	for _, e := range entries {
 		name := e.Name()
-		if e.IsDir() || !(strings.HasPrefix(name, "q-") || strings.HasPrefix(name, ".lmd-")) || !strings.HasSuffix(name, ".tmp") {
+		if e.IsDir() || !isStagingName(name) {
 			continue
 		}
 
@@ -158,12 +179,41 @@ func (qm *QuarantineManager) sweepStaging() {
 	}
 }
 
-// Quarantine moves a file to quarantine, captures its full POSIX metadata,
-// sets restrictive permissions, and optionally encrypts it. Symlinks are
-// resolved so the real file is quarantined, not just the link.
-func (qm *QuarantineManager) Quarantine(ctx context.Context, filePath string, detectionInfo string, detectionEngine string) (string, error) {
+// maxStagingExt bounds the extension a cleaning copy keeps from its original.
+const maxStagingExt = 16
+
+// isStagingName matches q-*.tmp and q-*.tmp<ext> (cleaning copies) and
+// .lmd-*.tmp. Entries and metadata end in a quarantine suffix, never in .tmp.
+func isStagingName(name string) bool {
+	if !strings.HasPrefix(name, "q-") && !strings.HasPrefix(name, ".lmd-") {
+		return false
+	}
+
+	return strings.HasSuffix(name, ".tmp") || strings.HasSuffix(strings.TrimSuffix(name, filepath.Ext(name)), ".tmp")
+}
+
+// target is a file opened for quarantine through its pinned folder, so a path
+// component swapped afterwards cannot redirect the copy, the removal or the
+// replacement to another file.
+type target struct {
+	root    *os.Root
+	base    string
+	src     *os.File
+	info    os.FileInfo
+	path    string
+	maxSize int64
+}
+
+func (t *target) close() {
+	t.src.Close()
+	t.root.Close()
+}
+
+// openTarget prepares the quarantine folder and opens filePath, resolving
+// symlinks so the real file is handled, not just the link.
+func (qm *QuarantineManager) openTarget(filePath string) (*target, error) {
 	if err := os.MkdirAll(qm.cfg.Path, 0o700); err != nil {
-		return "", fmt.Errorf("failed to create quarantine directory %s: %w", qm.cfg.Path, err)
+		return nil, fmt.Errorf("failed to create quarantine directory %s: %w", qm.cfg.Path, err)
 	}
 
 	// Tightens a directory created world-readable by an older version.
@@ -175,75 +225,82 @@ func (qm *QuarantineManager) Quarantine(ctx context.Context, filePath string, de
 
 	maxSize, err := qm.maxFileSize()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	abs, err := filepath.Abs(filePath)
 	if err != nil {
-		return "", fmt.Errorf("failed to resolve %s before quarantine: %w", filePath, err)
+		return nil, fmt.Errorf("failed to resolve %s before quarantine: %w", filePath, err)
 	}
 
 	resolved, err := util.ResolveChecked(abs)
 	if err != nil {
-		return "", fmt.Errorf("failed to resolve %s before quarantine: %w", filePath, err)
+		return nil, fmt.Errorf("failed to resolve %s before quarantine: %w", filePath, err)
 	}
 
-	// The folder is pinned and the file opened and removed through it, so a
-	// path component swapped after this point cannot redirect the copy or the
-	// removal to another file.
 	root, err := util.PinDir(filepath.Dir(resolved))
 	if err != nil {
-		return "", fmt.Errorf("failed to open the folder of %s for quarantine: %w", resolved, err)
+		return nil, fmt.Errorf("failed to open the folder of %s for quarantine: %w", resolved, err)
 	}
-	defer root.Close()
 
 	base := filepath.Base(resolved)
 
 	src, info, err := util.OpenRegularIn(root, base)
 	if err != nil {
-		return "", fmt.Errorf("failed to open %s for quarantine: %w", resolved, err)
+		root.Close()
+		return nil, fmt.Errorf("failed to open %s for quarantine: %w", resolved, err)
 	}
-	defer src.Close()
 
 	if info.Size() > maxSize {
-		return "", fmt.Errorf("file %s is %d bytes, exceeds quarantine max_file_size (%d): %w", resolved, info.Size(), maxSize, ErrFileTooLarge)
+		src.Close()
+		root.Close()
+
+		return nil, fmt.Errorf("file %s is %d bytes, exceeds quarantine max_file_size (%d): %w", resolved, info.Size(), maxSize, ErrFileTooLarge)
 	}
 
-	originalPath := canonicalPath(resolved)
-	uid, gid, username, groupName := captureOwnership(info)
+	return &target{root: root, base: base, src: src, info: info, path: canonicalPath(resolved), maxSize: maxSize}, nil
+}
 
-	metadata := Metadata{
-		OriginalPath:    originalPath,
+func (t *target) metadata(detectionInfo, detectionEngine string) Metadata {
+	uid, gid, username, groupName := captureOwnership(t.info)
+
+	return Metadata{
+		OriginalPath:    t.path,
 		DetectionInfo:   detectionInfo,
 		DetectionEngine: detectionEngine,
-		FileMode:        uint32(info.Mode()),
-		FileModeStr:     info.Mode().String(),
+		FileMode:        uint32(t.info.Mode()),
+		FileModeStr:     t.info.Mode().String(),
 		UID:             uid,
 		GID:             gid,
 		Username:        username,
 		GroupName:       groupName,
-		ModTime:         info.ModTime(),
-		FileSize:        info.Size(),
+		ModTime:         t.info.ModTime(),
+		FileSize:        t.info.Size(),
 		QuarantinedAt:   time.Now(),
 	}
+}
 
+// place stores what is left to read of t.src as a quarantine entry, with its
+// metadata, and returns the entry's path and a function that undoes it. The
+// original file is not touched.
+func (qm *QuarantineManager) place(ctx context.Context, t *target, metadata *Metadata) (string, func(), error) {
 	idBytes := make([]byte, 16)
 	if _, err := rand.Read(idBytes); err != nil {
-		return "", fmt.Errorf("failed to generate unique quarantine ID: %w", err)
+		return "", nil, fmt.Errorf("failed to generate unique quarantine ID: %w", err)
 	}
 
 	quarantinePath := filepath.Join(qm.cfg.Path, fmt.Sprintf("%s.%s%s",
-		util.CutRunes(filepath.Base(originalPath), maxBaseNameLen), hex.EncodeToString(idBytes), quarantinedSuffix))
+		util.CutRunes(filepath.Base(t.path), maxBaseNameLen), hex.EncodeToString(idBytes), quarantinedSuffix))
 	metadata.QuarantinePath = quarantinePath
 
-	stagedPath, err := qm.stage(ctx, src, maxSize, &metadata)
+	stagedPath, err := qm.stage(ctx, t.src, t.maxSize, metadata)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 
 	if err := os.Rename(stagedPath, quarantinePath); err != nil {
 		os.Remove(stagedPath)
-		return "", fmt.Errorf("failed to place quarantined file: %w", err)
+		return "", nil, fmt.Errorf("failed to place quarantined file: %w", err)
 	}
 
 	metadataPath := quarantinePath + metadataSuffix
@@ -255,34 +312,177 @@ func (qm *QuarantineManager) Quarantine(ctx context.Context, filePath string, de
 	metadataBytes, err := json.MarshalIndent(metadata, "", "  ")
 	if err != nil {
 		rollback()
-		return "", fmt.Errorf("failed to marshal quarantine metadata: %w", err)
+		return "", nil, fmt.Errorf("failed to marshal quarantine metadata: %w", err)
 	}
 
 	if err := util.WriteFileAtomic(metadataPath, metadataBytes, 0o600); err != nil {
 		rollback()
-		return "", fmt.Errorf("failed to write quarantine metadata file: %w", err)
+		return "", nil, fmt.Errorf("failed to write quarantine metadata file: %w", err)
 	}
 
 	if err := os.Chmod(quarantinePath, filePerm); err != nil {
 		log.Warn("Failed to set restrictive permissions on quarantined file", "file", quarantinePath, "error", err)
 	}
 
+	return quarantinePath, rollback, nil
+}
+
+// Quarantine moves a file to quarantine, captures its full POSIX metadata,
+// sets restrictive permissions, and optionally encrypts it. Symlinks are
+// resolved so the real file is quarantined, not just the link.
+func (qm *QuarantineManager) Quarantine(ctx context.Context, filePath string, detectionInfo string, detectionEngine string) (string, error) {
+	t, err := qm.openTarget(filePath)
+	if err != nil {
+		return "", err
+	}
+	defer t.close()
+
+	metadata := t.metadata(detectionInfo, detectionEngine)
+
+	quarantinePath, rollback, err := qm.place(ctx, t, &metadata)
+	if err != nil {
+		return "", err
+	}
+
 	// The original goes last: every earlier failure leaves it untouched.
-	if err := removeIfSame(root, base, info); err != nil {
+	if err := removeIfSame(t.root, t.base, t.info); err != nil {
 		rollback()
 		return "", err
 	}
 
 	log.Info("File quarantined",
-		"original_path", originalPath,
+		"original_path", t.path,
 		"quarantine_path", quarantinePath,
 		"detection_info", detectionInfo,
 		"detection_engine", detectionEngine,
 		"mode", metadata.FileModeStr,
-		"owner", fmt.Sprintf("%s(%d):%s(%d)", username, uid, groupName, gid),
+		"owner", fmt.Sprintf("%s(%d):%s(%d)", metadata.Username, metadata.UID, metadata.GroupName, metadata.GID),
 		"encrypted", metadata.encrypted())
 
 	return quarantinePath, nil
+}
+
+// Clean removes the injected code from a file, replaces the file with the
+// cleaned copy, and keeps the original in quarantine as a backup. The copy
+// replaces the file only if verify passes, so a failed attempt changes nothing
+// and returns ErrNotCleaned or another error; the caller then falls back to
+// quarantining the file.
+func (qm *QuarantineManager) Clean(ctx context.Context, filePath string, detectionInfo string, detectionEngine string, rewrite RewriteFunc, verify VerifyFunc) (string, error) {
+	t, err := qm.openTarget(filePath)
+	if err != nil {
+		return "", err
+	}
+	defer t.close()
+
+	cleaned, err := qm.stageCleaned(ctx, t, rewrite)
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(cleaned)
+
+	if err := verify(ctx, cleaned); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrNotCleaned, err)
+	}
+
+	if _, err := t.src.Seek(0, io.SeekStart); err != nil {
+		return "", fmt.Errorf("failed to read %s again: %w", t.path, err)
+	}
+
+	metadata := t.metadata(detectionInfo, detectionEngine)
+	metadata.Cleaned = true
+
+	quarantinePath, rollback, err := qm.place(ctx, t, &metadata)
+	if err != nil {
+		return "", err
+	}
+
+	if err := qm.install(ctx, t, cleaned, &metadata); err != nil {
+		rollback()
+		return "", err
+	}
+
+	log.Info("File cleaned",
+		"original_path", t.path,
+		"backup_path", quarantinePath,
+		"detection_info", detectionInfo,
+		"detection_engine", detectionEngine,
+		"encrypted", metadata.encrypted())
+
+	return quarantinePath, nil
+}
+
+// stageCleaned writes the rewritten file into the quarantine folder and
+// returns its path. Cleaning that changes nothing, or leaves nothing, is
+// ErrNotCleaned.
+func (qm *QuarantineManager) stageCleaned(ctx context.Context, t *target, rewrite RewriteFunc) (string, error) {
+	// The original's extension is kept: web-shell scoring picks the language by it.
+	ext := filepath.Ext(t.base)
+	if len(ext) > maxStagingExt {
+		ext = ""
+	}
+
+	tmp, err := os.CreateTemp(qm.cfg.Path, "q-*.tmp"+ext)
+	if err != nil {
+		return "", fmt.Errorf("failed to create cleaning staging file: %w", err)
+	}
+
+	path := tmp.Name()
+	fail := func(err error) (string, error) {
+		tmp.Close()
+		os.Remove(path)
+		return "", err
+	}
+
+	changed, err := rewrite(ctxReader{ctx, io.LimitReader(t.src, t.maxSize+1)}, tmp)
+	if err != nil {
+		return fail(fmt.Errorf("%w: %v", ErrNotCleaned, err))
+	}
+
+	info, err := tmp.Stat()
+	if err != nil {
+		return fail(err)
+	}
+
+	if !changed || info.Size() == 0 {
+		return fail(ErrNotCleaned)
+	}
+
+	if err := tmp.Close(); err != nil {
+		os.Remove(path)
+		return "", err
+	}
+
+	return path, nil
+}
+
+// install puts the cleaned copy in place of the original, keeping its owner and
+// mode, but only while the original is still the file that was backed up.
+func (qm *QuarantineManager) install(ctx context.Context, t *target, cleaned string, metadata *Metadata) error {
+	src, err := os.Open(cleaned)
+	if err != nil {
+		return fmt.Errorf("failed to open the cleaned copy: %w", err)
+	}
+	defer src.Close()
+
+	// The cleaned file is new content: it gets the time of the change, not
+	// the original's.
+	attrs := *metadata
+	attrs.ModTime = time.Time{}
+
+	return replaceIn(ctx, t.root, t.base, src,
+		func(f *os.File) error { applyFileAttrs(f, &attrs); return nil },
+		func() error {
+			cur, err := t.src.Stat()
+			if err != nil || cur.Size() != t.info.Size() || !cur.ModTime().Equal(t.info.ModTime()) {
+				return errChanged
+			}
+
+			if onDisk, err := t.root.Lstat(t.base); err != nil || !os.SameFile(t.info, onDisk) {
+				return errChanged
+			}
+
+			return nil
+		})
 }
 
 // stage writes src (encrypted when configured) to a fresh file inside the
@@ -604,44 +804,66 @@ func (qm *QuarantineManager) extract(ctx context.Context, root *os.Root, name, q
 	}
 	defer release()
 
+	return replaceIn(ctx, root, name, plain,
+		func(f *os.File) error {
+			if !export {
+				applyFileAttrs(f, metadata)
+				return nil
+			}
+
+			if err := f.Chmod(0o600); err != nil {
+				return fmt.Errorf("failed to set permissions on the exported file: %w", err)
+			}
+
+			return nil
+		},
+		func() error { return checkTarget(root, name, force) })
+}
+
+// replaceIn writes r to name inside root through an exclusive temp file beside
+// it, so nothing planted at name is followed, then renames it into place. attrs
+// sets owner and mode on the temp file; check runs just before the rename and
+// can refuse it.
+func replaceIn(ctx context.Context, root *os.Root, name string, r io.Reader, attrs func(*os.File) error, check func() error) error {
+	dest := filepath.Join(root.Name(), name)
+
 	tmp, tmpName, err := createTempIn(root)
 	if err != nil {
-		return fmt.Errorf("failed to create temp file beside %s: %w", filepath.Join(root.Name(), name), err)
+		return fmt.Errorf("failed to create temp file beside %s: %w", dest, err)
 	}
 
 	fail := func(err error) error {
 		tmp.Close()
 		root.Remove(tmpName)
+
 		return err
 	}
 
-	if _, err := io.Copy(tmp, ctxReader{ctx, plain}); err != nil {
-		return fail(fmt.Errorf("failed to restore the data: %w", err))
+	if _, err := io.Copy(tmp, ctxReader{ctx, r}); err != nil {
+		return fail(fmt.Errorf("failed to write %s: %w", dest, err))
 	}
 
-	if !export {
-		applyFileAttrs(tmp, metadata)
-	} else if err := tmp.Chmod(0o600); err != nil {
-		return fail(fmt.Errorf("failed to set permissions on the exported file: %w", err))
+	if err := attrs(tmp); err != nil {
+		return fail(err)
 	}
 
 	if err := tmp.Sync(); err != nil {
-		return fail(fmt.Errorf("failed to sync restored data: %w", err))
+		return fail(fmt.Errorf("failed to sync %s: %w", dest, err))
 	}
 
 	if err := tmp.Close(); err != nil {
 		root.Remove(tmpName)
-		return fmt.Errorf("failed to close restored file: %w", err)
+		return fmt.Errorf("failed to close %s: %w", dest, err)
 	}
 
-	if err := checkTarget(root, name, force); err != nil {
+	if err := check(); err != nil {
 		root.Remove(tmpName)
 		return err
 	}
 
 	if err := root.Rename(tmpName, name); err != nil {
 		root.Remove(tmpName)
-		return fmt.Errorf("failed to move restored file to %s: %w", filepath.Join(root.Name(), name), err)
+		return fmt.Errorf("failed to move the new file to %s: %w", dest, err)
 	}
 
 	return nil
@@ -832,6 +1054,7 @@ func (qm *QuarantineManager) List(ctx context.Context) ([]ListEntry, error) {
 			DetectionInfo:   meta.DetectionInfo,
 			DetectionEngine: meta.DetectionEngine,
 			Encrypted:       meta.encrypted(),
+			Cleaned:         meta.Cleaned,
 			FileMode:        meta.FileModeStr,
 			Username:        meta.Username,
 			GroupName:       meta.GroupName,

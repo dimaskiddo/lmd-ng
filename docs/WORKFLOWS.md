@@ -104,7 +104,8 @@ sequenceDiagram
    - `md5v2.dat`, `sha256v2.dat`, `hex.dat` → `<sigs_dir>/dat/`
    - `rfxn.*` → `<sigs_dir>/rfxn/`
 5. All writes atomic (`.tmp` + rename)
-6. Scheduler calls `server.ReloadEngines()` directly after successful update (swap under `sync.RWMutex`)
+6. With `quarantine.clean: true`, the cleaner rule pack (`clean_pack_url`) is fetched after a sigpack install, and also whenever `<sigs_dir>/clean/` holds no stock rule. Its `.sha256` (or `.md5` when that is missing) must match; only `clean/<plain name>` regular files up to 64 KiB are written, mode 0644, and `custom.*` files are never touched. A failed rule download is a warning, not an update failure.
+7. Scheduler calls `server.ReloadEngines()` directly after successful update (swap under `sync.RWMutex`)
 
 **ClamAV databases** (when `clamav_update_enabled` + `clamav_enabled`):
 1. Uses `If-Modified-Since` header (304 if unchanged)
@@ -125,7 +126,7 @@ Every backend only schedules paths; nothing scans inside the event loop.
 
 **Worker** (`processPath`): feeds the burst check, waits while `max_load` is exceeded (at most 10 s per file), then scans.
 
-**Filtering (all backends):** quarantine artifacts, `lmd-scan-*` temp files (including archive spill files), `.#*` lock files, orphan inodes, excluded dirs.
+**Filtering (all backends):** quarantine artifacts, `lmd-scan-*` temp files (including archive spill files), `.#*` lock files, orphan inodes, `#<number>` events with no file behind them (the kernel's name for an `O_TMPFILE` buffer, which pagers and many tools use; a real file with such a name is still scanned), excluded dirs.
 
 **Burst check** (`burst.go`): counts existing documents rewritten with content that no longer fits their extension (magic bytes, or text with entropy above 7.5 bits per byte), or renamed to one new ending. It alerts, once an hour at most, only when `threshold` of them occur within `window` across at least `min_dirs` folders and no package manager is working (flock on dpkg/apt/dnf/rpm locks, pacman `db.lck`, plus a 10 minute grace). System, game, cache and build folders are excluded. New files, valid re-saves and bulk uploads never count. At most 20 files per second are opened. It never scans, blocks or changes files.
 
@@ -213,14 +214,15 @@ flowchart TD
 ### 5. Detection & Quarantine
 
 1. **Match:** Engine returns `[]*ScanResult` (signature name + detection type). Hash-tier results (MD5, SHA256, `*-MD5/SHA1/SHA256`, `*-MDB`) are exact; heuristic-tier results (HEX, `*-NDB`) are pattern matches. Inside an archive the result names the archive and carries the inner path in `DetectionID`.
-2. **Quarantine check:** If `quarantine.enabled` and a hash-tier match was found (a heuristic-only match is reported and left alone unless `heuristic_action: quarantine`):
-3. **Capture metadata:** `os.Lstat` (no symlink follow) — FileMode, UID/GID, ModTime, FileSize
-4. **Generate ID:** 16 random bytes → 32-char hex
-5. **Encrypt:** Random 32-byte AES-256-GCM key → encrypt in 64 KiB chunks (each with its own nonce, the last one flagged) → encrypt file key with master key (SHA-256 of config password)
-6. **Atomic move:** `os.Rename` to quarantine dir (fallback copy+delete for cross-device)
-7. **Lock:** `chmod 0o000`
-8. **Sidecar:** Write `.metadata.json` (permission `0o600`)
-9. **Notify:** `notifier.SendDetection()` — Email + Telegram + Discord + Slack (all gated by `enabled` config flags) + the desktop feed (`notification.desktop.enabled`; connected `lmd-ng desktop` agents show it as a popup). Sent for every detection, also when the file was not quarantined, with wording that matches the outcome (removed / found / review suggested) and a next step. The `Limiter` drops repeats of a finding that stays on disk (24 h) and groups bursts into one summary.
+2. **Clean check:** If `quarantine.enabled` and `quarantine.clean` are on and every result is a pattern match whose name has a cleaner rule (never a hash hit, never inside an archive), `qm.Clean` rewrites the file with the rule, scans the copy with every engine, backs up the original encrypted, and replaces the file only if the copy is clean. It applies whatever `heuristic_action` says. Any failure leaves the file untouched and continues below. The notice reads *threat cleaned*.
+3. **Quarantine check:** If `quarantine.enabled` and a hash-tier match was found (a heuristic-only match is reported and left alone unless `heuristic_action: quarantine`):
+4. **Capture metadata:** `os.Lstat` (no symlink follow) — FileMode, UID/GID, ModTime, FileSize
+5. **Generate ID:** 16 random bytes → 32-char hex
+6. **Encrypt:** Random 32-byte AES-256-GCM key → encrypt in 64 KiB chunks (each with its own nonce, the last one flagged) → encrypt file key with master key (SHA-256 of config password)
+7. **Atomic move:** `os.Rename` to quarantine dir (fallback copy+delete for cross-device)
+8. **Lock:** `chmod 0o000`
+9. **Sidecar:** Write `.metadata.json` (permission `0o600`)
+10. **Notify:** `notifier.SendDetection()` — Email + Telegram + Discord + Slack (all gated by `enabled` config flags) + the desktop feed (`notification.desktop.enabled`; connected `lmd-ng desktop` agents show it as a popup). Sent for every detection, also when the file was not quarantined, with wording that matches the outcome (removed / cleaned / found / review suggested) and a next step. The `Limiter` drops repeats of a finding that stays on disk (24 h) and groups bursts into one summary.
 
 ### 6. Scheduled Scans
 

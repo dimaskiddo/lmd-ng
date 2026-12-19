@@ -94,7 +94,6 @@ func (dm *darwinMonitor) handleEvent(ctx context.Context, path string, flags fse
 		return
 	}
 
-	log.Debug("File system event", "file", path, "flags", fmt.Sprintf("0x%x", flags))
 	dm.parent.event(ctx, path)
 }
 

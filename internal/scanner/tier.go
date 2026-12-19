@@ -50,14 +50,15 @@ func primary(results []*ScanResult) *ScanResult {
 }
 
 // NewDetection builds the notification for a file's results.
-func NewDetection(path string, results []*ScanResult, quarantined bool) notifier.Detection {
+func NewDetection(path string, results []*ScanResult, action Action) notifier.Detection {
 	best := primary(results)
 	entry, _, _ := ArchiveEntry(best.DetectionID)
 
 	return notifier.Detection{
 		FilePath:    path,
 		Signature:   best.SignatureName,
-		Quarantined: quarantined,
+		Quarantined: action == ActionQuarantined,
+		Cleaned:     action == ActionCleaned,
 		Heuristic:   HeuristicOnly(results),
 		Entry:       entry,
 	}

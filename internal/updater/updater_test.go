@@ -50,7 +50,7 @@ func TestFetchSigpackChecksum_SHA256Sibling(t *testing.T) {
 	u, _ := newTestUpdater(t, content)
 
 	u2 := &Updater{cfg: u.cfg, httpClient: u.httpClient}
-	_, hex, err := u2.fetchSigpackChecksum(t.Context())
+	_, hex, err := u2.fetchChecksum(t.Context(), u2.cfg.Updater.SignaturePackURL, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestFetchSigpackChecksum_MD5Fallback(t *testing.T) {
 	cfg.Updater.RemoteURITimeout = "5s"
 	u := NewUpdater(cfg)
 
-	_, hex, err := u.fetchSigpackChecksum(t.Context())
+	_, hex, err := u.fetchChecksum(t.Context(), u.cfg.Updater.SignaturePackURL, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestVerifySignaturePackChecksum_PassesAndFails(t *testing.T) {
 	if err := os.WriteFile(good, content, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := u.verifySignaturePackChecksum(t.Context(), good); err != nil {
+	if err := u.verifyChecksum(t.Context(), u.cfg.Updater.SignaturePackURL, "", good); err != nil {
 		t.Fatalf("expected pass, got: %v", err)
 	}
 
@@ -112,7 +112,7 @@ func TestVerifySignaturePackChecksum_PassesAndFails(t *testing.T) {
 	if err := os.WriteFile(bad, []byte("tampered"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := u.verifySignaturePackChecksum(t.Context(), bad); err == nil {
+	if err := u.verifyChecksum(t.Context(), u.cfg.Updater.SignaturePackURL, "", bad); err == nil {
 		t.Fatal("expected checksum mismatch error for tampered pack")
 	} else {
 		_ = strings.Contains(err.Error(), "mismatch")
@@ -139,7 +139,7 @@ func TestFetchSigpackChecksum_ServerErrorDoesNotFallBackToMD5(t *testing.T) {
 	cfg.Updater.SignatureChecksumSuffix = ".sha256"
 	cfg.Updater.RemoteURITimeout = "5s"
 
-	if _, hex, err := NewUpdater(cfg).fetchSigpackChecksum(t.Context()); err == nil {
+	if _, hex, err := NewUpdater(cfg).fetchChecksum(t.Context(), cfg.Updater.SignaturePackURL, ""); err == nil {
 		t.Fatalf("settled for the weaker checksum %q while the strong one was only unavailable", hex)
 	}
 }

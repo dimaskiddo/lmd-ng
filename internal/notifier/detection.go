@@ -20,6 +20,9 @@ type Detection struct {
 	FilePath    string
 	Signature   string
 	Quarantined bool
+	// Cleaned is set when the injected code was removed from the file, which was
+	// then checked again. The infected original is kept in quarantine.
+	Cleaned bool
 	// Heuristic is set when only pattern-based rules matched. Those can be
 	// false alarms, so the message says so and no one is told to panic.
 	Heuristic bool
@@ -43,7 +46,7 @@ type Field struct{ Label, Value string }
 type tone int
 
 const (
-	toneRemoved tone = iota // handled: the file is in quarantine
+	toneRemoved tone = iota // handled: the file is in quarantine or was cleaned
 	toneThreat              // known malware left in place
 	toneReview              // pattern match, nothing changed
 )
@@ -57,7 +60,7 @@ func (d Detection) tone() tone {
 		return toneRemoved
 	case d.Count > 0:
 		return toneReview
-	case d.Quarantined:
+	case d.Quarantined || d.Cleaned:
 		return toneRemoved
 	case d.Heuristic:
 		return toneReview
@@ -86,6 +89,10 @@ func (d Detection) Title() string {
 
 	switch d.tone() {
 	case toneRemoved:
+		if d.Cleaned {
+			return "LMD-NG: threat cleaned"
+		}
+
 		return "LMD-NG: threat removed"
 	case toneReview:
 		return "LMD-NG: review suggested"
@@ -120,6 +127,10 @@ func (d Detection) Summary(host string) string {
 
 	switch d.tone() {
 	case toneRemoved:
+		if d.Cleaned {
+			return fmt.Sprintf("A file on %s was infected. The injected code was removed and the file was checked again.", host)
+		}
+
 		if d.Heuristic {
 			return fmt.Sprintf("A file matching a pattern-based rule was moved to quarantine on %s. This can be a false alarm.", host)
 		}
@@ -155,6 +166,10 @@ func (d Detection) advice() string {
 
 	switch d.tone() {
 	case toneRemoved:
+		if d.Cleaned {
+			return "The infected original is kept in quarantine. To review it, run: lmd-ng quarantine list"
+		}
+
 		if d.Heuristic {
 			return "If it is safe, restore it with: lmd-ng quarantine restore <id> --allow (ids: lmd-ng quarantine list)"
 		}

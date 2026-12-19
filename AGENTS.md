@@ -28,8 +28,9 @@ Rewrite Linux Malware Detect (LMD/Maldet) from Bash into a modern Golang applica
 | **Scanner** | Core engine: `SignatureEngine` interface + optional `HeuristicScanner`, orchestrated by `scanner.Pipeline` (allowlist, hash pass, archive pass via `scanner/archive`, heuristic pass; heuristic matches (HEX, NDB, YARA, web-shell score) are never auto-quarantined unless `heuristic_action: quarantine`; trusted zones skip the HEX and NDB patterns but still look at scripts with YARA and web-shell scoring; system-package files that still match their package record skip the heuristic pass; `hash_allowlist_paths` applies to every engine). `LMDSignatureScanner` (LMD native MD5/SHA256/HEX + RFXN HDB/MDB/NDB + YARA rules + web-shell scoring), `ClamAVSignatureEngine` (ClamAV CVD HDB/MDB/NDB), `Walker`, `ScanCoordinator` |
 | **Monitor** | Platform-specific FS events: native inotify (close-after-write and modify, settled by the coalescer) on Linux with fsnotify fallback, FSEvents on macOS, fsnotify on Windows. A coalescer scans each file once after it settles; `burst.go` warns (alert only) when many existing documents change in an unusual way |
 | **Scheduler** | Cron-based update + scan scheduling via `robfig/cron/v3` |
-| **Updater** | Downloads LMD signature packs (.tar.gz) and ClamAV CVD databases; version checking, atomic writes |
-| **Quarantine** | Chunked AES-256-GCM (64 KiB chunks, streamed), POSIX metadata capture/restore, short-ID lookup |
+| **Updater** | Downloads LMD signature packs (.tar.gz), the maldet cleaner rule pack (checksummed, `clean/<name>` entries only, `custom.*` never overwritten) and ClamAV CVD databases; version checking, atomic writes |
+| **Quarantine** | Chunked AES-256-GCM (64 KiB chunks, streamed), POSIX metadata capture/restore, short-ID lookup; `Clean` swaps in a disinfected copy and keeps the encrypted original as a backup |
+| **Disinfect** | `internal/disinfect`: maldet cleaner rules (`<sigs>/clean/<signature>`, `custom.<signature>`) read as data, never run. Only the `sed` expressions `s/RE/TEXT/[g]`, `/RE/d` and `/RE/,/RE/d` are understood and applied natively (GNU BRE to POSIX ERE); a rule using anything else is skipped with a warning. With `quarantine.clean: true` `scanner.Respond` cleans a file whose pattern-only detection (HEX, NDB, YARA; never a hash hit) names a rule, whatever `heuristic_action` says, rescans the copy with every engine, and only then replaces the file; otherwise it falls back to the usual quarantine or alert |
 | **Protocol** | Custom binary wire protocol: `[1-byte type][4-byte length][payload]` over TLS |
 | **Notifier** | `Notifier` interface + MultiNotifier + `Limiter` (repeat filter, burst summary); calm wording, tone follows the detection tier; Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook), Desktop (local socket feed, shown by the per-user `lmd-ng desktop` agent) |
 | **Service** | OS service install/uninstall via `kardianos/service` — `dbs` and `rtp` as separate services with a startup dependency (RTP requires DBS); every operation checks the service registry first and skips (exit 0) when not installed / already installed; verified via `StatusService` when a component starts as a service (`--service`) |
@@ -179,7 +180,8 @@ lmd-ng/
 │   ├── scheduler/        # Cron-based update + scan scheduling
 │   ├── updater/          # LMD + ClamAV signature download
 │   ├── upgrade/          # Binary self-upgrade (GitHub Releases API, platform-specific swap)
-│   ├── quarantine/       # Streamed AES-256-GCM quarantine, metadata capture
+│   ├── quarantine/       # Streamed AES-256-GCM quarantine, metadata capture, Clean (disinfect in place)
+│   ├── disinfect/        # maldet cleaner rules: sed subset applied natively
 │   ├── protocol/         # Binary wire protocol + TLS
 │   ├── notifier/         # Email, Telegram, Discord, and Slack notifications
 │   ├── desktop/          # Desktop popups: alert socket feed (daemon side), per-user agent, autostart (D-Bus / osascript / MessageBox)

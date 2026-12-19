@@ -11,9 +11,11 @@ import (
 	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
+	"github.com/dimaskiddo/lmd-ng/internal/disinfect"
 	"github.com/dimaskiddo/lmd-ng/internal/notifier"
 	"github.com/dimaskiddo/lmd-ng/internal/protocol"
 	"github.com/dimaskiddo/lmd-ng/internal/rtp"
+	"github.com/dimaskiddo/lmd-ng/internal/scanner"
 	"github.com/dimaskiddo/lmd-ng/internal/service"
 )
 
@@ -378,6 +380,12 @@ func (c *collector) quarantine() {
 		it.Why = "Threats are reported but left where they are."
 		it.Fix = "Set quarantine.enabled: true in the config file"
 
+		if cfg.Quarantine.Clean {
+			it := c.add(sec, "Cleaning", "needs quarantine", Warn)
+			it.Why = "Cleaning keeps the infected original in quarantine, so it does nothing while quarantine is off."
+			it.Fix = "Set quarantine.enabled: true in the config file"
+		}
+
 		return
 	}
 
@@ -392,6 +400,50 @@ func (c *collector) quarantine() {
 		it := c.add(sec, "Quarantine encryption key", "still the example key", Warn)
 		it.Why = "Anyone who knows the example key can unlock quarantined malware."
 		it.Fix = "Set your own quarantine.encryption_key in the config file"
+	}
+
+	if cfg.Quarantine.Clean {
+		c.cleaning()
+	}
+}
+
+func (c *collector) cleaning() {
+	const sec = "Quarantine"
+
+	cfg := c.env.Cfg
+
+	if !scanner.CleanCheckable(cfg) {
+		it := c.add(sec, "Cleaning", "on, but pattern checks are off in the quarantine folder", Warn)
+		it.Why = "A cleaned copy is checked in the quarantine folder, so it could not be verified. Files are handled as before."
+		it.Fix = "Remove the quarantine folder from scanner.heuristic_exclude_paths and scanner.hash_allowlist_paths"
+
+		return
+	}
+
+	rules, err := disinfect.Load(cfg.CleanRulesDir())
+	if err != nil {
+		it := c.add(sec, "Cleaning", "on, but the cleaner rules cannot be read", Warn)
+		it.Why = err.Error()
+		it.Fix = "Check the permissions of " + cfg.CleanRulesDir()
+
+		return
+	}
+
+	skipped := rules.Skipped()
+
+	switch {
+	case rules.Len() == 0:
+		it := c.add(sec, "Cleaning", "on, but there are no cleaner rules", Warn)
+		it.Why = "Files are handled as before until the rules are downloaded."
+		it.Fix = "Run: lmd-ng update"
+
+	case len(skipped) > 0:
+		it := c.add(sec, "Cleaning", "on, "+plural(rules.Len(), "rule")+", "+strings.Join(skipped, ", ")+" cannot be used", Warn)
+		it.Why = "These rules use sed features that cannot be applied exactly, so their files are handled as before."
+		it.Fix = "Rewrite them with s/RE/TEXT/, /RE/d or /RE/,/RE/d only"
+
+	default:
+		c.add(sec, "Cleaning", "on, "+plural(rules.Len(), "rule"), Good)
 	}
 }
 

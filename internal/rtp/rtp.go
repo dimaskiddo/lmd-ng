@@ -95,7 +95,7 @@ func (r *RTP) Stop() error {
 }
 
 // scanAndAct scans one settled file through DBS and quarantines a detection.
-func (r *RTP) scanAndAct(ctx context.Context, filePath string) ([]*scanner.ScanResult, bool) {
+func (r *RTP) scanAndAct(ctx context.Context, filePath string) ([]*scanner.ScanResult, scanner.Action) {
 	info, err := os.Lstat(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -104,7 +104,7 @@ func (r *RTP) scanAndAct(ctx context.Context, filePath string) ([]*scanner.ScanR
 			log.Warn("Failed to stat file for real-time scan", "file", filePath, "error", err)
 		}
 
-		return nil, false
+		return nil, scanner.ActionNone
 	}
 
 	var results []*scanner.ScanResult
@@ -128,15 +128,15 @@ func (r *RTP) scanAndAct(ctx context.Context, filePath string) ([]*scanner.ScanR
 			r.monitor.Recheck(ctx, info.ModTime())
 		}
 
-		return nil, false
+		return nil, scanner.ActionNone
 	}
 
 	if len(results) == 0 {
-		return nil, false
+		return nil, scanner.ActionNone
 	}
 
 	r.detections.Add(1)
 
 	// The monitor sends the notification, so none is passed here.
-	return results, scanner.Respond(ctx, r.cfg, r.quarantineMgr, nil, filePath, results)
+	return results, scanner.Respond(ctx, r.cfg, r.quarantineMgr, nil, filePath, results, r.dbsClient.ScanFile)
 }
