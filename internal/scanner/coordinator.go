@@ -2,120 +2,42 @@ package scanner
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"runtime"
 	"sync"
 
+	"github.com/dimaskiddo/lmd-ng/internal/allowlist"
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
 
-// sharedDigests hashes a stream at most once for every digestEngine.
-type sharedDigests struct {
-	d  fileDigests
-	ok bool
-}
-
-func (c *sharedDigests) scan(ctx context.Context, engine SignatureEngine, r io.ReadSeeker, filePath string) ([]*ScanResult, error) {
-	de, ok := engine.(digestEngine)
-	if !ok {
-		return engine.Scan(ctx, r, filePath)
-	}
-
-	if !c.ok {
-		d, err := computeDigests(ctx, r)
-		if err != nil {
-			return nil, err
-		}
-
-		c.d, c.ok = d, true
-	}
-
-	return de.scanDigests(ctx, r, filePath, c.d)
-}
-
-// ScanDataWithEngines runs the engines against a seekable reader: hash-based
-// Scan first, then heuristic ScanHeuristics, short-circuiting on first match.
-func ScanDataWithEngines(ctx context.Context, engines []SignatureEngine, r io.ReadSeeker, filePath string) ([]*ScanResult, error) {
-	var scanErrors []error
-	var shared sharedDigests
-	for _, engine := range engines {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-
-		default:
-		}
-
-		if _, err := r.Seek(0, io.SeekStart); err != nil {
-			return nil, fmt.Errorf("failed to seek reader to start for engine %s: %w", engine.Name(), err)
-		}
-
-		res, err := shared.scan(ctx, engine, r, filePath)
-		if err != nil {
-			log.Error("Signature engine scan failed", "engine", engine.Name(), "filepath", filePath, "error", err)
-			scanErrors = append(scanErrors, fmt.Errorf("%s: %w", engine.Name(), err))
-			continue
-		}
-
-		if len(res) > 0 {
-			return res, nil
-		}
-	}
-
-	for _, engine := range engines {
-		hs, ok := engine.(HeuristicScanner)
-		if !ok {
-			continue
-		}
-
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-
-		default:
-		}
-
-		if _, err := r.Seek(0, io.SeekStart); err != nil {
-			return nil, fmt.Errorf("failed to seek reader for heuristic scan %s: %w", engine.Name(), err)
-		}
-
-		res, err := hs.ScanHeuristics(ctx, r, filePath)
-		if err != nil {
-			log.Error("Heuristic scan failed", "engine", engine.Name(), "filepath", filePath, "error", err)
-			scanErrors = append(scanErrors, fmt.Errorf("%s ScanHeuristics: %w", engine.Name(), err))
-			continue
-		}
-
-		if len(res) > 0 {
-			return res, nil
-		}
-	}
-
-	if len(scanErrors) > 0 {
-		return nil, fmt.Errorf("all engines failed: %w", errors.Join(scanErrors...))
-	}
-
-	return nil, nil
-}
-
 // ScanCoordinator orchestrates file system traversal and signature scanning.
 type ScanCoordinator struct {
-	cfg     *config.Config
-	walker  *Walker
-	engines []SignatureEngine
+	cfg      *config.Config
+	walker   *Walker
+	engines  []SignatureEngine
+	pipeline *Pipeline
+	gate     SizeGate
 }
 
 // NewScanCoordinator creates a new ScanCoordinator.
 func NewScanCoordinator(cfg *config.Config, walker *Walker, engines []SignatureEngine) *ScanCoordinator {
+	pipeline := NewPipeline(cfg)
+
+	if data, err := allowlist.Load(allowlist.Path(cfg)); err != nil {
+		log.Warn("Could not load the allowlist, scanning without it", "error", err)
+	} else {
+		pipeline.SetAllowlist(data.Matcher())
+	}
+
 	return &ScanCoordinator{
-		cfg:     cfg,
-		walker:  walker,
-		engines: engines,
+		cfg:      cfg,
+		walker:   walker,
+		engines:  engines,
+		pipeline: pipeline,
+		gate:     NewSizeGate(cfg),
 	}
 }
 
@@ -159,7 +81,7 @@ func (sc *ScanCoordinator) StartScan(ctx context.Context, rootPath string,
 
 // ScanFile passes a file's contents to all signature engines.
 func (sc *ScanCoordinator) ScanFile(ctx context.Context, filePath string) ([]*ScanResult, error) {
-	file, _, resolved, err := util.OpenScanTarget(filePath, sc.cfg.Scanner.MaxSymlinkDepth)
+	file, info, resolved, err := util.OpenScanTarget(filePath, sc.cfg.Scanner.MaxSymlinkDepth)
 	if err != nil {
 		if os.IsPermission(err) {
 			log.Warn("Permission denied to open file", "filepath", filePath, "error", err)
@@ -177,9 +99,14 @@ func (sc *ScanCoordinator) ScanFile(ctx context.Context, filePath string) ([]*Sc
 
 	filePath = resolved
 
+	if !sc.gate.Allow(info.Size(), func() []byte { return HeadAt(file) }) {
+		log.Debug("Skipping file due to max_filesize", "filepath", filePath, "size", info.Size(), "max_filesize", sc.gate.Max)
+		return nil, nil
+	}
+
 	engines := sc.getEngines()
 
-	fileResults, err := ScanDataWithEngines(ctx, engines, file, filePath)
+	fileResults, err := sc.pipeline.Scan(ctx, engines, file, filePath)
 	if err != nil {
 		return nil, fmt.Errorf("engine scan failed for %s: %w", filePath, err)
 	}

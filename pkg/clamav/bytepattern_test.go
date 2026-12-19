@@ -24,21 +24,21 @@ func matches(t *testing.T, offset, hexSig string, content []byte, fileSize int64
 
 func TestNDBMatchesHighBytes(t *testing.T) {
 	// Go regexp works on runes: bytes >= 0x80 never matched [\x00-\xff] or \xNN.
-	content := []byte{0x00, 0xde, 0xad, 0xbe, 0xef, 0xff, 0x80, 0x90, 0xa0, 0x00}
+	content := []byte{0x00, 0xde, 0xad, 0xbe, 0xef, 0xff, 0x80, 0x90, 0xa0, 0xb1, 0xc2, 0xd3, 0x00}
 
-	if !matches(t, "*", "deadbeef??8090", content, int64(len(content))) {
+	if !matches(t, "*", "deadbeef??8090a0b1", content, int64(len(content))) {
 		t.Error("pattern with high literal bytes and ?? wildcard must match")
 	}
-	if !matches(t, "*", "deadbeef*a0", content, int64(len(content))) {
+	if !matches(t, "*", "deadbeef*a0b1c2d3", content, int64(len(content))) {
 		t.Error("* gap spanning high bytes must match")
 	}
-	if !matches(t, "*", "deadbeef{1-3}80", content, int64(len(content))) {
+	if !matches(t, "*", "deadbeef{1-3}8090a0b1", content, int64(len(content))) {
 		t.Error("{n-m} gap over high bytes must match")
 	}
-	if !matches(t, "*", "deadbeefff8?90a0", content, int64(len(content))) {
+	if !matches(t, "*", "deadbeefff8?90a0b1", content, int64(len(content))) {
 		t.Error("nibble wildcard on high byte must match")
 	}
-	if matches(t, "*", "deadbeef??8091", content, int64(len(content))) {
+	if matches(t, "*", "deadbeef??8091a0b1", content, int64(len(content))) {
 		t.Error("wrong byte must not match")
 	}
 }
@@ -80,23 +80,23 @@ func TestNDBBoundedGapBacktracks(t *testing.T) {
 }
 
 func TestNDBAlternates(t *testing.T) {
-	if !matches(t, "*", "41414141(42|4344|45464748)4a4a", []byte("..AAAACDJJ.."), 12) {
+	if !matches(t, "*", "4141414141(42|4344|45464748)4a4a4b", []byte("..AAAAACDJJK.."), 12) {
 		t.Error("alternate of different lengths must match")
 	}
-	if matches(t, "*", "41414141(42|4344)4a4a", []byte("..AAAAEFJJ.."), 12) {
+	if matches(t, "*", "4141414141(42|4344)4a4a4b", []byte("..AAAAAEFJJK.."), 12) {
 		t.Error("no alternate matches")
 	}
 }
 
 func TestNDBMinimumStaticBytes(t *testing.T) {
-	for _, sig := range []string{"aabb??", "????????", "aabb??cc{-2}", "aabbccdd"[:6]} {
+	for _, sig := range []string{"aabb??", "????????", "aabb??cc{-2}", "aabbccddeeff00"} {
 		if _, err := compileNDBSignature("S", NDBTargetAny, "*", sig, -1, -1); err == nil {
-			t.Errorf("%q has fewer than 4 static bytes and must be rejected", sig)
+			t.Errorf("%q has fewer than 8 static bytes and must be rejected", sig)
 		}
 	}
 
-	if _, err := compileNDBSignature("S", NDBTargetAny, "*", "aabb??ccdd", -1, -1); err != nil {
-		t.Errorf("4 static bytes with a wildcard must compile: %v", err)
+	if _, err := compileNDBSignature("S", NDBTargetAny, "*", "aabb??ccddeeff0011", -1, -1); err != nil {
+		t.Errorf("8 static bytes with a wildcard must compile: %v", err)
 	}
 }
 

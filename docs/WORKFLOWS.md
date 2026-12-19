@@ -108,26 +108,26 @@ sequenceDiagram
 
 **ClamAV databases** (when `clamav_update_enabled` + `clamav_enabled`):
 1. Uses `If-Modified-Since` header (304 if unchanged)
-2. Downloads each DB (`daily.cvd`, `main.cvd`, `bytecode.cvd`) independently
+2. Downloads each DB (`daily.cvd`, `main.cvd`) independently; a `.cvd` is checked against the MD5 in its header before it replaces the old one
 3. User-Agent: `ClamAV/<version>` (fetched from GitHub releases API, fallback `1.5.2`)
 
 ### 3. File System Monitoring (`internal/monitor/`)
 
-**macOS** (`monitor_darwin.go` — FSEvents):
-- Pre-creates buffered event channels (8192 cap) to prevent GCD deadlocks
-- Multiplexes all stream channels into single `merged` channel (4096 cap)
-- Events: `ItemCreated | ItemModified | ItemRenamed` → scan
+Every backend only schedules paths; nothing scans inside the event loop.
 
-**Linux/Windows** (`monitor_other.go` — fsnotify):
-- Recursive walk adds each directory to watcher individually
-- New directories at runtime auto-added to watcher
-- Same event filtering as macOS
+**Linux** (`monitor_linux.go`): native inotify. Each directory reports `IN_CLOSE_WRITE` (a writer finished), `IN_MODIFY` (so a writer that never closes the file is still scanned once it pauses, or after `max_wait`), `IN_MOVED_TO` (renamed into place), `IN_CREATE` (a hard-linked or `O_TMPFILE` file that arrives whole is scanned too) and `IN_MOVED_FROM`; the coalescer turns a run of events into one scan. A new directory is watched first and then scanned (`mv kit/ /var/www/` emits no per-file events). When events are lost (kernel queue overflow, or the coalescer full) the trees are re-checked, at most once a minute, for files whose ctime is newer than the last good read. Falls back to fsnotify if inotify cannot start; running out of watches logs how to raise `fs.inotify.max_user_watches`.
 
-**Filtering (both platforms):**
-- Skip: quarantine artifacts, `lmd-scan-*` temp files, `#*` orphan temp files in system temp dirs, `.#*` lock files (Emacs/GnuPG), orphan inodes (Nlink==0), excluded dirs
-- Skip: DBS scan temp files in app base tmp directory
-- Directories: created dirs added to monitor, removed dirs unwatched (Linux/Windows) or logged (macOS)
-- Each event handled in its own goroutine
+**macOS** (`monitor_darwin.go`, FSEvents): buffered event channels (8192) prevent GCD deadlocks; stream channels are multiplexed into one.
+
+**Windows / fallback** (`monitor_fsnotify.go`): recursive walk adds each directory; new directories are added at runtime.
+
+**Coalescer** (`coalesce.go`): a path waits `settle_time` after its last event (never longer than `max_wait`, so a file written forever is still scanned). A change during a scan marks the path dirty and it is scanned once more, so the final content is always checked. At most `max_pending` paths wait; extra events are counted and logged.
+
+**Worker** (`processPath`): skips orphan inodes, feeds the burst check, waits while `max_load` is exceeded (at most 10 s per file), then scans.
+
+**Filtering (all backends):** quarantine artifacts, `lmd-scan-*` temp files (including archive spill files), `#*` orphan temp files in system temp dirs, `.#*` lock files, orphan inodes, excluded dirs.
+
+**Burst check** (`burst.go`): counts existing documents rewritten with content that no longer fits their extension (magic bytes, or text with entropy above 7.5 bits per byte), or renamed to one new ending. It alerts, once an hour at most, only when `threshold` of them occur within `window` across at least `min_dirs` folders and no package manager is working (flock on dpkg/apt/dnf/rpm locks, pacman `db.lck`, plus a 10 minute grace). System, game, cache and build folders are excluded. New files, valid re-saves and bulk uploads never count. At most 20 files per second are opened. It never scans, blocks or changes files.
 
 ### 4. Scan Flow
 
@@ -153,18 +153,22 @@ flowchart TD
     B -->|unreachable| D[ScanCoordinator.StartScan]
     D --> E[walker.Walk]
     E --> F[per file: ScanFile]
-    F --> G[ScanDataWithEngines]
+    F --> G[Pipeline.Scan]
     G --> H[results channel]
     H --> I[collect + quarantine if matched]
 ```
 
-#### ScanDataWithEngines (shared by both paths)
+#### Pipeline.Scan (shared by both paths)
 
-Two-pass architecture: Pass 1 runs all engines' hash-based `Scan()` (deterministic, zero FP), then Pass 2 runs `ScanHeuristics()` on engines implementing `HeuristicScanner` (pattern-based, FP-prone, config-gated). Hash matches always take priority.
+The client first asks the server to open the file itself (`MsgScanPathRequest`) when the socket is a local unix socket, so nothing is copied or encrypted on the way; over TCP, or if the server cannot see the path, the file is streamed. Before scanning, DBS answers from its clean-file cache when the file is unchanged (same inode, size, mtime and ctime) since the last scan under the same signatures.
+
+Order: allowlist, hash pass, archive pass, heuristic pass. Digests are computed once for all engines, only for the hash algorithms some loaded store has signatures for.
+
+Two-pass architecture: Pass 1 runs all engines' hash-based `Scan()` (deterministic, zero FP), then Pass 2 runs `ScanHeuristics()` on engines implementing `HeuristicScanner` (pattern-based, FP-prone, config-gated). Hash matches always take priority. Between them, an archive is opened and each file in it goes through both passes; a small archive's own bytes (up to 1 MiB) also get the pattern pass.
 
 ```mermaid
 flowchart TD
-    Start([ScanDataWithEngines]) --> Pass1
+    Start([Pipeline.Scan]) --> Pass1
 
     subgraph Pass1["Pass 1 — Hash (deterministic, zero FP)"]
         direction LR
@@ -197,7 +201,8 @@ flowchart TD
 - ClamAVSignatureEngine is only present in the engine list when `clamav_enabled: true`
 
 **Pass 2 details:**
-- Only runs if Pass 1 found no match
+- Only runs if Pass 1 found no match, and not for paths in `heuristic_exclude_paths` (Wine/Proton/Steam prefixes under home directories)
+- A match on a file still identical to its dpkg/pacman package record is dropped; so are signatures in `ignore_signatures`
 - Each engine must implement `HeuristicScanner` interface — engines without it are skipped
 - Each engine's `ScanHeuristics()` is individually gated by `enabled_heuristics` config
 - LMDSignatureScanner: HEX patterns + RFXN NDB (if `"ndb"` enabled)
@@ -207,15 +212,15 @@ flowchart TD
 
 ### 5. Detection & Quarantine
 
-1. **Match:** Engine returns `[]*ScanResult` (signature name + detection type)
-2. **Quarantine check:** If `quarantine.enabled` and match found:
+1. **Match:** Engine returns `[]*ScanResult` (signature name + detection type). Hash-tier results (MD5, SHA256, `*-MD5/SHA1/SHA256`, `*-MDB`) are exact; heuristic-tier results (HEX, `*-NDB`) are pattern matches. Inside an archive the result names the archive and carries the inner path in `DetectionID`.
+2. **Quarantine check:** If `quarantine.enabled` and a hash-tier match was found (a heuristic-only match is reported and left alone unless `heuristic_action: quarantine`):
 3. **Capture metadata:** `os.Lstat` (no symlink follow) — FileMode, UID/GID, ModTime, FileSize
 4. **Generate ID:** 16 random bytes → 32-char hex
 5. **Encrypt:** Random 32-byte AES-256-GCM key → single-pass encrypt → encrypt file key with master key (SHA-256 of config password)
 6. **Atomic move:** `os.Rename` to quarantine dir (fallback copy+delete for cross-device)
 7. **Lock:** `chmod 0o000`
 8. **Sidecar:** Write `.metadata.json` (permission `0o600`)
-9. **Notify:** `notifier.SendDetection()` — Email + Telegram + Discord + Slack (all gated by `enabled` config flags). Sent for every detection, also when the file was not quarantined.
+9. **Notify:** `notifier.SendDetection()` — Email + Telegram + Discord + Slack (all gated by `enabled` config flags). Sent for every detection, also when the file was not quarantined, with wording that matches the outcome (removed / found / review suggested) and a next step. The `Limiter` drops repeats of a finding that stays on disk (24 h) and groups bursts into one summary.
 
 ### 6. Scheduled Scans
 
@@ -264,6 +269,19 @@ Manual quarantine lifecycle via CLI:
 
 ---
 
+### 10. False Alarms (`cmd/lmd-ng/allow.go`, `internal/allowlist/`)
+
+1. A review notice shows `lmd-ng allow file <path>`; a quarantined pattern match shows `lmd-ng quarantine restore <id> --allow`.
+2. `allow file` hashes the file (SHA-256 + size). If it matches a known-malware hash signature the command refuses without `--yes`.
+3. The entry is saved to `<base_path>/allowlist.json` (atomic write) and DBS is told to re-read it (`MsgReloadAllowlist`); cached clean verdicts are retired.
+4. From then on that exact content is clean wherever it is, in archives too. `allow signature <glob>` hides a signature name; `allow burst <path>` excludes a folder from the document-change check; `allow list` / `allow remove <id>` undo.
+
+### 11. Status and Doctor (`cmd/lmd-ng/status.go`, `doctor.go`, `internal/status/`)
+
+`status` reads, never changes: DBS ping and counters over the socket, RTP's state file (`<base_path>/run/rtp.state.json`, refreshed every 10 s and removed on a clean stop; older than 30 s means not running), OS service state, signature age, ClamAV versions from disk, quarantine, and settings. Each problem becomes an item with a plain explanation and the command that fixes it; raw errors appear only with `--verbose`. The headline is *Protected* (DBS up), *Partly protected* (DBS up, something else failed) or *Not protected* (DBS down). `doctor` adds active checks: writes to its folders, certificate files and permissions, free space for quarantine, a real scan of a harmless file, and with `--test-notify` a test alert.
+
+---
+
 ## File Naming Conventions
 
 | File | Location | Pattern |
@@ -274,7 +292,7 @@ Manual quarantine lifecycle via CLI:
 | LMD signatures | `<sigs_dir>/dat/` | `md5v2.dat`, `sha256v2.dat`, `hex.dat` |
 | RFXN signatures | `<sigs_dir>/rfxn/` | `rfxn.*` |
 | LMD version | `<sigs_dir>/` | Filename derived from `signature_version_url` (canonical name inside tarball: `maldet.sigs.ver`) |
-| ClamAV databases | `<clamav_dir>/` | `daily.cvd`, `main.cvd`, `bytecode.cvd` |
+| ClamAV databases | `<clamav_dir>/` | `daily.cvd`, `main.cvd` |
 | Quarantined file | `<quarantine_dir>/` | `<basename>.<32-char-hex>.quarantined` |
 | Quarantine metadata | `<quarantine_dir>/` | `<basename>.<32-char-hex>.quarantined.metadata.json` |
 | TLS certificates | `<base_path>/certs/` | `ca.crt`, `ca.key`, `server.crt`, `server.key`, `client.crt`, `client.key` (auto-generated) |
@@ -305,5 +323,5 @@ Manual quarantine lifecycle via CLI:
 | Engine creation failure at startup | `buildEngines()` returns error → `os.Exit(1)` |
 | ClamAV engine creation failure | Logged as warning, ClamAV engine skipped. Scan continues without ClamAV signatures |
 | DBS client creation failure for scan scheduler | `os.Exit(1)` — scan scheduler cannot function without DBS client |
-| All scan engines failing | `ScanDataWithEngines` returns aggregated error via `errors.Join`. Caller receives error and aborts |
+| All scan engines failing | `Pipeline.Scan` returns aggregated error via `errors.Join`. Caller receives error and aborts |
 | SIGHUP context cancellation | `runWithReload` stops the component and returns on `ctx.Done()` |

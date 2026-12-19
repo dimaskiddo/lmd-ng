@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -78,8 +79,8 @@ type NDBSignature struct {
 	Name       string // Malware name
 	TargetType int    // 0=any, 1=PE, 2=OLE2, 3=HTML, 4=Mail, 5=Graphics, 6=ELF, 7=ASCII, 9=MachO
 	Offset     string // Raw offset string as written in the database
-	MinFL      int    // Minimum FLEVEL required (-1 = any). Signatures with MinFL > engine FLevel are skipped.
-	MaxFL      int    // Maximum FLEVEL allowed (-1 = no maximum). Signatures with MaxFL < engine FLevel are skipped.
+	MinFL      int    // Minimum FLEVEL required (-1 = any); out-of-range signatures are not loaded.
+	MaxFL      int    // Maximum FLEVEL allowed (-1 = no maximum).
 
 	offset  ndbOffset
 	pattern *bytePattern
@@ -88,6 +89,9 @@ type NDBSignature struct {
 // NDBStore holds all loaded NDB body signatures.
 type NDBStore struct {
 	Signatures []*NDBSignature
+
+	// SkippedWeak counts signatures dropped at load for having too few static bytes.
+	SkippedWeak int
 }
 
 // NewNDBStore creates a new empty NDBStore.
@@ -100,6 +104,22 @@ func NewNDBStore() *NDBStore {
 // TotalCount returns the number of loaded NDB signatures.
 func (s *NDBStore) TotalCount() int {
 	return len(s.Signatures)
+}
+
+// removeNames drops every signature whose name is in names and returns how many.
+func (s *NDBStore) removeNames(names map[string]struct{}) int {
+	kept := make([]*NDBSignature, 0, len(s.Signatures))
+
+	for _, sig := range s.Signatures {
+		if _, ok := names[sig.Name]; !ok {
+			kept = append(kept, sig)
+		}
+	}
+
+	removed := len(s.Signatures) - len(kept)
+	s.Signatures = kept
+
+	return removed
 }
 
 // LoadNDB parses body signatures from a reader (content of .ndb file).
@@ -145,22 +165,26 @@ func (s *NDBStore) LoadNDB(r io.Reader, sourceName string) error {
 			continue
 		}
 
-		// Parse optional FLEVEL range (MinFL and MaxFL) from fields 4 and 5.
-		// Both are required if either is present. -1 means not specified.
-		var minFL, maxFL int = -1, -1
+		minFL, maxFL := -1, -1
 		if len(parts) >= 5 {
-			if v, err := strconv.Atoi(strings.TrimSpace(parts[4])); err == nil {
-				minFL = v
-			}
+			minFL = atoiOr(parts[4], -1)
 		}
+
 		if len(parts) >= 6 {
-			if v, err := strconv.Atoi(strings.TrimSpace(parts[5])); err == nil {
-				maxFL = v
-			}
+			maxFL = atoiOr(parts[5], -1)
+		}
+
+		if !flevelOK(minFL, maxFL) {
+			skipped++
+			continue
 		}
 
 		sig, err := compileNDBSignature(name, targetType, offset, hexSig, minFL, maxFL)
 		if err != nil {
+			if errors.Is(err, errWeakPattern) {
+				s.SkippedWeak++
+			}
+
 			slog.Debug("Failed to compile NDB signature, skipping", "source", sourceName, "line", lineNum, "name", name, "error", err)
 			skipped++
 			continue
@@ -201,13 +225,6 @@ func (s *NDBStore) Match(ctx context.Context, content []byte, fileSize int64) []
 		case <-ctx.Done():
 			return matches
 		default:
-		}
-
-		if sig.MinFL >= 0 && ClamAVFLevel < sig.MinFL {
-			continue
-		}
-		if sig.MaxFL >= 0 && ClamAVFLevel > sig.MaxFL {
-			continue
 		}
 
 		if sig.TargetType != NDBTargetAny {
@@ -255,7 +272,7 @@ func compileNDBSignature(name string, targetType int, offset, hexSig string, min
 
 	// Too few static bytes matches unrelated files: high false positive risk.
 	if pattern.staticBytes < minStaticBytes {
-		return nil, fmt.Errorf("hex pattern too short (%d static bytes, minimum %d)", pattern.staticBytes, minStaticBytes)
+		return nil, fmt.Errorf("%w (%d static bytes, minimum %d)", errWeakPattern, pattern.staticBytes, minStaticBytes)
 	}
 
 	return &NDBSignature{
@@ -269,8 +286,12 @@ func compileNDBSignature(name string, targetType int, offset, hexSig string, min
 	}, nil
 }
 
-// minStaticBytes is the fewest fixed bytes a body signature may rely on.
-const minStaticBytes = 4
+// minStaticBytes is the fewest fixed bytes a body signature may rely on. A
+// shorter pattern matches unrelated files, large PE files such as Wine DLLs
+// above all.
+const minStaticBytes = 8
+
+var errWeakPattern = errors.New("hex pattern too short")
 
 type ndbOffsetKind int
 

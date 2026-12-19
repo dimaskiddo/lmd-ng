@@ -35,7 +35,7 @@ func TestNDBMatchTargetTypeFiltering(t *testing.T) {
 
 	// Add a Win.Trojan sig (TargetType=1/PE) with a simple pattern that is
 	// present in both our "PE" and "ELF" test buffers below.
-	pattern := "deadbeef"
+	pattern := "deadbeefcafebabe"
 	sig, err := compileNDBSignature("Win.Trojan.TestOnly", NDBTargetPE, "*", pattern, -1, -1)
 	if err != nil {
 		t.Fatalf("compileNDBSignature failed: %v", err)
@@ -43,14 +43,14 @@ func TestNDBMatchTargetTypeFiltering(t *testing.T) {
 	store.Signatures = append(store.Signatures, sig)
 
 	// ELF content containing the pattern — should NOT match a PE-only sig.
-	elfContent := append([]byte{0x7F, 0x45, 0x4C, 0x46, 0x02, 0x01, 0x01, 0x00}, []byte{0xDE, 0xAD, 0xBE, 0xEF}...)
+	elfContent := append([]byte{0x7F, 0x45, 0x4C, 0x46, 0x02, 0x01, 0x01, 0x00}, []byte{0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE}...)
 	matches := store.Match(context.Background(), elfContent, int64(len(elfContent)))
 	if len(matches) != 0 {
 		t.Errorf("PE sig should NOT match ELF binary, but got: %v", matches)
 	}
 
 	// PE content containing the pattern — SHOULD match.
-	peContent := append([]byte{0x4D, 0x5A, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00}, []byte{0xDE, 0xAD, 0xBE, 0xEF}...)
+	peContent := append([]byte{0x4D, 0x5A, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00}, []byte{0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE}...)
 	matches = store.Match(context.Background(), peContent, int64(len(peContent)))
 	if len(matches) != 1 || matches[0] != "Win.Trojan.TestOnly" {
 		t.Errorf("PE sig should match PE binary, got: %v", matches)
@@ -58,7 +58,7 @@ func TestNDBMatchTargetTypeFiltering(t *testing.T) {
 
 	// Unknown-type content containing the pattern — should NOT match.
 	// We now strictly skip PE (1) signatures on unknown files because PE is robustly detectable.
-	unknownContent := append([]byte{0x89, 0x50, 0x4E, 0x47}, []byte{0xDE, 0xAD, 0xBE, 0xEF}...)
+	unknownContent := append([]byte{0x89, 0x50, 0x4E, 0x47}, []byte{0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE}...)
 	matches = store.Match(context.Background(), unknownContent, int64(len(unknownContent)))
 	if len(matches) != 0 {
 		t.Errorf("PE sig should NOT match unknown-type content, got: %v", matches)

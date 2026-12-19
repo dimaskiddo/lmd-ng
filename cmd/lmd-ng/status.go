@@ -3,214 +3,66 @@ package main
 import (
 	"context"
 	"fmt"
-	"path/filepath"
-	"strings"
+	"os"
 	"time"
 
 	"github.com/spf13/cobra"
 
-	"github.com/dimaskiddo/lmd-ng/internal/config"
-	"github.com/dimaskiddo/lmd-ng/internal/dbs"
-	"github.com/dimaskiddo/lmd-ng/internal/protocol"
-	"github.com/dimaskiddo/lmd-ng/internal/quarantine"
-	"github.com/dimaskiddo/lmd-ng/internal/updater"
-	"github.com/dimaskiddo/lmd-ng/pkg/clamav"
+	"github.com/dimaskiddo/lmd-ng/internal/status"
 )
 
 func statusCmd() *cobra.Command {
-	return &cobra.Command{
+	var asJSON, verbose, noColor, check bool
+
+	cmd := &cobra.Command{
 		Use:   "status",
-		Short: "Display LMD-NG status and statistics",
-		Run:   runStatus,
-	}
-}
+		Short: "Show whether LMD-NG is protecting this machine, in plain words",
+		Long: `Show whether LMD-NG is protecting this machine, what is wrong if not, and
+the command that fixes it.
 
-func runStatus(cmd *cobra.Command, args []string) {
-	cfg := cfgMgr.GetConfig()
+Exit code: 0 normally. With --check: 0 when all is well, 1 when something is
+worth a look, 2 when protection is down or partial, 3 when the check itself
+could not run.`,
+		Args: cobra.NoArgs,
+		Run: func(cmd *cobra.Command, args []string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
 
-	fmt.Println("LMD-NG Status")
-	fmt.Println(strings.Repeat("━", 62))
-	fmt.Println()
+			report := status.Collect(ctx, status.NewEnv(cfgMgr.GetConfig()))
 
-	fmt.Printf("  %-18s %s~%s\n", "Version:", version, commit)
-	configPath := cfgMgr.Viper.ConfigFileUsed()
-	if configPath == "" {
-		configPath = "default (built-in)"
-	}
-	fmt.Printf("  %-18s %s\n", "Config:", configPath)
-	fmt.Printf("  %-18s %s\n", "Base Path:", cfg.App.BasePath)
-	fmt.Printf("  %-18s %s\n", "Log Level:", cfg.Logging.Level)
+			printReport(report, asJSON, status.Style{
+				Color:   status.ColorWanted(os.Stdout, noColor),
+				Verbose: verbose,
+				Footer:  "Run 'lmd-ng doctor' to check the setup step by step.",
+			})
 
-	fmt.Println()
-
-	dbsAddress := dbsServerAddress(cfg)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	dbsClient, clientErr := dbs.NewClient(cfg)
-	if clientErr == nil {
-		if err := dbsClient.Ping(ctx); err == nil {
-			fmt.Printf("  %-18s reachable (%s)\n", "Database Server:", dbsAddress)
-			fmt.Printf("  %-18s %s\n", "ClamAV Engine:", boolYesNo(cfg.Scanner.ClamAVEnabled))
-			fmt.Println()
-
-			// Live engine stats from DBS
-			statusData, statusErr := dbsClient.Status(ctx)
-			if statusErr != nil {
-				fmt.Printf("    %-16s unable to query (%v)\n", "Signatures:", statusErr)
-			} else {
-				printSignatureStats(statusData)
+			if check {
+				os.Exit(report.ExitCode())
 			}
-		} else {
-			fmt.Printf("  %-18s not reachable (%s)\n", "Database Server:", dbsAddress)
-			fmt.Printf("                       Start database server for live engine stats.\n")
-			fmt.Printf("  %-18s %s\n", "ClamAV Engine:", boolYesNo(cfg.Scanner.ClamAVEnabled))
-			fmt.Println()
-		}
-	} else {
-		fmt.Printf("  %-18s not reachable (%s): %v\n", "Database Server:", dbsAddress, clientErr)
-		fmt.Printf("  %-18s %s\n", "ClamAV Engine:", boolYesNo(cfg.Scanner.ClamAVEnabled))
-		fmt.Println()
+		},
 	}
 
-	printVersionInfo(cfg)
-	fmt.Println()
+	addReportFlags(cmd, &asJSON, &verbose, &noColor, &check)
 
-	qMgr := quarantine.NewQuarantineManager(&cfg.Quarantine)
-	quarantineCount := 0
-	if entries, err := qMgr.List(ctx); err != nil {
-		fmt.Printf("  %-18s unavailable (%v)\n", "Quarantine:", err)
-	} else {
-		quarantineCount = len(entries)
-	}
-	if quarantineCount == 1 {
-		fmt.Printf("  %-18s 1 file\n", "Quarantine:")
-	} else {
-		fmt.Printf("  %-18s %d files\n", "Quarantine:", quarantineCount)
-	}
-	fmt.Println()
-
-	fmt.Println("  Real-Time Protector:")
-	if len(cfg.Monitor.Paths) == 1 {
-		fmt.Printf("    %-16s 1 path (%s)\n", "Monitoring:", cfg.Monitor.Paths[0])
-	} else {
-		fmt.Printf("    %-16s %d paths (%s)\n", "Monitoring:", len(cfg.Monitor.Paths), strings.Join(cfg.Monitor.Paths, ", "))
-	}
-	if len(cfg.Monitor.ExcludeDirs) == 1 {
-		fmt.Printf("    %-16s 1 path (%s)\n", "Excluded:", cfg.Monitor.ExcludeDirs[0])
-	} else {
-		fmt.Printf("    %-16s %d paths (%s)\n", "Excluded:", len(cfg.Monitor.ExcludeDirs), strings.Join(cfg.Monitor.ExcludeDirs, ", "))
-	}
-	fmt.Println()
-
-	fmt.Println("  Scheduler:")
-	updateInterval := cfg.Scheduler.UpdateInterval
-	if updateInterval == "" {
-		updateInterval = "disabled"
-	}
-	fmt.Printf("    %-16s %s\n", "Update:", updateInterval)
-
-	scanInterval := cfg.Scheduler.ScanInterval
-	if scanInterval == "" {
-		scanInterval = "disabled"
-	}
-	fmt.Printf("    %-16s %s\n", "Scan:", scanInterval)
-	fmt.Println()
-
-	u := updater.NewUpdater(cfg)
-	lastUpdate := u.LastUpdateTime()
-	fmt.Println("  Updater:")
-	fmt.Printf("    %-16s %s\n", "Auto-Update:", boolYesNo(cfg.Updater.AutoUpdateSignatures))
-	if !lastUpdate.IsZero() {
-		fmt.Printf("    %-16s %s\n", "Last Update:", lastUpdate.Format("2006-01-02 15:04:05 MST"))
-	} else {
-		fmt.Printf("    %-16s never\n", "Last Update:")
-	}
+	return cmd
 }
 
-// printSignatureStats prints engine signature counts from DBS status data.
-func printSignatureStats(data *protocol.StatusData) {
-	if data == nil {
+func addReportFlags(cmd *cobra.Command, asJSON, verbose, noColor, check *bool) {
+	cmd.Flags().BoolVar(asJSON, "json", false, "Print the report as JSON, for scripts")
+	cmd.Flags().BoolVarP(verbose, "verbose", "v", false, "Include technical detail for each problem")
+	cmd.Flags().BoolVar(noColor, "no-color", false, "Do not use colour (also off when NO_COLOR is set or output is piped)")
+	cmd.Flags().BoolVar(check, "check", false, "Exit 0 when healthy, 1 when something is worth a look, 2 when protection is down, 3 when the check could not run")
+}
+
+func printReport(report status.Report, asJSON bool, style status.Style) {
+	if asJSON {
+		if err := status.WriteJSON(os.Stdout, report); err != nil {
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			os.Exit(failCode)
+		}
+
 		return
 	}
 
-	// Ordered display of signature types — only show non-zero counts.
-	sigOrder := []string{
-		"MD5 Hashes",
-		"SHA256 Hashes",
-		"HEX Patterns",
-		"RFXN Signatures",
-		"HDB Signatures",
-		"NDB Signatures",
-		"MDB Signatures",
-	}
-
-	fmt.Println("  Signatures:")
-	hasAny := false
-
-	for _, name := range sigOrder {
-		count := data.SignatureCounts[name]
-		if count > 0 {
-			fmt.Printf("    %-16s %d\n", name+":", count)
-			hasAny = true
-		}
-	}
-
-	// Print total from server-provided key (aggregated per engine)
-	if total, ok := data.SignatureCounts["Total"]; ok && total > 0 && hasAny {
-		fmt.Println("    ─────────────────────")
-		fmt.Printf("    %-16s %d\n", "Total:", total)
-		fmt.Println("")
-	}
-}
-
-// printVersionInfo prints signature version information from disk.
-func printVersionInfo(cfg *config.Config) {
-	fmt.Println("  Version Info:")
-
-	// LMD version
-	u := updater.NewUpdater(cfg)
-	lmdVer, err := u.CurrentLMDVersion()
-	if err != nil {
-		lmdVer = "not found"
-	}
-	fmt.Printf("    %-16s %s\n", "LMD Version:", lmdVer)
-
-	// ClamAV CVD versions (read from disk if enabled)
-	if cfg.Scanner.ClamAVEnabled {
-		clamDBPath := cfg.Scanner.ClamAVDBPath
-		if clamDBPath == "" {
-			clamDBPath = cfg.App.ClamAVDir
-		}
-
-		fmt.Printf("    %-16s enabled\n", "ClamAV Engine:")
-
-		for _, dbName := range cfg.Updater.ClamAVDatabases {
-			shortName := strings.TrimSuffix(dbName, filepath.Ext(dbName))
-			shortName = strings.ToUpper(shortName[:1]) + shortName[1:]
-
-			if hdr, err := clamav.ReadCVDHeader(filepath.Join(clamDBPath, dbName)); err == nil {
-				fmt.Printf("      %-9s %d\n", shortName+":", hdr.Version)
-			} else {
-				fmt.Printf("      %-9s not found\n", shortName+":")
-			}
-		}
-	} else {
-		fmt.Printf("    %-16s disabled\n", "ClamAV Engine:")
-	}
-}
-
-// boolYesNo returns "enabled" or "disabled" based on the boolean value.
-func boolYesNo(b bool) string {
-	if b {
-		return "enabled"
-	}
-	return "disabled"
-}
-
-// dbsServerAddress returns the database server address string.
-func dbsServerAddress(cfg *config.Config) string {
-	network, address := cfg.Server.Endpoint()
-	return fmt.Sprintf("%s://%s", network, address)
+	status.WriteText(os.Stdout, report, fmt.Sprintf("%s~%s", version, commit), style)
 }

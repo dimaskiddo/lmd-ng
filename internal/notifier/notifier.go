@@ -10,22 +10,6 @@ import (
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 )
 
-// Detection describes one malware detection to report.
-type Detection struct {
-	FilePath    string
-	Signature   string
-	Quarantined bool
-}
-
-// outcome describes what happened to the file, for use in message bodies.
-func (d Detection) outcome() string {
-	if d.Quarantined {
-		return "detected and successfully quarantined"
-	}
-
-	return "detected (not quarantined)"
-}
-
 // Notifier defines the interface for sending malware detection notifications.
 type Notifier interface {
 	SendDetection(ctx context.Context, d Detection) error
@@ -43,27 +27,63 @@ func NewMultiNotifier(notifiers ...Notifier) *MultiNotifier {
 	}
 }
 
-// FromConfig builds a MultiNotifier from every enabled notification channel.
-func FromConfig(cfg *config.NotificationConfig) *MultiNotifier {
+// Channels names the alert channels that are set up well enough to send, and
+// the ones that are turned on but lack something.
+func Channels(cfg *config.NotificationConfig) (ready, incomplete []string) {
+	for _, c := range []struct {
+		name            string
+		enabled, usable bool
+	}{
+		{"Email", cfg.Email.Enabled, emailReady(&cfg.Email)},
+		{"Telegram", cfg.Telegram.Enabled, telegramReady(&cfg.Telegram)},
+		{"Discord", cfg.Discord.Enabled, discordReady(&cfg.Discord)},
+		{"Slack", cfg.Slack.Enabled, slackReady(&cfg.Slack)},
+	} {
+		switch {
+		case c.enabled && c.usable:
+			ready = append(ready, c.name)
+		case c.enabled:
+			incomplete = append(incomplete, c.name)
+		}
+	}
+
+	return ready, incomplete
+}
+
+// FromConfig builds a notifier for every channel that is set up, with repeats
+// and bursts kept in check.
+func FromConfig(cfg *config.NotificationConfig) Notifier {
 	var notifiers []Notifier
 
-	if cfg.Email.Enabled {
+	if emailReady(&cfg.Email) {
 		notifiers = append(notifiers, NewEmailNotifier(&cfg.Email))
 	}
 
-	if cfg.Telegram.Enabled {
+	if telegramReady(&cfg.Telegram) {
 		notifiers = append(notifiers, NewTelegramNotifier(&cfg.Telegram))
 	}
 
-	if cfg.Discord.Enabled {
+	if discordReady(&cfg.Discord) {
 		notifiers = append(notifiers, NewDiscordNotifier(&cfg.Discord))
 	}
 
-	if cfg.Slack.Enabled {
+	if slackReady(&cfg.Slack) {
 		notifiers = append(notifiers, NewSlackNotifier(&cfg.Slack))
 	}
 
-	return NewMultiNotifier(notifiers...)
+	if _, incomplete := Channels(cfg); len(incomplete) > 0 {
+		log.Warn("Some alert channels are turned on but not fully set up, so they send nothing", "channels", incomplete)
+	}
+
+	return NewLimiter(NewMultiNotifier(notifiers...))
+}
+
+// Flush sends what a rate-limiting notifier still holds back. A process that is
+// about to exit calls it so the last summary is not lost.
+func Flush(ctx context.Context, n Notifier) {
+	if f, ok := n.(interface{ Flush(context.Context) }); ok {
+		f.Flush(ctx)
+	}
 }
 
 // SendDetection broadcasts the detection to all configured notifiers and
@@ -92,18 +112,4 @@ func hostname() string {
 
 func timestamp() string {
 	return time.Now().Format(time.RFC1123)
-}
-
-// truncate shortens s to at most max bytes on a rune boundary, marking the cut.
-func truncate(s string, max int) string {
-	if len(s) <= max {
-		return s
-	}
-
-	cut := max - len("...")
-	for cut > 0 && s[cut]&0xC0 == 0x80 {
-		cut--
-	}
-
-	return s[:cut] + "..."
 }

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -55,7 +54,6 @@ func newPlatformMonitor(m *Monitor) (monitorImpl, error) {
 		}
 
 		dm.streams = append(dm.streams, es)
-		log.Info("Monitoring path", "path", path, "backend", "fsevents")
 	}
 
 	if len(dm.streams) == 0 {
@@ -65,71 +63,41 @@ func newPlatformMonitor(m *Monitor) (monitorImpl, error) {
 	return dm, nil
 }
 
-// isExcluded checks if a path falls under any of the configured exclude directories.
-func (dm *darwinMonitor) isExcluded(eventPath string) bool {
-	return util.IsPathExcluded(eventPath, dm.parent.cfg.Monitor.ExcludeDirs)
-}
-
-// handleEvent processes a single FSEvents event.
+// handleEvent processes a single FSEvents event. Files are only scheduled;
+// directory work goes to the directory worker.
 func (dm *darwinMonitor) handleEvent(ctx context.Context, path string, flags fsevents.EventFlags) {
-	if dm.parent.ignoredPath(path) {
-		return
-	}
-
-	info, statErr := os.Lstat(path)
-
-	if statErr == nil && util.IsOrphanTempFile(path, info) {
-		return
-	}
-
-	log.Debug("Monitor event received", "path", path, "flags", fmt.Sprintf("0x%x", flags))
-
-	// Handle directory events before the general dir-skip
-	if statErr == nil && info.IsDir() {
-		if flags&(fsevents.ItemCreated|fsevents.ItemRenamed) != 0 {
-			dm.parent.scanNewTree(ctx, path)
-		}
-		return
-	}
-
-	// Filter excluded paths
-	if dm.isExcluded(path) {
-		log.Debug("Monitor event skipped (excluded)", "path", path)
-		return
-	}
-
-	// Only trigger scans on create, modify, or rename
 	isCreate := flags&fsevents.ItemCreated != 0
 	isModify := flags&fsevents.ItemModified != 0
 	isRename := flags&fsevents.ItemRenamed != 0
 
-	if isCreate || isModify || isRename {
-		var ops []string
-		if isCreate {
-			ops = append(ops, "CREATE")
-		}
-		if isModify {
-			ops = append(ops, "WRITE")
-		}
-		if isRename {
-			ops = append(ops, "RENAME")
-		}
-		opString := strings.Join(ops, "|")
-
-		log.Info("File system event detected, triggering scan", "file", path, "event", opString)
-
-		dm.parent.scanAndNotify(ctx, path)
-	} else {
-		log.Debug("Monitor event skipped (non-actionable flags)", "path", path, "flags", fmt.Sprintf("0x%x", flags))
+	if !(isCreate || isModify || isRename) || dm.parent.ignoredPath(path) {
+		return
 	}
+
+	if isCreate {
+		dm.parent.burst.noteCreated(path)
+	}
+
+	if isCreate || isRename {
+		if info, err := os.Lstat(path); err == nil && info.IsDir() {
+			dm.parent.enqueueDir(ctx, func() { dm.parent.scanTree(ctx, path, time.Time{}) })
+			return
+		}
+	}
+
+	if util.IsPathExcluded(path, dm.parent.cfg.Monitor.ExcludeDirs) {
+		return
+	}
+
+	log.Debug("File system event", "file", path, "flags", fmt.Sprintf("0x%x", flags))
+	dm.parent.event(ctx, path)
 }
 
 // Start begins monitoring using FSEvents. It starts reader goroutines FIRST,
 // then starts the streams to prevent dispatch queue deadlocks.
 func (dm *darwinMonitor) Start(ctx context.Context) error {
-	// Multiplex all stream event channels into a single merged channel.
-	// CRITICAL: set up readers BEFORE starting streams to prevent the GCD
-	// dispatch queue from blocking on the first callback.
+	// Readers must exist before the streams start, or the GCD dispatch queue
+	// blocks on the first callback.
 	merged := make(chan fsevents.Event, 4096)
 
 	// FSEvents never closes a stream's Events channel, so each reader must
@@ -160,22 +128,19 @@ func (dm *darwinMonitor) Start(ctx context.Context) error {
 		}(es.Events)
 	}
 
-	// Now start all FSEvent streams — readers are already waiting.
 	for _, es := range dm.streams {
 		if err := es.Start(); err != nil {
 			log.Error("Failed to start FSEvents stream", "paths", es.Paths, "error", err)
 		}
 	}
 
-	for _, p := range dm.parent.cfg.Monitor.Paths {
-		log.Info("Monitoring directory", "path", p)
-	}
+	dm.parent.logRoots()
 	log.Info("File system monitor started", "backend", "fsevents", "streams", len(dm.streams))
 
 	for {
 		select {
 		case ev := <-merged:
-			dm.parent.enqueue(ctx, func() { dm.handleEvent(ctx, ev.Path, ev.Flags) })
+			dm.handleEvent(ctx, ev.Path, ev.Flags)
 
 		case <-ctx.Done():
 			log.Info("File system monitor stopped", "backend", "fsevents")
@@ -185,6 +150,8 @@ func (dm *darwinMonitor) Start(ctx context.Context) error {
 		}
 	}
 }
+
+func (dm *darwinMonitor) Info() (string, int) { return "fsevents", len(dm.streams) }
 
 // stopStreams stops every FSEvents stream once; Start and Stop can both reach it.
 func (dm *darwinMonitor) stopStreams() {

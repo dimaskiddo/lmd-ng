@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -13,6 +14,7 @@ import (
 	"github.com/dimaskiddo/lmd-ng/internal/notifier"
 	"github.com/dimaskiddo/lmd-ng/internal/quarantine"
 	"github.com/dimaskiddo/lmd-ng/internal/scanner"
+	"github.com/dimaskiddo/lmd-ng/internal/throttle"
 	"github.com/dimaskiddo/lmd-ng/internal/updater"
 )
 
@@ -40,6 +42,8 @@ type UpdateScheduler struct {
 	cron     *cron.Cron
 	updater  *updater.Updater
 	reloader EngineReloader
+	ctx      context.Context // set by Start; jobs end with it
+	stopOnce sync.Once
 }
 
 // NewUpdateScheduler creates and initializes the update scheduler.
@@ -48,6 +52,7 @@ func NewUpdateScheduler(cfg *config.Config, u *updater.Updater, reloader EngineR
 		cron:     cron.New(cron.WithChain(cron.Recover(cronLogger{}), cron.SkipIfStillRunning(cronLogger{}))),
 		updater:  u,
 		reloader: reloader,
+		ctx:      context.Background(),
 	}
 
 	if cfg.Scheduler.UpdateInterval != "" {
@@ -55,13 +60,13 @@ func NewUpdateScheduler(cfg *config.Config, u *updater.Updater, reloader EngineR
 		_, err = sched.cron.AddFunc(cfg.Scheduler.UpdateInterval, func() {
 			log.Info("Running scheduled update job")
 
-			changed, err := sched.updater.Update(context.Background())
+			changed, err := sched.updater.Update(sched.ctx)
 			if err != nil {
 				log.Error("Scheduled update job finished with errors", "error", err)
 			}
 
 			// Reload only when something changed: rebuilding engines is costly.
-			if changed && sched.reloader != nil {
+			if changed && sched.reloader != nil && sched.ctx.Err() == nil {
 				if err := sched.reloader.ReloadEngines(); err != nil {
 					log.Error("Failed to reload engines after update", "error", err)
 				}
@@ -78,19 +83,24 @@ func NewUpdateScheduler(cfg *config.Config, u *updater.Updater, reloader EngineR
 	return sched, nil
 }
 
-// Start starts the update scheduler.
+// Start runs the update scheduler until ctx ends, then stops it.
 func (s *UpdateScheduler) Start(ctx context.Context) {
 	log.Info("LMD-NG update scheduler started")
+
+	s.ctx = ctx
 	s.cron.Start()
 
 	<-ctx.Done()
 	s.Stop()
 }
 
-// Stop stops the update scheduler.
+// Stop stops the scheduler and waits for a running job, which ends with the
+// context given to Start. It is safe to call more than once.
 func (s *UpdateScheduler) Stop() {
-	log.Info("Stopping LMD-NG update scheduler")
-	s.cron.Stop()
+	s.stopOnce.Do(func() {
+		log.Info("Stopping LMD-NG update scheduler")
+		<-s.cron.Stop().Done()
+	})
 }
 
 // ScanScheduler manages the periodic scan job. It lives with the RTP client
@@ -100,6 +110,9 @@ type ScanScheduler struct {
 	dbsClient  *dbs.Client
 	quarantine quarantine.Manager
 	notifier   notifier.Notifier
+	gate       *throttle.Gate
+	ctx        context.Context // set by Start; jobs end with it
+	stopOnce   sync.Once
 }
 
 // NewScanScheduler creates and initializes the scan scheduler. Detections are
@@ -110,6 +123,8 @@ func NewScanScheduler(cfg *config.Config, dbsClient *dbs.Client, qm quarantine.M
 		dbsClient:  dbsClient,
 		quarantine: qm,
 		notifier:   n,
+		gate:       throttle.New(cfg.Scanner.MaxLoad),
+		ctx:        context.Background(),
 	}
 
 	if cfg.Scheduler.ScanInterval != "" {
@@ -127,7 +142,7 @@ func NewScanScheduler(cfg *config.Config, dbsClient *dbs.Client, qm quarantine.M
 func (s *ScanScheduler) runScan(cfg *config.Config) {
 	log.Info("Running scheduled scan job")
 
-	ctx, cancel := context.WithTimeout(context.Background(), scanJobTimeout)
+	ctx, cancel := context.WithTimeout(s.ctx, scanJobTimeout)
 	defer cancel()
 
 	walker, err := scanner.NewWalker(cfg)
@@ -139,7 +154,7 @@ func (s *ScanScheduler) runScan(cfg *config.Config) {
 	for _, root := range cfg.Monitor.Paths {
 		log.Info("Scanning path via DBS", "path", root)
 
-		hits, err := scanner.ScanTree(ctx, walker, root, cfg.Scanner.ConcurrencyLimit, s.dbsClient.ScanFile,
+		hits, err := scanner.ScanTree(ctx, walker, root, cfg.Scanner.ConcurrencyLimit, s.scanFile,
 			func(ctx context.Context, path string, results []*scanner.ScanResult) {
 				scanner.Respond(ctx, cfg, s.quarantine, s.notifier, path, results)
 			})
@@ -155,17 +170,28 @@ func (s *ScanScheduler) runScan(cfg *config.Config) {
 	}
 }
 
-// Start starts the scan scheduler.
+// scanFile scans one file through DBS, after letting a busy machine catch up.
+func (s *ScanScheduler) scanFile(ctx context.Context, path string) ([]*scanner.ScanResult, error) {
+	s.gate.Wait(ctx)
+	return s.dbsClient.ScanFile(ctx, path)
+}
+
+// Start runs the scan scheduler until ctx ends, then stops it.
 func (s *ScanScheduler) Start(ctx context.Context) {
 	log.Info("LMD-NG scan scheduler started")
+
+	s.ctx = ctx
 	s.cron.Start()
 
 	<-ctx.Done()
 	s.Stop()
 }
 
-// Stop stops the scan scheduler.
+// Stop stops the scheduler and waits for a running scan, which ends with the
+// context given to Start. It is safe to call more than once.
 func (s *ScanScheduler) Stop() {
-	log.Info("Stopping LMD-NG scan scheduler")
-	s.cron.Stop()
+	s.stopOnce.Do(func() {
+		log.Info("Stopping LMD-NG scan scheduler")
+		<-s.cron.Stop().Done()
+	})
 }

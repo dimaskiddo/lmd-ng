@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
-	"time"
+	"sync/atomic"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/dbs"
@@ -25,7 +25,8 @@ type RTP struct {
 	monitor       *monitor.Monitor
 	quarantineMgr quarantine.Manager
 	walker        *scanner.Walker
-	recentScans   sync.Map
+	detections    atomic.Int64
+	wg            sync.WaitGroup // the state publisher
 }
 
 // NewRTP creates a new Real-Time Protector client. It establishes a DBS client
@@ -70,62 +71,30 @@ func (r *RTP) Start(ctx context.Context) error {
 
 	log.Info("LMD-NG Real-Time Protector started")
 
-	go r.cleanupRecentScans(ctx)
+	r.wg.Add(1)
+
+	go func() {
+		defer r.wg.Done()
+		r.publishState(ctx)
+	}()
 
 	return r.monitor.Start(ctx)
-}
-
-// cleanupRecentScans runs a periodic background task to remove old entries from
-// the recentScans map, preventing it from growing indefinitely.
-func (r *RTP) cleanupRecentScans(ctx context.Context) {
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-
-		case <-ticker.C:
-			now := time.Now()
-			r.recentScans.Range(func(key, value interface{}) bool {
-				lastScanTime := value.(time.Time)
-				if now.Sub(lastScanTime) > 5*time.Second {
-					r.recentScans.Delete(key)
-				}
-
-				return true
-			})
-		}
-	}
 }
 
 // Stop stops the Real-Time Protector.
 func (r *RTP) Stop() error {
 	log.Info("LMD-NG Real-Time Protector stopping")
-	return r.monitor.Stop()
+
+	err := r.monitor.Stop()
+
+	r.wg.Wait()
+	r.dbsClient.Close()
+
+	return err
 }
 
-// scanAndAct implements the monitor.ScanFunc interface. Called for each event.
+// scanAndAct scans one settled file through DBS and quarantines a detection.
 func (r *RTP) scanAndAct(ctx context.Context, filePath string) ([]*scanner.ScanResult, bool) {
-	// Atomic check-and-set: concurrent events for one file must not both scan it.
-	now := time.Now()
-	for {
-		prev, loaded := r.recentScans.LoadOrStore(filePath, now)
-		if !loaded {
-			break
-		}
-
-		if now.Sub(prev.(time.Time)) < 500*time.Millisecond {
-			log.Debug("Skipping scan, file was scanned very recently", "file", filePath)
-			return nil, false
-		}
-
-		if r.recentScans.CompareAndSwap(filePath, prev, now) {
-			break
-		}
-	}
-
 	info, err := os.Lstat(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -152,6 +121,8 @@ func (r *RTP) scanAndAct(ctx context.Context, filePath string) ([]*scanner.ScanR
 	if len(results) == 0 {
 		return nil, false
 	}
+
+	r.detections.Add(1)
 
 	// The monitor sends the notification, so none is passed here.
 	return results, scanner.Respond(ctx, r.cfg, r.quarantineMgr, nil, filePath, results)

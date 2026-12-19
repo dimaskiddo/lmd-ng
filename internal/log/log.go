@@ -19,6 +19,10 @@ type Config struct {
 	MaxBackups int
 	MaxAge     int
 	Compress   bool
+
+	// Console receives the on-screen copy of the log; nil means stdout. A
+	// command that prints JSON on stdout points it at stderr.
+	Console io.Writer
 }
 
 var (
@@ -47,7 +51,12 @@ func InitLoggerWithPath(logFilePath string, cfg *Config) {
 		effectivePath = cfg.FilePath
 	}
 
-	var logWriter io.Writer = os.Stdout
+	console := cfg.Console
+	if console == nil {
+		console = os.Stdout
+	}
+
+	logWriter := console
 	var newRotator *lumberjack.Logger
 
 	if cfg.Output == "file" && effectivePath != "" {
@@ -58,7 +67,7 @@ func InitLoggerWithPath(logFilePath string, cfg *Config) {
 			MaxAge:     cfg.MaxAge,
 			Compress:   cfg.Compress,
 		}
-		logWriter = io.MultiWriter(os.Stdout, newRotator)
+		logWriter = io.MultiWriter(console, newRotator)
 	}
 
 	level := slog.LevelInfo

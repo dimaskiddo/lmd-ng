@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/dimaskiddo/lmd-ng/internal/allowlist"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/internal/quarantine"
 )
@@ -148,7 +149,7 @@ func quarantineAddCmd() *cobra.Command {
 //   - A short ID prefix (≥ 4 chars) shown in `quarantine list`.
 func quarantineRestoreCmd() *cobra.Command {
 	var toPath string
-	var force bool
+	var force, allow bool
 
 	cmd := &cobra.Command{
 		Use:   "restore <id|path>",
@@ -170,6 +171,10 @@ The argument can be:
 		Args: cobra.ExactArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
 			ref := args[0]
+
+			if allow && toPath != "" {
+				failf("--allow only applies when restoring to the original path, not with --to.")
+			}
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -198,8 +203,35 @@ The argument can be:
 				return
 			}
 
+			// The allowlist entry is made from the quarantined copy before the
+			// file goes back: once restored, its owner could swap the content.
+			var addedID string
+
+			if allow {
+				digest, err := qm.Digest(quarantinePath)
+				if err != nil {
+					failf("Could not read the quarantined file to allow it: %v", err)
+				}
+
+				updateAllowlist(cfg, func(d *allowlist.Data) string {
+					entry, added := d.AddHash(digest.SHA256, digest.Size, digest.OriginalPath)
+					if added {
+						addedID = entry.ID
+					}
+
+					return fmt.Sprintf("Allowed %s (id %s). LMD-NG will leave this exact file alone.", entry.Path, entry.ID)
+				})
+			}
+
 			originalPath, err := qm.Restore(ctx, quarantinePath, force)
 			if err != nil {
+				if addedID != "" {
+					updateAllowlist(cfg, func(d *allowlist.Data) string {
+						d.Remove(addedID)
+						return "The file was not restored, so it is no longer allowed."
+					})
+				}
+
 				log.Error("Failed to restore quarantined file", "quarantine_path", quarantinePath, "error", err)
 				os.Exit(1)
 			}
@@ -210,6 +242,7 @@ The argument can be:
 
 	cmd.Flags().StringVar(&toPath, "to", "", "Restore to a custom path instead of the original (keeps the file in quarantine for evidence)")
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "Overwrite the target if a file already exists there")
+	cmd.Flags().BoolVar(&allow, "allow", false, "Also tell LMD-NG to leave this exact file alone (for false alarms)")
 
 	return cmd
 }

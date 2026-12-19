@@ -25,6 +25,7 @@ server:
   socket_backlog: 1024               # Listen backlog for DBS server socket (no effect on Windows)
   connection_pool_limit: 256         # Max reusable DBS client connections
   stream_buffer_limit: "10M"
+  allow_path_scan: true               # Local unix-socket clients let DBS open files itself: nothing is copied or encrypted on the socket
   tls:
     # TLS is always enabled (no toggle) to prevent payload tampering
     auto_cert: true                  # Auto-generate self-signed certs on any command
@@ -44,8 +45,9 @@ quarantine:
   enable_encryption: true
   encryption_key: "CHANGE-THIS-TO-YOUR-SECRET-KEY"
   # Max file size to quarantine. Larger files are refused (ErrFileTooLarge) and
-  # not quarantined; enforced in Quarantine/Restore/ExportTo. Default: 20M.
-  max_file_size: "20M"
+  # not quarantined; enforced in Quarantine/Restore/ExportTo. Keep it at or above
+  # scanner.archive.max_archive_size, or a malicious archive cannot be quarantined. Default: 100M.
+  max_file_size: "100M"
 
 monitor:
   paths:
@@ -55,12 +57,76 @@ monitor:
     - "/proc"
     - "/sys"
     - "/dev"
+  settle_time: "1s"                   # A file is scanned once it has been quiet this long (never mid-write)
+  max_wait: "30s"                     # A file that keeps changing is still scanned after this long
+  max_pending: 100000                 # Files allowed to wait for a scan; extra events are dropped with a warning
+  burst_detection:                    # Alerts (only; nothing is scanned or blocked) when many existing documents change in an unusual way at once
+    mode: notify                      # off, log or notify
+    threshold: 50                     # Suspicious changes needed...
+    window: "60s"                     # ...within this time...
+    min_dirs: 5                       # ...across at least this many folders. A rewritten document is only suspicious when its content no longer fits its type
+    exclude_paths:                    # Bulk changes are normal here (OS upgrades, game updates, caches). 'lmd-ng allow burst <path>' adds more
+      - "/usr/**"
+      - "/bin/**"
+      - "/sbin/**"
+      - "/lib/**"
+      - "/lib32/**"
+      - "/lib64/**"
+      - "/opt/**"
+      - "/boot/**"
+      - "/etc/**"
+      - "/var/lib/**"
+      - "/var/cache/**"
+      - "/var/log/**"
+      - "/snap/**"
+      - "/home/*/.wine/**"
+      - "/home/*/.local/share/Steam/**"
+      - "/home/*/.steam/**"
+      - "/home/*/.local/share/lutris/**"
+      - "/home/*/.local/share/bottles/**"
+      - "/home/*/.var/**"
+      - "/home/*/Games/**"
+      - "**/.cache/**"
+      - "**/.git/**"
+      - "**/node_modules/**"
+      - "**/target/**"
+      - "**/__pycache__/**"
+      - "**/.local/share/Trash/**"
+      - "**/*Cache*/**"
+  workers: 0                          # Concurrent real-time scans. 0 = follow scanner.concurrency_limit
 
 scanner:
   signature_path: "./sigs"
   clamav_enabled: false
   clamav_db_path: "./clamav"
   clamav_hex_depth: 65536
+  ignore_signatures:                  # Signature names (globs) that are never reported. ClamAV does not alert on PUA by default either
+    - "PUA.*"
+  heuristic_exclude_paths:            # Only hash signatures run here; HEX/NDB pattern signatures are skipped. Anchored to home
+                                      # directories on purpose: a pattern like "**/.wine/**" would let an upload dir named ".wine" hide web shells
+    - "/home/*/.wine/**"
+    - "/home/*/.local/share/wineprefixes/**"
+    - "/home/*/.local/share/Steam/**"
+    - "/home/*/.steam/**"
+    - "/home/*/.local/share/lutris/**"
+    - "/home/*/.local/share/bottles/**"
+    - "/home/*/.var/app/com.valvesoftware.Steam/**"
+    - "/home/*/.var/app/com.usebottles.bottles/**"
+    - "/home/*/.var/app/net.lutris.Lutris/**"
+    - "/home/*/Games/**"
+    - "/root/.wine/**"
+    - "/root/.local/share/Steam/**"
+    - "/Users/*/.wine/**"
+    - "/Users/*/Library/Application Support/Steam/**"
+    - "/usr/lib/wine/**"
+    - "/usr/lib/*/wine/**"
+    - "/usr/lib32/wine/**"
+    - "/usr/share/wine/**"
+    - "/opt/wine*/**"
+    - "/var/lib/flatpak/**"
+    - "/var/lib/snapd/**"
+  trust_system_packages: true         # Pattern matches on files still identical to what dpkg/pacman installed are not reported
+  heuristic_action: alert             # alert = report pattern-based (HEX/NDB) matches but leave the file alone; quarantine = move it
   enabled_heuristics:                 # Heuristic detection methods
     - "hex"                           # Possible values: "hex", "ndb"
   min_filesize: 0
@@ -69,7 +135,18 @@ scanner:
   max_symlink_depth: 0                # Max symlink recursion depth (0 = no limit, hard cap 255)
   hex_depth: 262144                   # Maldet default: 256KB (~98.9% pattern coverage)
   cpu_limit: 0                        # 0 = auto-detect (uses half of available CPU cores)
-  concurrency_limit: 192              # Max concurrent DBS scan requests (DBS client path)
+  concurrency_limit: 0                # Max concurrent scans. 0 = auto (twice cpu_limit)
+  archive:                            # Look inside zip, tar, gz, bz2, xz, 7z and rar archives; a detection marks the whole archive
+    enabled: true                     # Password-protected archives and entries are skipped
+    max_depth: 3                      # Archives inside archives followed this deep
+    max_entries: 10000                # Files inspected per archive
+    max_entry_size: "50M"             # Largest single file inside; bigger ones are skipped
+    max_total_size: "500M"            # All files inside together; scanning stops past this
+    max_ratio: 100                    # Unpacked bytes allowed per byte of archive (stops archive bombs)
+    timeout: "60s"                    # Time allowed per archive
+    max_archive_size: "100M"          # Largest archive file; may exceed max_filesize
+  cache_size: 262144                  # Clean-file verdicts DBS remembers (unchanged files are not rescanned). 0 = off
+  max_load: 1.5                       # Hold background scans while load average per core is above this (Linux). 0 = off
   ignore_root: false
   ignore_users: []
   ignore_groups: []
@@ -78,12 +155,9 @@ scanner:
   hash_allowlist_paths: []            # Suppress hash detections under these directories (matched on path boundaries: /usr/bin does not cover /usr/binx)
   scan_ignore_file_patterns:          # Glob patterns for filename exclusion (empty = defaults below)
     # Extension shorthand: ".log" auto-expands to "*.log"
-    # --- Archives ---
-    - ".tar"
-    - ".gz"
-    - ".bz2"
-    - ".7z"
-    - ".rar"
+    # --- Archives LMD-NG cannot open ---
+    # zip, tar, gz, bz2, xz, 7z and rar are scanned by content while scanner.archive.enabled is true,
+    # even if their extension is listed here.
     - ".arj"
     - ".cab"
     - ".iso"
@@ -127,9 +201,8 @@ updater:
   signature_checksum_url: ""
   clamav_update_enabled: false
   clamav_mirror_url: "https://database.clamav.net"
-  clamav_databases:
+  clamav_databases:                   # bytecode.cvd is not needed: this engine does not run bytecode signatures
     - "daily.cvd"
-    - "bytecode.cvd"
     - "main.cvd"
 
 notification:

@@ -7,27 +7,78 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"io"
 
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/pkg/clamav"
 )
 
-// fileDigests holds the whole-file hashes every hash engine needs, from one pass.
+// hashSet selects which whole-file hashes to compute.
+type hashSet uint8
+
+const (
+	hashMD5 hashSet = 1 << iota
+	hashSHA1
+	hashSHA256
+)
+
+// hashesFor returns the hash algorithms an HDB store has signatures for.
+func hashesFor(hdb *clamav.HDBStore) hashSet {
+	var w hashSet
+
+	if len(hdb.MD5Hashes) > 0 {
+		w |= hashMD5
+	}
+
+	if len(hdb.SHA1Hashes) > 0 {
+		w |= hashSHA1
+	}
+
+	if len(hdb.SHA256Hashes) > 0 {
+		w |= hashSHA256
+	}
+
+	return w
+}
+
+// fileDigests holds the whole-file hashes engines asked for, from one pass.
+// Algorithms that were not requested stay empty and never match.
 type fileDigests struct {
 	md5, sha1, sha256 string
 	size              int64
 }
 
-// computeDigests streams r once through MD5, SHA1 and SHA256, checking ctx
-// between chunks.
-func computeDigests(ctx context.Context, r io.ReadSeeker) (fileDigests, error) {
+// computeDigests streams r once through the wanted hashes, checking ctx
+// between chunks. With nothing wanted the file is not read at all.
+func computeDigests(ctx context.Context, r io.ReadSeeker, want hashSet) (fileDigests, error) {
+	if want == 0 {
+		return fileDigests{size: streamSize(r)}, nil
+	}
+
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return fileDigests{}, fmt.Errorf("failed to seek reader to start for hash: %w", err)
 	}
 
-	md5H, sha1H, sha256H := md5.New(), sha1.New(), sha256.New()
-	multi := io.MultiWriter(md5H, sha1H, sha256H)
+	var md5H, sha1H, sha256H hash.Hash
+	var writers []io.Writer
+
+	if want&hashMD5 != 0 {
+		md5H = md5.New()
+		writers = append(writers, md5H)
+	}
+
+	if want&hashSHA1 != 0 {
+		sha1H = sha1.New()
+		writers = append(writers, sha1H)
+	}
+
+	if want&hashSHA256 != 0 {
+		sha256H = sha256.New()
+		writers = append(writers, sha256H)
+	}
+
+	multi := io.MultiWriter(writers...)
 
 	var size int64
 	buf := make([]byte, 32*1024)
@@ -52,12 +103,21 @@ func computeDigests(ctx context.Context, r io.ReadSeeker) (fileDigests, error) {
 		}
 	}
 
-	return fileDigests{
-		md5:    hex.EncodeToString(md5H.Sum(nil)),
-		sha1:   hex.EncodeToString(sha1H.Sum(nil)),
-		sha256: hex.EncodeToString(sha256H.Sum(nil)),
-		size:   size,
-	}, nil
+	d := fileDigests{size: size}
+
+	if md5H != nil {
+		d.md5 = hex.EncodeToString(md5H.Sum(nil))
+	}
+
+	if sha1H != nil {
+		d.sha1 = hex.EncodeToString(sha1H.Sum(nil))
+	}
+
+	if sha256H != nil {
+		d.sha256 = hex.EncodeToString(sha256H.Sum(nil))
+	}
+
+	return d, nil
 }
 
 // streamSize returns the length of r, or -1 when it cannot be determined.

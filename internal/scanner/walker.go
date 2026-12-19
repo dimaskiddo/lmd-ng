@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
@@ -18,11 +19,11 @@ import (
 type Walker struct {
 	cfg *config.Config
 
-	parsedMaxFilesize int64
-	includeRegex      *regexp.Regexp
-	excludeRegex      *regexp.Regexp
-	scanIgnore        []string
-	owner             ownerFilter
+	sizeCeiling  int64 // see SizeGate.Ceiling; the exact check happens when the file is open
+	includeRegex *regexp.Regexp
+	excludeRegex *regexp.Regexp
+	scanIgnore   []string
+	owner        ownerFilter
 }
 
 // NewWalker creates a new file system walker with the given configuration.
@@ -31,14 +32,7 @@ func NewWalker(cfg *config.Config) (*Walker, error) {
 		cfg: cfg,
 	}
 
-	if cfg.Scanner.MaxFilesize != "0" && cfg.Scanner.MaxFilesize != "" {
-		size, err := util.ParseSizeString(cfg.Scanner.MaxFilesize)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse scanner.max_filesize: %w", err)
-		}
-
-		w.parsedMaxFilesize = size
-	}
+	w.sizeCeiling = NewSizeGate(cfg).Ceiling()
 
 	if cfg.Scanner.IncludeRegex != "" {
 		r, err := regexp.Compile(cfg.Scanner.IncludeRegex)
@@ -59,6 +53,9 @@ func NewWalker(cfg *config.Config) (*Walker, error) {
 	}
 
 	w.scanIgnore = normalizeScanIgnorePatterns(cfg.Scanner.ScanIgnoreFilePatterns)
+	if cfg.Scanner.Archive.Enabled {
+		w.scanIgnore = slices.DeleteFunc(w.scanIgnore, hidesArchives)
+	}
 
 	// filepath.Match only reports a bad pattern when it is used; check up front
 	// so a typo is an error, not a pattern that silently never matches.
@@ -71,6 +68,30 @@ func NewWalker(cfg *config.Config) (*Walker, error) {
 	w.owner = newOwnerFilter(cfg)
 
 	return w, nil
+}
+
+var (
+	archiveSamples = []string{"x.zip", "x.ZIP", "x.tar", "x.tgz", "x.tar.gz", "x.gz", "x.tbz2", "x.tar.bz2", "x.bz2", "x.txz", "x.tar.xz", "x.xz", "x.7z", "x.rar", "x.jar"}
+	plainSamples   = []string{"x.txt", "x.log", "x.php", "x.iso", "x"}
+)
+
+// hidesArchives reports whether a scan_ignore pattern is meant for archives:
+// it matches an archive name but no ordinary one. Archives are recognised by
+// content, so such a pattern must not hide one; "*" is left alone.
+func hidesArchives(pattern string) bool {
+	for _, name := range plainSamples {
+		if ok, _ := filepath.Match(pattern, name); ok {
+			return false
+		}
+	}
+
+	for _, name := range archiveSamples {
+		if ok, _ := filepath.Match(pattern, name); ok {
+			return true
+		}
+	}
+
+	return false
 }
 
 // normalizeScanIgnorePatterns expands bare extensions (".log") into globs ("*.log").
@@ -216,7 +237,7 @@ func (w *Walker) ApplyFilters(ctx context.Context, path string, info os.FileInfo
 		return nil
 	}
 
-	if w.parsedMaxFilesize > 0 && info.Size() > w.parsedMaxFilesize {
+	if w.sizeCeiling > 0 && info.Size() > w.sizeCeiling {
 		log.Debug("Skipping file due to max_filesize", "path", path, "size", info.Size(), "max_filesize", w.cfg.Scanner.MaxFilesize)
 		return nil
 	}

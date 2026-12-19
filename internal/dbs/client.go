@@ -3,11 +3,16 @@ package dbs
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
@@ -16,6 +21,10 @@ import (
 	"github.com/dimaskiddo/lmd-ng/internal/scanner"
 	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
+
+// outageWait is how long a scan waits for a restarting server before the file
+// is given up on.
+var outageWait = 30 * time.Second
 
 const (
 	// dialTimeout is the maximum time to wait for a connection to DBS.
@@ -67,7 +76,11 @@ type Client struct {
 	pool            chan *pooledConn
 	sem             chan struct{}
 	maxSymlinkDepth int
-	maxFilesize     int64
+	gate            scanner.SizeGate
+
+	// pathScan is set while the server may be asked to open files itself. It
+	// is cleared for good when the server turns out not to support it.
+	pathScan atomic.Bool
 }
 
 // NewClient creates a new DBS client from the application configuration.
@@ -81,23 +94,18 @@ func NewClient(cfg *config.Config) (*Client, error) {
 
 	network, address := cfg.Server.Endpoint()
 
-	var maxFilesize int64
-	if cfg.Scanner.MaxFilesize != "" {
-		maxFilesize, err = util.ParseSizeString(cfg.Scanner.MaxFilesize)
-		if err != nil {
-			return nil, fmt.Errorf("invalid scanner.max_filesize %q: %w", cfg.Scanner.MaxFilesize, err)
-		}
-	}
-
-	return &Client{
+	c := &Client{
 		tlsConfig:       tlsConfig,
 		network:         network,
 		address:         address,
 		pool:            make(chan *pooledConn, cfg.Server.ConnectionPoolLimit),
 		sem:             make(chan struct{}, cfg.Scanner.ConcurrencyLimit),
 		maxSymlinkDepth: cfg.Scanner.MaxSymlinkDepth,
-		maxFilesize:     maxFilesize,
-	}, nil
+		gate:            scanner.NewSizeGate(cfg),
+	}
+	c.pathScan.Store(network == "unix" && cfg.Server.AllowPathScan)
+
+	return c, nil
 }
 
 // getConn retrieves a healthy connection from the pool or dials a new one.
@@ -147,14 +155,15 @@ func (c *Client) connHealthCheck(conn net.Conn) error {
 		return fmt.Errorf("unexpected data on idle pooled connection")
 	}
 
-	// Timeout means connection is alive, just no data buffered
 	if isTimeout(err) {
 		return nil
 	}
 
-	// Any other error: EOF, broken pipe, reset — connection is dead
 	return err
 }
+
+// Close drops the pooled connections. The client stays usable: it dials again.
+func (c *Client) Close() { c.drainPool() }
 
 // drainPool closes and discards all idle connections in the pool.
 // Called when a connection error suggests pooled connections may be stale.
@@ -182,6 +191,22 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 	}
 
 	return conn, nil
+}
+
+// release ends the context watcher before the connection leaves this scan, so
+// a late cancellation cannot put a deadline on a pooled connection that another
+// scan has already picked up. An unhealthy connection is closed instead.
+func (c *Client) release(conn net.Conn, stop func(), healthy bool) {
+	stop()
+
+	if healthy {
+		c.releaseConn(conn)
+		return
+	}
+
+	if err := conn.Close(); err != nil {
+		log.Debug("Failed to close unhealthy connection", "error", err)
+	}
 }
 
 // bindContext applies an operation deadline to conn and aborts blocked I/O
@@ -265,7 +290,8 @@ func (c *Client) WaitForServer(ctx context.Context) error {
 }
 
 // ScanFile streams a file to the DBS server for signature matching and returns
-// the scan results. Connection errors are retried once; file errors are not.
+// the scan results. Connection errors are retried, and a restarting server is
+// waited for; file errors are not.
 func (c *Client) ScanFile(ctx context.Context, filePath string) ([]*scanner.ScanResult, error) {
 	resolved, err := util.ResolveSymlink(filePath, c.maxSymlinkDepth)
 	if err != nil {
@@ -276,7 +302,10 @@ func (c *Client) ScanFile(ctx context.Context, filePath string) ([]*scanner.Scan
 
 		return nil, fmt.Errorf("failed to resolve %s: %w", filePath, err)
 	}
-	filePath = resolved
+	// The server only accepts absolute, clean paths for path scans.
+	if filePath, err = filepath.Abs(resolved); err != nil {
+		return nil, fmt.Errorf("failed to make %s absolute: %w", resolved, err)
+	}
 
 	const maxRetries = 2
 	var lastErr error
@@ -307,11 +336,188 @@ func (c *Client) ScanFile(ctx context.Context, filePath string) ([]*scanner.Scan
 		c.drainPool()
 	}
 
+	// The server may be restarting: wait for it briefly instead of losing the file.
+	if isConnFatal(lastErr) && c.awaitServer(ctx, outageWait) {
+		results, err := c.attemptScanFile(ctx, filePath)
+		if err == nil {
+			return results, nil
+		}
+
+		lastErr = err
+	}
+
 	return nil, fmt.Errorf("failed to scan file %s after %d attempts: %w", filePath, maxRetries, lastErr)
 }
 
-// attemptScanFile performs a single attempt to scan a file.
+// awaitServer pings until the server answers or max has passed.
+func (c *Client) awaitServer(ctx context.Context, max time.Duration) bool {
+	deadline := time.Now().Add(max)
+
+	for time.Now().Before(deadline) {
+		if c.Ping(ctx) == nil {
+			return true
+		}
+
+		select {
+		case <-ctx.Done():
+			return false
+
+		case <-time.After(pingRetryInterval):
+		}
+	}
+
+	return false
+}
+
+// errPathUnavailable tells attemptScanFile to stream the file instead.
+var errPathUnavailable = errors.New("path scan unavailable")
+
+// serverError is an error the DBS server reported for a request. payload is the
+// server's own text, free of anything the client added.
+type serverError struct{ msg, payload string }
+
+func (e *serverError) Error() string { return e.msg }
+
+// attemptScanFile performs a single attempt to scan a file. On the local unix
+// socket the server is asked to open the file itself; anything else, or a
+// server that cannot, gets the file streamed.
 func (c *Client) attemptScanFile(ctx context.Context, filePath string) ([]*scanner.ScanResult, error) {
+	if c.pathScan.Load() {
+		results, err := c.attemptPathScan(ctx, filePath)
+		if !errors.Is(err, errPathUnavailable) {
+			return results, err
+		}
+	}
+
+	return c.attemptStreamScan(ctx, filePath)
+}
+
+// attemptPathScan asks the server to scan filePath. It returns
+// errPathUnavailable when the file must be streamed instead.
+func (c *Client) attemptPathScan(ctx context.Context, filePath string) ([]*scanner.ScanResult, error) {
+	info, err := os.Stat(filePath)
+	if err != nil {
+		if os.IsPermission(err) {
+			log.Warn("Permission denied to open file", "filepath", filePath, "error", err)
+			return nil, nil
+		}
+
+		if errors.Is(err, fs.ErrNotExist) {
+			log.Debug("Skipping file", "filepath", filePath, "error", err)
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("failed to stat file %s: %w", filePath, err)
+	}
+
+	if !info.Mode().IsRegular() {
+		log.Debug("Skipping non-regular file", "filepath", filePath, "mode", info.Mode())
+		return nil, nil
+	}
+
+	if !c.gate.Allow(info.Size(), func() []byte { return scanner.HeadOfFile(filePath) }) {
+		log.Debug("Skipping file due to max_filesize", "filepath", filePath, "size", info.Size(), "max_filesize", c.gate.Max)
+		return nil, nil
+	}
+
+	select {
+	case c.sem <- struct{}{}:
+		defer func() { <-c.sem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	conn, err := c.getConn(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	stop := bindContext(ctx, conn, resultTimeout)
+	healthy := false
+
+	defer func() { c.release(conn, stop, healthy) }()
+
+	if err := protocol.WriteFrame(conn, protocol.MsgScanPathRequest, []byte(filePath)); err != nil {
+		return nil, fmt.Errorf("failed to send scan request for %s: %w", filePath, err)
+	}
+
+	results, err := readScanResult(conn, filePath)
+	if err != nil {
+		var se *serverError
+		if errors.As(err, &se) {
+			switch {
+			case strings.HasPrefix(se.payload, protocol.PathScanUnsupported):
+				log.Debug("DBS does not scan by path, streaming files instead")
+				c.pathScan.Store(false)
+
+				healthy = true // the server keeps the connection after refusing
+
+				return nil, errPathUnavailable
+
+			case strings.HasPrefix(se.payload, "unknown message type"):
+				log.Debug("DBS does not scan by path, streaming files instead")
+				c.pathScan.Store(false)
+
+				return nil, errPathUnavailable
+
+			case strings.HasPrefix(se.payload, protocol.PathUnavailable):
+				log.Debug("DBS cannot open the file itself, streaming it", "filepath", filePath)
+
+				healthy = true
+
+				return nil, errPathUnavailable
+			}
+		}
+
+		return nil, err
+	}
+
+	healthy = true
+
+	return results, nil
+}
+
+// readScanResult reads the reply to a scan request.
+func readScanResult(conn net.Conn, filePath string) ([]*scanner.ScanResult, error) {
+	conn.SetReadDeadline(time.Now().Add(resultTimeout))
+
+	msgType, payload, err := protocol.ReadFrame(conn)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read scan result for %s: %w", filePath, err)
+	}
+
+	if msgType == protocol.MsgError {
+		return nil, &serverError{msg: fmt.Sprintf("DBS server error scanning %s: %s", filePath, payload), payload: string(payload)}
+	}
+
+	if msgType != protocol.MsgScanResult {
+		return nil, fmt.Errorf("unexpected message type 0x%02x from DBS for %s", msgType, filePath)
+	}
+
+	resultMsg, err := protocol.DecodeScanResult(payload)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode scan result for %s: %w", filePath, err)
+	}
+
+	if !resultMsg.Matched {
+		return nil, nil
+	}
+
+	results := make([]*scanner.ScanResult, len(resultMsg.Results))
+	for i, entry := range resultMsg.Results {
+		results[i] = &scanner.ScanResult{
+			SignatureName: entry.SignatureName,
+			SignatureType: entry.SignatureType,
+			FilePath:      filePath,
+			DetectionID:   entry.DetectionID,
+		}
+	}
+
+	return results, nil
+}
+
+// attemptStreamScan sends the file's content to the server.
+func (c *Client) attemptStreamScan(ctx context.Context, filePath string) ([]*scanner.ScanResult, error) {
 	file, info, err := util.OpenRegular(filePath)
 	if err != nil {
 		if os.IsPermission(err) {
@@ -330,8 +536,8 @@ func (c *Client) attemptScanFile(ctx context.Context, filePath string) ([]*scann
 
 	fileSize := info.Size()
 
-	if c.maxFilesize > 0 && fileSize > c.maxFilesize {
-		log.Debug("Skipping file due to max_filesize", "filepath", filePath, "size", fileSize, "max_filesize", c.maxFilesize)
+	if !c.gate.Allow(fileSize, func() []byte { return scanner.HeadAt(file) }) {
+		log.Debug("Skipping file due to max_filesize", "filepath", filePath, "size", fileSize, "max_filesize", c.gate.Max)
 		return nil, nil
 	}
 
@@ -347,18 +553,10 @@ func (c *Client) attemptScanFile(ctx context.Context, filePath string) ([]*scann
 		return nil, err
 	}
 
-	defer bindContext(ctx, conn, writeTimeout)()
-
+	stop := bindContext(ctx, conn, writeTimeout)
 	connHealthy := false
-	defer func() {
-		if connHealthy {
-			c.releaseConn(conn)
-		} else {
-			if closeErr := conn.Close(); closeErr != nil {
-				log.Debug("Failed to close unhealthy connection", "error", closeErr)
-			}
-		}
-	}()
+
+	defer func() { c.release(conn, stop, connHealthy) }()
 
 	reqPayload := protocol.EncodeScanRequest(&protocol.ScanRequestHeader{
 		FilePath: filePath,
@@ -369,7 +567,6 @@ func (c *Client) attemptScanFile(ctx context.Context, filePath string) ([]*scann
 		return nil, fmt.Errorf("failed to send scan request for %s: %w", filePath, err)
 	}
 
-	// Stream file data in chunks using pooled buffer
 	bufPtr := scanBufPool.Get().(*[]byte)
 	defer scanBufPool.Put(bufPtr)
 	buf := *bufPtr
@@ -400,47 +597,16 @@ func (c *Client) attemptScanFile(ctx context.Context, filePath string) ([]*scann
 		}
 	}
 
-	// Signal end of file data
 	if err := protocol.WriteFrame(conn, protocol.MsgScanEnd, nil); err != nil {
 		return nil, fmt.Errorf("failed to send scan end for %s: %w", filePath, err)
 	}
 
-	conn.SetReadDeadline(time.Now().Add(resultTimeout))
-
-	msgType, resultPayload, err := protocol.ReadFrame(conn)
+	results, err := readScanResult(conn, filePath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read scan result for %s: %w", filePath, err)
+		return nil, err
 	}
 
-	if msgType == protocol.MsgError {
-		return nil, fmt.Errorf("DBS server error scanning %s: %s", filePath, string(resultPayload))
-	}
-
-	if msgType != protocol.MsgScanResult {
-		return nil, fmt.Errorf("unexpected message type 0x%02x from DBS for %s", msgType, filePath)
-	}
-
-	resultMsg, err := protocol.DecodeScanResult(resultPayload)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode scan result for %s: %w", filePath, err)
-	}
-
-	// Scan completed successfully — connection is healthy and can be reused
 	connHealthy = true
-
-	if !resultMsg.Matched {
-		return nil, nil
-	}
-
-	results := make([]*scanner.ScanResult, len(resultMsg.Results))
-	for i, entry := range resultMsg.Results {
-		results[i] = &scanner.ScanResult{
-			SignatureName: entry.SignatureName,
-			SignatureType: entry.SignatureType,
-			FilePath:      filePath,
-			DetectionID:   entry.DetectionID,
-		}
-	}
 
 	return results, nil
 }
@@ -453,6 +619,15 @@ func (c *Client) SendReload(ctx context.Context) error {
 	}
 
 	log.Info("DBS signature reload completed successfully")
+	return nil
+}
+
+// SendReloadAllowlist tells the DBS server to re-read the allowlist file.
+func (c *Client) SendReloadAllowlist(ctx context.Context) error {
+	if _, err := c.roundTrip(ctx, protocol.MsgReloadAllowlist, protocol.MsgReloadAck, quickTimeout); err != nil {
+		return fmt.Errorf("DBS allowlist reload failed: %w", err)
+	}
+
 	return nil
 }
 

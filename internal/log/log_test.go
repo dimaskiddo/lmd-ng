@@ -60,3 +60,29 @@ func TestReinitWhileLoggingIsRaceFree(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestConsoleCopyGoesWhereTheCommandSays(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x.log")
+
+	var console strings.Builder
+
+	InitLoggerWithPath(path, &Config{Level: "info", Output: "file", MaxSize: 1, MaxBackups: 1, Console: &console})
+	Info("shown-line")
+
+	if !strings.Contains(console.String(), "shown-line") {
+		t.Errorf("the on-screen copy went elsewhere: %q", console.String())
+	}
+
+	if data, _ := os.ReadFile(path); !strings.Contains(string(data), "shown-line") {
+		t.Errorf("the file lost the line: %q", data)
+	}
+
+	var only strings.Builder
+
+	InitLoggerWithPath("", &Config{Level: "info", Output: "stdout", Console: &only})
+	Info("console-only")
+
+	if !strings.Contains(only.String(), "console-only") {
+		t.Errorf("console-only logging ignored Console: %q", only.String())
+	}
+}

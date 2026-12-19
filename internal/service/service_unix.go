@@ -74,19 +74,62 @@ var customLaunchdConfig = `<?xml version="1.0" encoding="UTF-8"?>
 </dict>
 </plist>`
 
+// systemdUnit is kardianos/service's stock systemd unit plus resource limits:
+// a protector must not compete with the workloads it protects, and the
+// scanner is happy to run late. CPUWeight needs systemd 232 or newer; older
+// versions ignore the line.
+//
+// LimitCORE=0 keeps a crash from writing the quarantine key into a core file.
+// The limits are literal lines because kardianos only reads an integer
+// LimitNOFILE option and ignores LimitCORE and the other Limit* options.
+const systemdUnit = `[Unit]
+Description={{.Description}}
+ConditionFileIsExecutable={{.Path|cmdEscape}}
+{{range $i, $dep := .Dependencies}}
+{{$dep}} {{end}}
+
+[Service]
+StartLimitInterval=5
+StartLimitBurst=10
+ExecStart={{.Path|cmdEscape}}{{range .Arguments}} {{.|cmd}}{{end}}
+{{if .ChRoot}}RootDirectory={{.ChRoot|cmd}}{{end}}
+{{if .WorkingDirectory}}WorkingDirectory={{.WorkingDirectory|cmdEscape}}{{end}}
+{{if .UserName}}User={{.UserName}}{{end}}
+{{if .ReloadSignal}}ExecReload=/bin/kill -{{.ReloadSignal}} "$MAINPID"{{end}}
+{{if .PIDFile}}PIDFile={{.PIDFile|cmd}}{{end}}
+{{if and .LogOutput .HasOutputFileSupport -}}
+StandardOutput=file:{{.LogDirectory}}/{{.Name}}.out
+StandardError=file:{{.LogDirectory}}/{{.Name}}.err
+{{- end}}
+LimitNOFILE=infinity
+LimitCORE=0
+{{if .Restart}}Restart={{.Restart}}{{end}}
+{{if .SuccessExitStatus}}SuccessExitStatus={{.SuccessExitStatus}}{{end}}
+RestartSec=120
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+CPUWeight=50
+EnvironmentFile=-/etc/sysconfig/{{.Name}}
+
+{{range $k, $v := .EnvVars -}}
+Environment={{$k}}={{$v}}
+{{end -}}
+
+[Install]
+WantedBy=multi-user.target
+`
+
 // applyPlatformConfig applies Unix-specific settings to the service Config.
 func applyPlatformConfig(cfg *kservice.Config) {
 	cfg.UserName = ""
 
 	cfg.Option = kservice.KeyValue{
 		"Restart":       "always",
-		"LimitNOFILE":   "infinity",
-		"LimitNPROC":    "infinity",
-		"LimitMEMLOCK":  "infinity",
-		"LimitCORE":     0,
 		"KeepAlive":     true,
 		"RunAtLoad":     true,
 		"LaunchdConfig": customLaunchdConfig,
+		"SystemdScript": systemdUnit,
 	}
 }
 

@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -85,4 +87,10 @@ func HasPathPrefix(path, prefix string) bool {
 	dir := strings.TrimRight(prefix, sep) + sep
 
 	return path == strings.TrimRight(prefix, sep) || strings.HasPrefix(path, dir)
+}
+
+// IsGroupOrWorldAccessible reports whether the file mode gives anyone besides
+// the owner access. Windows has no such mode bits, so it is always false there.
+func IsGroupOrWorldAccessible(info os.FileInfo) bool {
+	return runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/internal/util"
+	"github.com/dimaskiddo/lmd-ng/pkg/clamav"
 )
 
 // Updater handles downloading and applying signature database updates.
@@ -110,7 +111,6 @@ func (u *Updater) updateLMDSignatures(ctx context.Context) (bool, error) {
 
 	log.Info("New LMD signature version found", "current", currentVer, "remote", remoteVer)
 
-	// Download signature package to a temp file within the configured signatures directory
 	packagePath := filepath.Join(u.cfg.App.SignaturesDir, filepath.Base(u.cfg.Updater.SignaturePackURL)+".tmp")
 	if err := u.downloadFile(ctx, u.cfg.Updater.SignaturePackURL, packagePath); err != nil {
 		return false, fmt.Errorf("failed to download signature package from %s: %w", u.cfg.Updater.SignaturePackURL, err)
@@ -126,7 +126,6 @@ func (u *Updater) updateLMDSignatures(ctx context.Context) (bool, error) {
 	}
 	log.Info("Signature pack checksum verified")
 
-	// Extract package into the signatures directory
 	sigDirPath := u.cfg.App.SignaturesDir
 
 	if err := os.MkdirAll(sigDirPath, 0755); err != nil {
@@ -137,18 +136,11 @@ func (u *Updater) updateLMDSignatures(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("failed to extract signature package to %s: %w", sigDirPath, err)
 	}
 
-	// Write version file so we can skip re-downloads next time
 	versionFileName := filepath.Base(u.cfg.Updater.SignatureVersionURL)
 	versionPath := filepath.Join(sigDirPath, versionFileName)
-	tmpVersionPath := versionPath + ".tmp"
 
-	if err := os.WriteFile(tmpVersionPath, []byte(remoteVer), 0644); err != nil {
+	if err := util.WriteFileAtomic(versionPath, []byte(remoteVer), 0o644); err != nil {
 		return false, fmt.Errorf("failed to write signature version file: %w", err)
-	}
-
-	if err := os.Rename(tmpVersionPath, versionPath); err != nil {
-		os.Remove(tmpVersionPath)
-		return false, fmt.Errorf("failed to rename signature version file: %w", err)
 	}
 
 	log.Info("LMD signatures updated successfully", "version", remoteVer)
@@ -161,10 +153,6 @@ func (u *Updater) updateLMDSignatures(ctx context.Context) (bool, error) {
 func (u *Updater) updateClamAV(ctx context.Context) (bool, error) {
 	clamDBPath := u.cfg.Scanner.ClamAVDBPath
 
-	if clamDBPath == "" {
-		clamDBPath = u.cfg.App.ClamAVDir
-	}
-
 	if err := os.MkdirAll(clamDBPath, 0755); err != nil {
 		return false, fmt.Errorf("failed to create ClamAV database directory %s: %w", clamDBPath, err)
 	}
@@ -172,14 +160,10 @@ func (u *Updater) updateClamAV(ctx context.Context) (bool, error) {
 	mirrorURL := strings.TrimRight(u.cfg.Updater.ClamAVMirrorURL, "/")
 
 	databases := u.cfg.Updater.ClamAVDatabases
-	if len(databases) == 0 {
-		databases = []string{"daily.cvd", "main.cvd", "bytecode.cvd"}
-	}
 
 	var anyUpdated bool
 	var errs []error
 
-	// Retrieve dynamic ClamAV version from GitHub API for User-Agent
 	clamAVVersion := u.getClamAVVersion(ctx)
 
 	for _, dbName := range databases {
@@ -234,8 +218,6 @@ func (u *Updater) downloadClamAVDatabase(ctx context.Context, url, localPath, cl
 
 	req.Header.Set("User-Agent", userAgent)
 
-	// Set If-Modified-Since header based on the local file's modification time
-	// so the server can return 304 Not Modified if the file hasn't changed.
 	if info, statErr := os.Stat(localPath); statErr == nil {
 		req.Header.Set("If-Modified-Since", info.ModTime().UTC().Format(http.TimeFormat))
 	}
@@ -248,16 +230,12 @@ func (u *Updater) downloadClamAVDatabase(ctx context.Context, url, localPath, cl
 
 	switch resp.StatusCode {
 	case http.StatusNotModified:
-		// File hasn't changed on the server
 		return false, nil
 	case http.StatusOK:
-		// New data available, download it
 	default:
 		return false, fmt.Errorf("remote server returned status %d for %s", resp.StatusCode, url)
 	}
 
-	// Download to a temp file first, then atomically rename to avoid
-	// corrupting the database file if the download is interrupted.
 	dir := filepath.Dir(localPath)
 	tmpFile, err := os.CreateTemp(dir, filepath.Base(localPath)+".tmp.*")
 	if err != nil {
@@ -266,7 +244,6 @@ func (u *Updater) downloadClamAVDatabase(ctx context.Context, url, localPath, cl
 
 	tmpPath := tmpFile.Name()
 
-	// Ensure cleanup on error
 	defer func() {
 		tmpFile.Close()
 		os.Remove(tmpPath)
@@ -276,7 +253,6 @@ func (u *Updater) downloadClamAVDatabase(ctx context.Context, url, localPath, cl
 		return false, fmt.Errorf("failed to download %s: %w", url, err)
 	}
 
-	// Sync to disk before rename for durability
 	if err := tmpFile.Sync(); err != nil {
 		return false, fmt.Errorf("failed to sync temp file %s: %w", tmpPath, err)
 	}
@@ -285,10 +261,10 @@ func (u *Updater) downloadClamAVDatabase(ctx context.Context, url, localPath, cl
 		return false, fmt.Errorf("failed to close temp file %s: %w", tmpPath, err)
 	}
 
-	// Validate before replacing: a 200 response with an HTML error page must
-	// not overwrite a working database.
-	if strings.HasSuffix(localPath, ".cvd") || strings.HasSuffix(localPath, ".cld") {
-		if err := u.verifyCVDStructure(tmpPath); err != nil {
+	// A 200 response with an HTML error page, or a cut-off download, must not
+	// replace a working database.
+	if isCVD := strings.HasSuffix(localPath, ".cvd"); isCVD || strings.HasSuffix(localPath, ".cld") {
+		if err := clamav.VerifyCVD(tmpPath, isCVD); err != nil {
 			return false, fmt.Errorf("downloaded %s is not a valid ClamAV database: %w", url, err)
 		}
 	}
@@ -448,30 +424,6 @@ func (u *Updater) fetchSigpackChecksum(ctx context.Context) (url, expected strin
 	}
 
 	return "", "", fmt.Errorf("no checksum source available for %s", base)
-}
-
-// verifyCVDStructure performs a lightweight structural check on a ClamAV CVD
-// file: the 512-byte header must carry the "ClamAV-VDB" magic. The full
-// cryptographic integrity check is done by pkg/clamav when the database is
-// loaded. This catches truncated or corrupt downloads early.
-func (u *Updater) verifyCVDStructure(cvdPath string) error {
-	f, err := os.Open(cvdPath)
-	if err != nil {
-		return fmt.Errorf("cannot open CVD file: %w", err)
-	}
-	defer f.Close()
-
-	header := make([]byte, 512)
-	n, err := io.ReadFull(f, header)
-	if err != nil && err != io.ErrUnexpectedEOF {
-		return fmt.Errorf("cannot read CVD header: %w", err)
-	}
-
-	headerStr := strings.TrimRight(string(header[:n]), "\x00 \n\r\t")
-	if !strings.HasPrefix(headerStr, "ClamAV-VDB") {
-		return fmt.Errorf("CVD header missing ClamAV-VDB magic: %q", headerStr)
-	}
-	return nil
 }
 
 // extractTarGz extracts a .tar.gz archive to a destination directory.

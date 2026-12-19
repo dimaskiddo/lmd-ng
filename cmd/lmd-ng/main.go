@@ -3,9 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
-
 	"runtime"
 
 	"github.com/spf13/cobra"
@@ -16,9 +16,20 @@ import (
 	"github.com/dimaskiddo/lmd-ng/internal/updater"
 )
 
+// checkFailure is the exit code of a --check run that could not run at all, as
+// opposed to 1 (something is worth a look) and 2 (protection is down).
+const checkFailure = 3
+
 var (
 	cfgFile string
 	cfgMgr  *config.Manager
+
+	// failCode is the exit code when a command fails.
+	failCode = 1
+
+	// consoleOut receives the on-screen log. Commands that print JSON on stdout
+	// move it to stderr, so stdout stays machine-readable.
+	consoleOut io.Writer = os.Stdout
 )
 
 // logConfig converts a config.LoggingConfig into the logger package's Config,
@@ -34,6 +45,7 @@ func logConfig(lc config.LoggingConfig) *log.Config {
 		MaxBackups: lc.MaxBackups,
 		MaxAge:     lc.MaxAge,
 		Compress:   lc.Compress,
+		Console:    consoleOut,
 	}
 }
 
@@ -42,6 +54,14 @@ func main() {
 		Use:   "lmd-ng",
 		Short: "Linux Malware Detect Next Generation (LMD-NG)",
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			if f := cmd.Flags().Lookup("check"); f != nil && f.Value.String() == "true" {
+				failCode = checkFailure
+			}
+
+			if f := cmd.Flags().Lookup("json"); f != nil && f.Value.String() == "true" {
+				consoleOut = os.Stderr
+			}
+
 			// Loaded here, not in main: --config is only known after cobra
 			// has parsed the flags.
 			var err error
@@ -54,29 +74,9 @@ func main() {
 
 			cfg := cfgMgr.GetConfig()
 
-			numCPU := runtime.NumCPU()
-			cpuLimit := cfg.Scanner.CPULimit
+			runtime.GOMAXPROCS(cfg.Scanner.CPULimit)
+			log.Debug("CPU limit configured", "cpu_limit", cfg.Scanner.CPULimit, "total_cores", runtime.NumCPU())
 
-			if cpuLimit <= 0 {
-				// Default to half of the total cores if not specified or set to 0
-				cpuLimit = numCPU / 2
-			} else if cpuLimit > numCPU {
-				cpuLimit = numCPU
-			}
-
-			// Ensure at least 1 core is used
-			if cpuLimit < 1 {
-				cpuLimit = 1
-			}
-
-			// Strictly limit the Go runtime to the calculated CPU cores
-			runtime.GOMAXPROCS(cpuLimit)
-
-			// Update the config so other parts of the app can use the actual limit
-			cfg.Scanner.CPULimit = cpuLimit
-			log.Debug("CPU limit configured", "cpu_limit", cpuLimit, "total_cores", numCPU)
-
-			// Auto-create all required directories on every startup
 			if err := config.EnsureDirectories(cfg); err != nil {
 				return fmt.Errorf("failed to create application directories: %w", err)
 			}
@@ -120,13 +120,15 @@ func main() {
 	rootCmd.AddCommand(upgradeCmd())
 	rootCmd.AddCommand(serviceCmd())
 	rootCmd.AddCommand(quarantineCmd())
+	rootCmd.AddCommand(allowCmd())
 	rootCmd.AddCommand(statusCmd())
+	rootCmd.AddCommand(doctorCmd())
 	rootCmd.AddCommand(versionCmd())
 
 	// Use slog.Default() here (not internal/log) because the internal logger
 	// may not be active after rootCmd.Execute returns during shutdown.
 	if err := rootCmd.Execute(); err != nil {
 		slog.Default().Error("CLI execution failed", "error", err)
-		os.Exit(1)
+		os.Exit(failCode)
 	}
 }

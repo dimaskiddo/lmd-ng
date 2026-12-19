@@ -148,15 +148,29 @@ func TestIsOrphanTempPath_HashOutsideTmp(t *testing.T) {
 	}
 }
 
-func TestIsLockFilePath_GnuPG(t *testing.T) {
-	if !IsLockFilePath("/home/user/.gnupg/.#lk0x0000560869dc85e0.Unknown-PC.40995") {
-		t.Error("expected .# GnuPG lock file to be detected")
+func TestIsLockFilePath_EmacsInterlockIsASymlink(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, ".#README.md")
+
+	if err := os.Symlink("user@host.1234:1700000000", link); err != nil {
+		t.Skip("symlinks unsupported:", err)
+	}
+
+	if !IsLockFilePath(link) {
+		t.Error("expected the .# Emacs interlock symlink to be detected")
 	}
 }
 
-func TestIsLockFilePath_EmacsInterlock(t *testing.T) {
-	if !IsLockFilePath("/home/user/project/.#README.md") {
-		t.Error("expected .# Emacs interlock file to be detected")
+func TestIsLockFilePath_RegularFileWithTheNameIsNotExempt(t *testing.T) {
+	shell := filepath.Join(t.TempDir(), ".#shell.php")
+	os.WriteFile(shell, []byte("<?=`$_GET[0]`;"), 0o644)
+
+	if IsLockFilePath(shell) {
+		t.Error("a regular .# file would be served by a web server and must be scanned")
+	}
+
+	if IsLockFilePath(filepath.Join(t.TempDir(), ".#missing")) {
+		t.Error("a missing file is not a lock symlink")
 	}
 }
 

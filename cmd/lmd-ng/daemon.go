@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"syscall"
+	"time"
 
 	kservice "github.com/kardianos/service"
 	"github.com/spf13/cobra"
@@ -100,6 +101,13 @@ func runDBS(ctx context.Context, cfg *config.Config) error {
 func runRTP(ctx context.Context, cfg *config.Config) error {
 	n := notifier.FromConfig(&cfg.Notification)
 
+	defer func() {
+		flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+
+		notifier.Flush(flushCtx, n)
+	}()
+
 	rtpSvc, err := rtp.NewRTP(cfg, n)
 	if err != nil {
 		return fmt.Errorf("failed to create RTP: %w", err)
@@ -109,6 +117,7 @@ func runRTP(ctx context.Context, cfg *config.Config) error {
 	if err != nil {
 		return fmt.Errorf("failed to create DBS client for scan scheduler: %w", err)
 	}
+	defer dbsClient.Close()
 
 	scanSched, err := scheduler.NewScanScheduler(cfg, dbsClient, quarantine.NewQuarantineManager(&cfg.Quarantine), n)
 	if err != nil {

@@ -14,7 +14,7 @@ graph LR
         Scan["scan.go"]
         Update["update.go"]
         Upgrade["upgrade.go"]
-        Status["status.go"]
+        Status["status.go, doctor.go, allow.go"]
         Version["version.go"]
         Service["service.go"]
         Quarantine["quarantine.go"]
@@ -34,6 +34,10 @@ graph LR
         Protocol["protocol/"]
         Notifier["notifier/"]
         ServiceMgr["service/"]
+        Allowlist["allowlist/"]
+        StatusPkg["status/"]
+        Throttle["throttle/"]
+        Trust["trust/"]
         Util["util/"]
     end
 
@@ -74,8 +78,12 @@ graph LR
     Upgrade --> ServiceMgr
     Config --> Upgrade
     UpgradeSvc --> Config
-    Status --> DBS
-    Status --> Config
+    Status --> StatusPkg
+    StatusPkg --> DBS
+    StatusPkg --> RTP
+    Scanner --> Allowlist
+    Scanner --> Trust
+    Monitor --> Throttle
 ```
 
 ---
@@ -93,10 +101,10 @@ sequenceDiagram
 
     RTP->>FS: monitor.Start(ctx)
     FS->>RTP: FileModified event
-    RTP->>RTP: debounce (500ms)
+    RTP->>RTP: coalesce until the file settles (settle_time)
     RTP->>RTP: walker.ApplyFilters
-    RTP->>DBS: ScanFile (stream chunks)
-    DBS->>DBS: ScanDataWithEngines
+    RTP->>DBS: ScanFile (path scan on a unix socket, else stream chunks)
+    DBS->>DBS: Pipeline.Scan
     DBS->>RTP: ScanResult (matched=true)
     RTP->>Q: quarantine.Quarantine
     RTP->>RTP: notifier.SendDetection
@@ -107,7 +115,7 @@ sequenceDiagram
 | **DBS** | `internal/dbs/` | Signature server — holds engines, accepts scan requests, returns results |
 | **RTP** | `internal/rtp/` | FS monitor — watches paths, streams changes to DBS, handles quarantine locally |
 | **Scanner** | `internal/scanner/` | Engine interface + LMD/ClamAV scanners + walker + coordinator |
-| **Monitor** | `internal/monitor/` | Platform-specific FS events (FSEvents macOS, fsnotify Linux/Windows) |
+| **Monitor** | `internal/monitor/` | Platform-specific FS events (inotify Linux, FSEvents macOS, fsnotify Windows), event coalescer, load throttle, burst (ransomware-like activity) alert |
 | **Protocol** | `internal/protocol/` | Binary wire format over TLS (unix socket or TCP) |
 | **Quarantine** | `internal/quarantine/` | AES-256-GCM encrypt, POSIX metadata capture, short-ID lookup |
 | **Updater** | `internal/updater/` | Download LMD/ClamAV signatures, version check, atomic install |
@@ -137,6 +145,8 @@ Binary wire format: `[1-byte type][4-byte length BE][payload]`
 | 0x09 | `MsgReloadAck` | server→client | Empty |
 | 0x0A | `MsgStatusRequest` | client→server | Empty |
 | 0x0B | `MsgStatusResponse` | server→client | JSON-encoded `StatusData` |
+| 0x0C | `MsgScanPathRequest` | client→server | Absolute path; the server opens the file itself. Unix socket only, answered with `MsgScanResult` or a `MsgError` that makes the client stream instead |
+| 0x0D | `MsgReloadAllowlist` | client→server | Empty; re-reads `allowlist.json`, answered with `MsgReloadAck` |
 
 **Limits:** `MaxChunkSize` = 32KB, `MaxPayloadSize` = 1MB. TLS mandatory (`tls.VersionTLS13`, mutual auth). Auto-generated certs use ECDSA P-256.
 
@@ -166,9 +176,28 @@ type HeuristicScanner interface {
 }
 ```
 
+### Pipeline (`pipeline.go`)
+
+Policy around the engines, built once from config and shared by DBS and the local scanner:
+
+1. **Allowlist:** a file whose SHA-256 and size are allowed returns clean (this also applies to files inside archives). Allowed signature names are never reported.
+2. **Hash pass:** every engine's `Scan()`. Digests are computed once for all engines and only for the algorithms some loaded store can match.
+3. **Archive pass** (`archive/`): if the file is an archive (recognised by magic bytes), each file inside is scanned with the same hash and heuristic passes. A hash match returns at once; a pattern match is kept while the walk continues, and returned only if nothing stronger turns up. The result names the archive; the inner path travels in `DetectionID` as `archive:<path> :: <id>`. An archive up to 1 MiB also gets the pattern pass on its own bytes (a script with a small archive glued on must not hide); bigger archives are only opened, since their packed bytes would cost CPU for nothing. An allowlisted file skips every pass.
+4. **Heuristic pass:** `ScanHeuristics()`, skipped for paths in `heuristic_exclude_paths` (Wine/Proton/Steam prefixes anchored to home directories, so an upload folder named `.wine` cannot hide a web shell), ignoring `ignore_signatures` (`PUA.*` by default), and dropping a match on a file that still equals its dpkg/pacman package record.
+
+Tiers: `MD5`, `SHA256`, `*-MD5/SHA1/SHA256`, `*-MDB` are **hash** tier (exact); `HEX` and `*-NDB` are **heuristic** tier. `scanner.Respond` quarantines on hash tier, and on heuristic tier only when `heuristic_action: quarantine`.
+
+### Archives (`archive/`)
+
+zip, tar, gzip, bzip2 (stdlib), xz (`ulikunitz/xz`), 7z (`bodgit/sevenzip`), rar (`nwaples/rardecode`), all pure Go. Entry names are only reported, never used as paths on disk. Encrypted entries (zip flag/AES, 7z, rar, including encrypted headers) are skipped and counted. Limits (`scanner.archive.*`): depth, entries, per-file and total size, unpacked-to-packed ratio, time. Reaching one stops that archive and counts it as partly scanned; it is not a detection. Entries up to `server.stream_buffer_limit` stay in memory, larger ones spill to `<base_path>/tmp`. `SizeGate` lets archives exceed `max_filesize` up to `archive.max_archive_size`.
+
+### Scan result cache (`cache.go`)
+
+DBS remembers files that scanned clean, keyed by device, inode, size, mtime and ctime (ctime cannot be set back), and tied to a generation that changes on every signature or allowlist reload. Detections are never cached.
+
 ### LMDSignatureScanner
 
-Dispatched in two passes by `ScanDataWithEngines`:
+Dispatched in two passes by `Pipeline.Scan`:
 
 **Pass 1 — `Scan()` (deterministic, hash-only):**
 MD5 → SHA256 → RFXN HDB (MD5/SHA1/SHA256 file-hash lookup) → RFXN MDB (PE section hash). Short-circuits on first match. SHA1 computed alongside MD5+SHA256 in single `io.MultiWriter` pass.
@@ -195,7 +224,7 @@ HEX → RFXN NDB. Only runs if no hash match was found in Pass 1. Short-circuits
 
 ### ClamAVSignatureEngine
 
-Dispatched in two passes by `ScanDataWithEngines`:
+Dispatched in two passes by `Pipeline.Scan`:
 
 **Pass 1 — `Scan()` (deterministic, hash-only):**
 Single-pass hash computation (MD5+SHA1+SHA256 via `io.MultiWriter`) → HDB lookup → PE section detection (MDB lookup for PE files only). Short-circuits on first match.
@@ -215,9 +244,9 @@ Filter pipeline applied per file:
 
 1. Resolve symlinks via recursive Lstat/Readlink chain (depth-gated by `max_symlink_depth`)
 2. Skip non-regular files
-3. Min/max file size check
+3. Min/max file size check (max is the larger of `max_filesize` and `archive.max_archive_size`; the exact test happens once the file is open)
 4. Owner filters (Unix: UID/GID via `syscall.Stat_t`; Windows: no-op)
-5. Scan-ignore file patterns: glob match against `filepath.Base(path)` using `scan_ignore_file_patterns` config. Extension shorthand (`.log` → `*.log`) auto-normalized. Default list covers archives, VM/disk images, logs, cache/temp, editor/system artifacts, LMD-NG internal artifacts, and office temp lock files.
+5. Scan-ignore file patterns: glob match against `filepath.Base(path)` using `scan_ignore_file_patterns` config. Extension shorthand (`.log` → `*.log`) auto-normalized. Default list covers unopenable archives (arj, cab, iso), VM/disk images, logs, cache/temp, editor/system artifacts, LMD-NG internal artifacts, and office temp lock files. While archive scanning is on, zip/tar/gz/bz2/xz/7z/rar patterns are ignored here, because archives are recognised by content.
 6. Skip orphan inodes and system temp artifacts (Nlink==0 or `#*` in `/tmp`, `/var/tmp`)
 7. Skip editor/tool lock files — `.#*` Emacs autosave and GnuPG agent lock files (silent)
 8. Exclude regex check (if set)
@@ -285,9 +314,9 @@ Minimum 4 characters. Scans `*.quarantined` files, extracts hex ID after last `.
 | `app` | Base paths: signatures, clamav, quarantine, logs |
 | `logging` | Level, output mode, file path, lumberjack rotation |
 | `server` | Network (unix/tcp), socket path/address, backlog, connection pool, stream buffer limit, TLS |
-| `quarantine` | Enabled, path, encryption toggle + key, `max_file_size` (default `20M`) |
-| `monitor` | Watch paths, exclude dirs (auto-appended: sigs, clamav, quarantine, logs) |
-| `scanner` | Signature path, ClamAV toggle + DB path + hex depth, file size/depth filters, max symlink depth, hex depth, CPU/concurrency limits, owner/regex filters, hash allowlist, scan-ignore patterns, enabled heuristics |
+| `quarantine` | Enabled, path, encryption toggle + key, `max_file_size` (default `100M`, keep it at or above `scanner.archive.max_archive_size`) |
+| `monitor` | Watch paths, exclude dirs (auto-appended: sigs, clamav, quarantine, logs), `settle_time`, `max_wait`, `max_pending`, `workers`, `burst_detection` |
+| `scanner` | Signature path, ClamAV toggle + DB path + hex depth, file size/depth filters, max symlink depth, hex depth, CPU/concurrency limits (0 = automatic), `max_load`, `cache_size`, owner/regex filters, hash allowlist, scan-ignore patterns, enabled heuristics, `heuristic_action`, `heuristic_exclude_paths`, `ignore_signatures`, `trust_system_packages`, `archive` |
 | `scheduler` | Update interval (cron), scan interval (cron) |
 | `updater` | Auto-update, LMD URLs + checksum, ClamAV mirror/databases, binary auto-upgrade, release API |
 | `notification` | Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook) |
@@ -310,13 +339,13 @@ On `SIGHUP` the daemon re-reads the YAML through the same `load()` used at start
 
 ## 6. Notification (`internal/notifier/`)
 
-Triggered on **every detection**: from the real-time monitor, scheduled scans and on-demand scans. The message states whether the file was quarantined or only detected (quarantine disabled or failed).
+Triggered on **every detection**: from the real-time monitor, scheduled scans and on-demand scans. Wording follows how far the match can be trusted and never shouts: *threat removed* (quarantined), *threat found* (hash match left in place) and *review suggested* (pattern match only: "may be a false alarm, nothing was changed", with the `lmd-ng allow` command). Every message ends with a next step. `Limiter` sends a finding that stays on disk once per 24 hours and folds more than 5 messages a minute into one summary. The same channels carry the "unusual document changes" notice from the burst check and `doctor --test-notify` messages.
 
 | Provider | Implementation |
 |---|---|
-| **Email** | HTML email via SMTP. Subject: `[LMD-NG Alert] Malware Quarantined on <hostname>`. Two modes: direct TLS (port 465) or STARTTLS + `PlainAuth`. |
+| **Email** | HTML email via SMTP. Subject: the notice title and host, for example `LMD-NG: threat removed (<hostname>)`. Two modes: direct TLS (port 465) or STARTTLS + `PlainAuth`. |
 | **Telegram** | POST to `api.telegram.org/bot<token>/sendMessage`. HTML-formatted message with host, time, file path, signature name. |
-| **Discord** | POST to webhook URL. Rich embed with red alert color, structured fields (host, time, file path, signature), footer, timestamp. |
+| **Discord** | POST to webhook URL. Rich embed whose colour follows the tone (green, amber, red), structured fields, next step, footer, timestamp. |
 | **Slack** | POST to incoming webhook URL. Block Kit layout with header, dividers, 2-column section fields, context footer. |
 
 `MultiNotifier` broadcasts to every enabled provider and aggregates their errors; each provider has its own timeout, so an unreachable one never blocks the others or daemon shutdown. Untrusted values (file paths, signature names) are escaped for each platform (HTML for Telegram, `& < >` for Slack, markdown for Discord), truncated to platform limits, and any URL is stripped from error text because webhook URLs and bot tokens are secrets.
@@ -418,7 +447,7 @@ flowchart LR
 
 | Concern | Solution |
 |---|---|
-| FS monitoring | FSEvents (macOS CGO), fsnotify (Linux/Windows) |
+| FS monitoring | inotify (Linux, fsnotify fallback), FSEvents (macOS CGO), fsnotify (Windows) |
 | File ownership | `syscall.Stat_t` (Unix), no-op (Windows) |
 | File paths | `filepath.Join()` everywhere — no hardcoded separators |
 | Socket default | Unix socket (non-Windows), TCP (Windows) |
@@ -440,4 +469,6 @@ flowchart LR
 9. **Stdlib first** — minimal third-party deps. Zig CC for CGO cross-compilation, not raw gcc/clang
 10. **Dual output logging** — `slog` structured logging with lumberjack rotation, simultaneous stdout + file via `io.MultiWriter`. Per-component log files via `InitLoggerWithPath`; all loggers share the config `logging` rotation settings
 11. **Config paths relative to binary** — all paths resolved from binary's real directory, not CWD. Avoids ambiguity in daemon/service mode
-12. **Platform-aware self-upgrade** — Linux/macOS: atomic inode rename. Windows: batch trampoline (copies new binary, exits old process, batch swaps + restarts services). Service-aware: only restarts installed services.
+12. **Alert, do not act, on guesses** — only exact hash matches quarantine automatically; pattern matches are reported. Trusted zones are anchored to home directories so a look-alike folder in a web root cannot switch pattern detection off.
+13. **Settle, then scan** — a coalescer waits until a file stops changing (bounded by `max_wait`) and rescans once if it changes during a scan, so the final content is always checked and large uploads cost one scan.
+14. **Platform-aware self-upgrade** — Linux/macOS: atomic inode rename. Windows: batch trampoline (copies new binary, exits old process, batch swaps + restarts services). Service-aware: only restarts installed services.

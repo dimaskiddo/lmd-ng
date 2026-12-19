@@ -97,3 +97,8 @@ func (s *MDBStore) LoadMDB(r io.Reader, sourceName string) error {
 
 	return nil
 }
+
+// removeNames deletes every signature whose name is in names and returns how many.
+func (s *MDBStore) removeNames(names map[string]struct{}) int {
+	return deleteByName([]map[string]MDBEntry{s.MD5Hashes, s.SHA1Hashes, s.SHA256Hashes}, func(e MDBEntry) string { return e.Name }, names)
+}

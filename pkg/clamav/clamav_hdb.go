@@ -98,3 +98,8 @@ func (s *HDBStore) LookupSHA1(hash string, fileSize int64) (HashEntry, bool) {
 func (s *HDBStore) LookupSHA256(hash string, fileSize int64) (HashEntry, bool) {
 	return s.lookupEntry(s.SHA256Hashes, hash, fileSize)
 }
+
+// removeNames deletes every signature whose name is in names and returns how many.
+func (s *HDBStore) removeNames(names map[string]struct{}) int {
+	return deleteByName([]map[string]HashEntry{s.MD5Hashes, s.SHA1Hashes, s.SHA256Hashes}, func(e HashEntry) string { return e.Name }, names)
+}

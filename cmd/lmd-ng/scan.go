@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"os"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -79,6 +80,8 @@ func runDBSScan(ctx context.Context, dbsClient *dbs.Client, scanPath string) {
 			scanner.Respond(ctx, cfg, qMgr, n, path, results)
 		})
 
+	flushAlerts(ctx, n)
+
 	if walkErr != nil {
 		log.Error("On-Demand scan walk failed", "error", walkErr)
 		os.Exit(1)
@@ -116,6 +119,8 @@ func runLocalScan(ctx context.Context, scanPath string) {
 	results, err := coordinator.StartScan(ctx, scanPath, func(ctx context.Context, path string, results []*scanner.ScanResult) {
 		scanner.Respond(ctx, cfg, qMgr, n, path, results)
 	})
+	flushAlerts(ctx, n)
+
 	if err != nil {
 		log.Error("On-Demand scan failed", "error", err)
 		os.Exit(1)
@@ -126,4 +131,13 @@ func runLocalScan(ctx context.Context, scanPath string) {
 	} else {
 		log.Info("On-Demand scan completed, no threats detected.")
 	}
+}
+
+// flushAlerts sends the summary of alerts held back by the rate limit: the
+// process ends right after, so it would never go out otherwise.
+func flushAlerts(ctx context.Context, n notifier.Notifier) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+
+	notifier.Flush(ctx, n)
 }

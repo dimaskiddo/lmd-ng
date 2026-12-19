@@ -8,6 +8,7 @@ import (
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
+	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
 
 // SlackNotifier handles sending notifications to a Slack channel via incoming webhook.
@@ -22,54 +23,64 @@ func NewSlackNotifier(cfg *config.SlackNotificationConfig) *SlackNotifier {
 	}
 }
 
+func slackReady(c *config.SlackNotificationConfig) bool {
+	return c.Enabled && c.WebhookURL != ""
+}
+
+// maxSlackText stays under Slack's 2000-character limit for a section field.
+const maxSlackText = 1800
+
+// slackText escapes s, then shortens it. Escaping can multiply a character by
+// five, so cutting first would still overshoot; a cut never leaves half an entity.
+func slackText(s string) string {
+	s = util.CutRunes(slackEscape.Replace(s), maxSlackText)
+
+	if i := strings.LastIndexByte(s, '&'); i >= 0 && !strings.Contains(s[i:], ";") {
+		s = s[:i]
+	}
+
+	return s
+}
+
 // slackEscape applies Slack's required control-character escaping. Without it
 // a file named "<!channel>.php" would ping the whole channel.
 var slackEscape = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 
 // SendDetection sends a Block Kit formatted message to a Slack channel.
 func (n *SlackNotifier) SendDetection(ctx context.Context, d Detection) error {
-	if !n.cfg.Enabled || n.cfg.WebhookURL == "" {
+	if !slackReady(n.cfg) {
 		return nil
 	}
 
 	host := slackEscape.Replace(hostname())
-	// Slack rejects section fields over 2000 characters.
-	path := slackEscape.Replace(truncate(d.FilePath, 1500))
-	signature := slackEscape.Replace(truncate(d.Signature, 500))
 
-	field := func(label, value string) map[string]any {
-		return map[string]any{"type": "mrkdwn", "text": fmt.Sprintf("*%s:*\n%s", label, value)}
+	fields := []any{map[string]any{"type": "mrkdwn", "text": fmt.Sprintf("*Time:*\n%s", timestamp())}}
+	for _, f := range d.Fields() {
+		fields = append(fields, map[string]any{
+			"type": "mrkdwn",
+			"text": fmt.Sprintf("*%s:*\n%s", f.Label, slackText(f.Value)),
+		})
 	}
 
+	title := slackEscape.Replace(d.Title())
+
 	payload := map[string]any{
-		"text": fmt.Sprintf("LMD-NG Malware Alert — %s in %s", signature, path),
+		"text": fmt.Sprintf("%s: %s", title, slackText(label(d.FilePath))),
 		"blocks": []any{
 			map[string]any{
 				"type": "header",
-				"text": map[string]any{"type": "plain_text", "text": "🚨 LMD-NG Malware Alert"},
+				"text": map[string]any{"type": "plain_text", "text": d.Title()},
 			},
 			map[string]any{
 				"type": "section",
-				"text": map[string]any{
-					"type": "mrkdwn",
-					"text": fmt.Sprintf("Malware has been %s on *%s*.", d.outcome(), host),
-				},
+				"text": map[string]any{"type": "mrkdwn", "text": slackEscape.Replace(d.Summary(host))},
 			},
 			map[string]any{"type": "divider"},
-			map[string]any{
-				"type": "section",
-				"fields": []any{
-					field("Host", host),
-					field("Time", timestamp()),
-					field("File Path", path),
-					field("Signature", signature),
-				},
-			},
-			map[string]any{"type": "divider"},
+			map[string]any{"type": "section", "fields": fields},
 			map[string]any{
 				"type": "context",
 				"elements": []any{
-					map[string]any{"type": "plain_text", "text": "Linux Malware Detect - Next Generation"},
+					map[string]any{"type": "plain_text", "text": d.Advice()},
 				},
 			},
 		},

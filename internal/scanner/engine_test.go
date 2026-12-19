@@ -6,8 +6,11 @@ import (
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
@@ -27,6 +30,7 @@ func newEngineFixture(t *testing.T, files map[string]string) *engineFixture {
 	cfg := &config.Config{}
 	cfg.App.SignaturesDir = dir
 	cfg.App.ClamAVDir = filepath.Join(dir, "clamav")
+	cfg.Scanner.ClamAVDBPath = cfg.App.ClamAVDir
 	cfg.Scanner.HashAllowlistPaths = []string{"/usr/bin"}
 
 	content := []byte("this is the sample malware body")
@@ -144,7 +148,7 @@ func TestHeuristicsRunOnlyWhenEnabled(t *testing.T) {
 	}
 }
 
-func TestScanDataWithEnginesRunsHashBeforeHeuristics(t *testing.T) {
+func TestBarePipelineRunsHashBeforeHeuristics(t *testing.T) {
 	f := newEngineFixture(t, map[string]string{
 		"dat/md5v2.dat": "{MD5}:31:Hash.First\n",
 		"dat/hex.dat":   "7468697320697320746865:Hex.Second\n",
@@ -156,7 +160,7 @@ func TestScanDataWithEnginesRunsHashBeforeHeuristics(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := ScanDataWithEngines(context.Background(), []SignatureEngine{e}, bytes.NewReader(f.content), "/x")
+	res, err := (*Pipeline)(nil).Scan(context.Background(), []SignatureEngine{e}, bytes.NewReader(f.content), "/x")
 	if err != nil || len(res) != 1 || res[0].SignatureName != "Hash.First" {
 		t.Fatalf("hash pass must win over heuristics: %+v err=%v", res, err)
 	}
@@ -174,7 +178,7 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func TestScanDataWithEnginesHashesOncePerFile(t *testing.T) {
+func TestBarePipelineHashesOncePerFile(t *testing.T) {
 	f := newEngineFixture(t, map[string]string{"dat/md5v2.dat": "{MD5}:31:Hash.First\n"})
 
 	e, err := NewLMDSignatureScanner(f.cfg)
@@ -185,12 +189,127 @@ func TestScanDataWithEnginesHashesOncePerFile(t *testing.T) {
 	clean := bytes.Repeat([]byte("clean"), 20000)
 	r := &countingReader{Reader: bytes.NewReader(clean)}
 
-	res, err := ScanDataWithEngines(context.Background(), []SignatureEngine{e, e, e}, r, "/x")
+	res, err := (*Pipeline)(nil).Scan(context.Background(), []SignatureEngine{e, e, e}, r, "/x")
 	if err != nil || len(res) != 0 {
 		t.Fatalf("clean file: %+v err=%v", res, err)
 	}
 
 	if r.read >= 2*len(clean) {
 		t.Errorf("read %d bytes for %d-byte file across 3 engines; digests were not shared", r.read, len(clean))
+	}
+}
+
+func TestComputeDigestsHashesOnlyWhatWasAskedFor(t *testing.T) {
+	content := bytes.Repeat([]byte("x"), 5000)
+
+	r := &countingReader{Reader: bytes.NewReader(content)}
+	d, err := computeDigests(context.Background(), r, hashMD5)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := md5.Sum(content)
+	if d.md5 != hex.EncodeToString(want[:]) || d.sha1 != "" || d.sha256 != "" || d.size != int64(len(content)) {
+		t.Fatalf("md5-only digests wrong: %+v", d)
+	}
+
+	r = &countingReader{Reader: bytes.NewReader(content)}
+	d, err = computeDigests(context.Background(), r, 0)
+	if err != nil || d.size != int64(len(content)) || r.read != 0 {
+		t.Fatalf("nothing wanted: digests=%+v read=%d err=%v; the file must not be read", d, r.read, err)
+	}
+}
+
+func TestEngineWantsFollowLoadedSignatures(t *testing.T) {
+	f := newEngineFixture(t, map[string]string{"dat/md5v2.dat": "{MD5}:31:Only.Md5\n"})
+
+	e, err := NewLMDSignatureScanner(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := e.wants(); got != hashMD5 {
+		t.Fatalf("wants = %b, want only MD5 (%b)", got, hashMD5)
+	}
+
+	empty, err := NewLMDSignatureScanner(newEngineFixture(t, nil).cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := empty.wants(); got != 0 {
+		t.Fatalf("an engine without hash signatures wants %b, want 0", got)
+	}
+}
+
+func clamavEngine(t *testing.T, files map[string]string, heuristics ...string) *ClamAVSignatureEngine {
+	t.Helper()
+
+	dir := t.TempDir()
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := &config.Config{}
+	cfg.Scanner.ClamAVDBPath = dir
+	cfg.Scanner.EnabledHeuristics = heuristics
+
+	e, err := NewClamAVSignatureEngine(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return e
+}
+
+func TestClamAVFalsePositiveListClearsHashAndPatternDetections(t *testing.T) {
+	body := "this file is on ClamAV's false-positive list: MZ-like pattern 1122334455667788"
+	sum := md5.Sum([]byte(body))
+	hash := hex.EncodeToString(sum[:])
+	size := len(body)
+
+	files := map[string]string{
+		"x.hdb": fmt.Sprintf("%s:%d:Win.Trojan.Noisy\n", hash, size),
+		"x.ndb": "Win.Trojan.NoisyBody:0:*:" + hex.EncodeToString([]byte("false-positive list")) + "\n",
+	}
+
+	for _, withFP := range []bool{false, true} {
+		f := map[string]string{}
+		maps.Copy(f, files)
+
+		if withFP {
+			f["x.fp"] = fmt.Sprintf("%s:%d:Win.Trojan.Noisy\n", hash, size)
+		}
+
+		e := clamavEngine(t, f, "ndb")
+
+		hashRes, err := e.Scan(context.Background(), strings.NewReader(body), "/x")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		patternRes, err := e.ScanHeuristics(context.Background(), strings.NewReader(body), "/x")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		wantHits := 1
+		if withFP {
+			wantHits = 0
+		}
+
+		if len(hashRes) != wantHits || len(patternRes) != wantHits {
+			t.Errorf("fp=%v: hash hits %d, pattern hits %d, want %d each", withFP, len(hashRes), len(patternRes), wantHits)
+		}
+	}
+}
+
+func TestClamAVEngineSkipsBodySignaturesWhenTheHeuristicIsOff(t *testing.T) {
+	e := clamavEngine(t, map[string]string{"x.ndb": "Win.Body:0:*:1122334455667788\n"})
+
+	if e.db.NDB.TotalCount() != 0 {
+		t.Error("NDB signatures were loaded although the ndb heuristic is off")
 	}
 }

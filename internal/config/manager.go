@@ -120,11 +120,37 @@ func (m *Manager) load() (*Config, error) {
 		cfg.App.BasePath = filepath.Join(binDir, cfg.App.BasePath)
 	}
 
+	if cfg.Scanner.ClamAVDBPath == "" {
+		cfg.Scanner.ClamAVDBPath = cfg.App.ClamAVDir
+	}
+
+	if len(cfg.Updater.ClamAVDatabases) == 0 {
+		cfg.Updater.ClamAVDatabases = slices.Clone(defaultClamAVDatabases)
+	}
+
 	cfg.ResolvePaths()
 
 	if err := cfg.Scanner.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid scanner config: %w", err)
 	}
+
+	if _, err := cfg.Server.StreamBufferBytes(); err != nil {
+		return nil, fmt.Errorf("invalid server config: %w", err)
+	}
+
+	if err := cfg.Quarantine.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid quarantine config: %w", err)
+	}
+
+	if err := cfg.Scheduler.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid scheduler config: %w", err)
+	}
+
+	if err := cfg.Monitor.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid monitor config: %w", err)
+	}
+
+	cfg.Scanner.ResolveAuto()
 
 	cfg.excludeAppDirs()
 

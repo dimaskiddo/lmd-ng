@@ -3,8 +3,15 @@ package config
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"time"
+
+	"github.com/robfig/cron/v3"
+
+	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
 
 type Config struct {
@@ -47,6 +54,7 @@ type ServerConfig struct {
 	SocketBacklog       int       `yaml:"socket_backlog" mapstructure:"socket_backlog"`               // Listen backlog for DBS server
 	ConnectionPoolLimit int       `yaml:"connection_pool_limit" mapstructure:"connection_pool_limit"` // Max reusable connections for client
 	StreamBufferLimit   string    `yaml:"stream_buffer_limit" mapstructure:"stream_buffer_limit"`     // Limit for RAM buffering before falling back to disk temp files (e.g., "10M")
+	AllowPathScan       bool      `yaml:"allow_path_scan" mapstructure:"allow_path_scan"`             // Let local clients ask the server to open files itself (unix socket only)
 	TLS                 TLSConfig `yaml:"tls" mapstructure:"tls"`
 }
 
@@ -69,6 +77,23 @@ func (s ServerConfig) Endpoint() (network, address string) {
 	}
 
 	return network, s.SocketPath
+}
+
+// defaultStreamBufferLimit is used when stream_buffer_limit is empty.
+const defaultStreamBufferLimit = 10 << 20
+
+// StreamBufferBytes returns stream_buffer_limit in bytes.
+func (s ServerConfig) StreamBufferBytes() (int64, error) {
+	if s.StreamBufferLimit == "" {
+		return defaultStreamBufferLimit, nil
+	}
+
+	v, err := util.ParseSizeString(s.StreamBufferLimit)
+	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("invalid server.stream_buffer_limit %q", s.StreamBufferLimit)
+	}
+
+	return v, nil
 }
 
 // TLSConfig holds mutual TLS settings. TLS is always enabled.
@@ -98,26 +123,167 @@ type QuarantineConfig struct {
 type MonitorConfig struct {
 	Paths       []string `yaml:"paths" mapstructure:"paths"`
 	ExcludeDirs []string `yaml:"exclude_dirs" mapstructure:"exclude_dirs"`
+	// SettleTime is how long a file must stay quiet before it is scanned, so a
+	// file still being written is scanned once, when it is complete.
+	SettleTime string `yaml:"settle_time" mapstructure:"settle_time"`
+	// MaxWait bounds the settle delay for a file that never stops changing.
+	MaxWait string `yaml:"max_wait" mapstructure:"max_wait"`
+	// MaxPending caps the files waiting to be scanned; 0 is invalid.
+	MaxPending int `yaml:"max_pending" mapstructure:"max_pending"`
+	// Workers is the number of concurrent real-time scans; 0 follows scanner.concurrency_limit.
+	Workers int `yaml:"workers" mapstructure:"workers"`
+	// BurstDetection watches for many documents changing in an unusual way at once.
+	BurstDetection BurstConfig `yaml:"burst_detection" mapstructure:"burst_detection"`
+}
+
+// BurstConfig controls the check for many documents changing in an unusual way
+// at once (what ransomware does). It only watches and reports: it never scans,
+// blocks or touches files.
+type BurstConfig struct {
+	Mode         string   `yaml:"mode" mapstructure:"mode"`                   // off, log or notify
+	Threshold    int      `yaml:"threshold" mapstructure:"threshold"`         // suspicious file changes needed
+	Window       string   `yaml:"window" mapstructure:"window"`               // ...within this time
+	MinDirs      int      `yaml:"min_dirs" mapstructure:"min_dirs"`           // ...spread over this many folders
+	ExcludePaths []string `yaml:"exclude_paths" mapstructure:"exclude_paths"` // places where bulk changes are normal
+}
+
+// Validate checks the burst settings.
+func (b *BurstConfig) Validate() error {
+	if b.Mode != "off" && b.Mode != "log" && b.Mode != "notify" {
+		return fmt.Errorf("burst_detection.mode must be off, log or notify, got %q", b.Mode)
+	}
+
+	if w, err := time.ParseDuration(b.Window); err != nil || w <= 0 {
+		return fmt.Errorf("burst_detection.window must be a positive duration such as \"60s\", got %q", b.Window)
+	}
+
+	if b.Threshold < 1 || b.MinDirs < 1 {
+		return fmt.Errorf("burst_detection.threshold and min_dirs must be >= 1")
+	}
+
+	if _, err := util.NewPathMatcher(b.ExcludePaths); err != nil {
+		return fmt.Errorf("burst_detection.exclude_paths: %w", err)
+	}
+
+	return nil
+}
+
+// Validate checks the monitor timing and sizing values.
+func (mc *MonitorConfig) Validate() error {
+	settle, err := time.ParseDuration(mc.SettleTime)
+	if err != nil || settle <= 0 {
+		return fmt.Errorf("settle_time must be a positive duration such as \"1s\", got %q", mc.SettleTime)
+	}
+
+	maxWait, err := time.ParseDuration(mc.MaxWait)
+	if err != nil || maxWait < settle {
+		return fmt.Errorf("max_wait must be a duration of at least settle_time (%s), got %q", mc.SettleTime, mc.MaxWait)
+	}
+
+	if mc.MaxPending < 1 {
+		return fmt.Errorf("max_pending must be >= 1, got %d", mc.MaxPending)
+	}
+
+	if mc.Workers < 0 {
+		return fmt.Errorf("workers must be >= 0, got %d", mc.Workers)
+	}
+
+	return mc.BurstDetection.Validate()
+}
+
+// ArchiveConfig controls scanning inside zip, tar, gzip, bzip2, xz, 7z and rar
+// archives. A detection inside marks the whole archive. Password-protected
+// archives and entries are skipped. The limits stop archive bombs.
+type ArchiveConfig struct {
+	Enabled        bool   `yaml:"enabled" mapstructure:"enabled"`
+	MaxDepth       int    `yaml:"max_depth" mapstructure:"max_depth"`               // nested archives followed
+	MaxEntries     int    `yaml:"max_entries" mapstructure:"max_entries"`           // files inspected per archive
+	MaxEntrySize   string `yaml:"max_entry_size" mapstructure:"max_entry_size"`     // largest file inside
+	MaxTotalSize   string `yaml:"max_total_size" mapstructure:"max_total_size"`     // all files inside together
+	MaxRatio       int    `yaml:"max_ratio" mapstructure:"max_ratio"`               // unpacked bytes per archive byte
+	Timeout        string `yaml:"timeout" mapstructure:"timeout"`                   // per archive
+	MaxArchiveSize string `yaml:"max_archive_size" mapstructure:"max_archive_size"` // largest archive file; may exceed max_filesize
+}
+
+// ParsedArchive is ArchiveConfig with sizes and durations resolved.
+type ParsedArchive struct {
+	MaxEntrySize, MaxTotalSize, MaxArchiveSize int64
+	Timeout                                    time.Duration
+}
+
+// Parsed resolves the size and duration strings.
+func (a *ArchiveConfig) Parsed() (ParsedArchive, error) {
+	var p ParsedArchive
+
+	for _, f := range []struct {
+		name string
+		src  string
+		dst  *int64
+	}{
+		{"max_entry_size", a.MaxEntrySize, &p.MaxEntrySize},
+		{"max_total_size", a.MaxTotalSize, &p.MaxTotalSize},
+		{"max_archive_size", a.MaxArchiveSize, &p.MaxArchiveSize},
+	} {
+		v, err := util.ParseSizeString(f.src)
+		if err != nil || v < 1 {
+			return p, fmt.Errorf("archive.%s must be a size such as \"50M\", got %q", f.name, f.src)
+		}
+
+		*f.dst = v
+	}
+
+	timeout, err := time.ParseDuration(a.Timeout)
+	if err != nil || timeout <= 0 {
+		return p, fmt.Errorf("archive.timeout must be a positive duration such as \"60s\", got %q", a.Timeout)
+	}
+
+	p.Timeout = timeout
+
+	if a.MaxDepth < 0 || a.MaxEntries < 1 || a.MaxRatio < 1 {
+		return p, fmt.Errorf("archive.max_depth must be >= 0, max_entries and max_ratio >= 1")
+	}
+
+	return p, nil
 }
 
 // ScannerConfig holds malware scanning settings.
 type ScannerConfig struct {
-	SignaturePath    string   `yaml:"signature_path" mapstructure:"signature_path"`
-	ClamAVEnabled    bool     `yaml:"clamav_enabled" mapstructure:"clamav_enabled"`
-	ClamAVDBPath     string   `yaml:"clamav_db_path" mapstructure:"clamav_db_path"`
-	ClamAVHexDepth   int      `yaml:"clamav_hex_depth" mapstructure:"clamav_hex_depth"`
-	MaxFilesize      string   `yaml:"max_filesize" mapstructure:"max_filesize"`
-	MinFilesize      int64    `yaml:"min_filesize" mapstructure:"min_filesize"`
-	MaxDepth         int      `yaml:"max_depth" mapstructure:"max_depth"`
-	MaxSymlinkDepth  int      `yaml:"max_symlink_depth" mapstructure:"max_symlink_depth"`
-	HexDepth         int      `yaml:"hex_depth" mapstructure:"hex_depth"`
-	CPULimit         int      `yaml:"cpu_limit" mapstructure:"cpu_limit"`
-	ConcurrencyLimit int      `yaml:"concurrency_limit" mapstructure:"concurrency_limit"`
-	IgnoreRoot       bool     `yaml:"ignore_root" mapstructure:"ignore_root"`
-	IgnoreUsers      []string `yaml:"ignore_users" mapstructure:"ignore_users"`
-	IgnoreGroups     []string `yaml:"ignore_groups" mapstructure:"ignore_groups"`
-	IncludeRegex     string   `yaml:"include_regex" mapstructure:"include_regex"`
-	ExcludeRegex     string   `yaml:"exclude_regex" mapstructure:"exclude_regex"`
+	SignaturePath    string `yaml:"signature_path" mapstructure:"signature_path"`
+	ClamAVEnabled    bool   `yaml:"clamav_enabled" mapstructure:"clamav_enabled"`
+	ClamAVDBPath     string `yaml:"clamav_db_path" mapstructure:"clamav_db_path"`
+	ClamAVHexDepth   int    `yaml:"clamav_hex_depth" mapstructure:"clamav_hex_depth"`
+	MaxFilesize      string `yaml:"max_filesize" mapstructure:"max_filesize"`
+	MinFilesize      int64  `yaml:"min_filesize" mapstructure:"min_filesize"`
+	MaxDepth         int    `yaml:"max_depth" mapstructure:"max_depth"`
+	MaxSymlinkDepth  int    `yaml:"max_symlink_depth" mapstructure:"max_symlink_depth"`
+	HexDepth         int    `yaml:"hex_depth" mapstructure:"hex_depth"`
+	CPULimit         int    `yaml:"cpu_limit" mapstructure:"cpu_limit"`
+	ConcurrencyLimit int    `yaml:"concurrency_limit" mapstructure:"concurrency_limit"`
+	// MaxLoad holds background scans back while the 1-minute load average per
+	// core is above it (Linux only); 0 disables.
+	MaxLoad float64       `yaml:"max_load" mapstructure:"max_load"`
+	Archive ArchiveConfig `yaml:"archive" mapstructure:"archive"`
+	// HeuristicExcludePaths lists path patterns where only hash signatures run:
+	// Wine/Proton/Steam prefixes hold thousands of ordinary Windows binaries that
+	// pattern signatures flag by accident. Patterns are anchored to home
+	// directories on purpose: "**/.wine/**" would let an attacker dodge pattern
+	// detection by naming an upload directory ".wine".
+	HeuristicExcludePaths []string `yaml:"heuristic_exclude_paths" mapstructure:"heuristic_exclude_paths"`
+	// IgnoreSignatures lists signature-name globs that are never reported.
+	IgnoreSignatures []string `yaml:"ignore_signatures" mapstructure:"ignore_signatures"`
+	// TrustSystemPackages stops pattern signatures from reporting files that a
+	// system package (dpkg, pacman) installed and that still match its record.
+	TrustSystemPackages bool `yaml:"trust_system_packages" mapstructure:"trust_system_packages"`
+	// HeuristicAction is what happens to a file only a pattern-based rule (HEX,
+	// NDB) matched: "alert" reports it and leaves it alone, "quarantine" moves it.
+	HeuristicAction string `yaml:"heuristic_action" mapstructure:"heuristic_action"`
+	// CacheSize is how many clean-file verdicts DBS remembers (path scans only); 0 disables.
+	CacheSize    int      `yaml:"cache_size" mapstructure:"cache_size"`
+	IgnoreRoot   bool     `yaml:"ignore_root" mapstructure:"ignore_root"`
+	IgnoreUsers  []string `yaml:"ignore_users" mapstructure:"ignore_users"`
+	IgnoreGroups []string `yaml:"ignore_groups" mapstructure:"ignore_groups"`
+	IncludeRegex string   `yaml:"include_regex" mapstructure:"include_regex"`
+	ExcludeRegex string   `yaml:"exclude_regex" mapstructure:"exclude_regex"`
 	// HashAllowlistPaths lists path prefixes under which hash detections are suppressed.
 	HashAllowlistPaths []string `yaml:"hash_allowlist_paths" mapstructure:"hash_allowlist_paths"`
 	// ScanIgnoreFilePatterns lists glob patterns matching filenames to exclude.
@@ -151,13 +317,76 @@ func (sc *ScannerConfig) Validate() error {
 	if sc.ClamAVHexDepth < 0 {
 		return fmt.Errorf("clamav_hex_depth must be >= 0, got %d", sc.ClamAVHexDepth)
 	}
-	if sc.ConcurrencyLimit < 1 {
-		return fmt.Errorf("concurrency_limit must be >= 1, got %d", sc.ConcurrencyLimit)
+	if sc.CPULimit < 0 {
+		return fmt.Errorf("cpu_limit must be >= 0 (0 = automatic), got %d", sc.CPULimit)
+	}
+	if sc.ConcurrencyLimit < 0 {
+		return fmt.Errorf("concurrency_limit must be >= 0 (0 = automatic), got %d", sc.ConcurrencyLimit)
+	}
+	if sc.HeuristicAction != "alert" && sc.HeuristicAction != "quarantine" {
+		return fmt.Errorf("heuristic_action must be \"alert\" or \"quarantine\", got %q", sc.HeuristicAction)
+	}
+	if sc.Archive.Enabled {
+		if _, err := sc.Archive.Parsed(); err != nil {
+			return err
+		}
+	}
+	if _, err := util.NewPathMatcher(sc.HeuristicExcludePaths); err != nil {
+		return fmt.Errorf("heuristic_exclude_paths: %w", err)
+	}
+	for _, pattern := range sc.IgnoreSignatures {
+		if _, err := path.Match(pattern, ""); err != nil {
+			return fmt.Errorf("ignore_signatures: invalid pattern %q: %w", pattern, err)
+		}
+	}
+	if sc.CacheSize < 0 {
+		return fmt.Errorf("cache_size must be >= 0 (0 = off), got %d", sc.CacheSize)
+	}
+	if sc.MaxLoad < 0 {
+		return fmt.Errorf("max_load must be >= 0 (0 = off), got %v", sc.MaxLoad)
 	}
 	if sc.MinFilesize < 0 {
 		return fmt.Errorf("min_filesize must be >= 0, got %d", sc.MinFilesize)
 	}
+	if sc.MaxFilesize != "" {
+		if _, err := util.ParseSizeString(sc.MaxFilesize); err != nil {
+			return fmt.Errorf("max_filesize %q is not a size such as \"20M\": %w", sc.MaxFilesize, err)
+		}
+	}
 	return nil
+}
+
+// Validate checks the quarantine size limit, which every quarantine relies on.
+func (qc *QuarantineConfig) Validate() error {
+	if v, err := util.ParseSizeString(qc.MaxFileSize); err != nil || v <= 0 {
+		return fmt.Errorf("quarantine max_file_size must be a size such as \"100M\", got %q", qc.MaxFileSize)
+	}
+
+	return nil
+}
+
+// availableCPUs is how many cores this process may use: Go's own default,
+// which follows a container's CPU quota. It is read at start-up, before
+// lmd-ng sets GOMAXPROCS itself, so a config reload sees the same number.
+var availableCPUs = runtime.GOMAXPROCS(0)
+
+// ResolveAuto replaces the automatic values (0) with concrete ones: half the
+// cores for cpu_limit, and twice cpu_limit for concurrency_limit.
+func (sc *ScannerConfig) ResolveAuto() {
+	numCPU := availableCPUs
+
+	switch {
+	case sc.CPULimit <= 0:
+		sc.CPULimit = numCPU / 2
+	case sc.CPULimit > numCPU:
+		sc.CPULimit = numCPU
+	}
+
+	sc.CPULimit = max(sc.CPULimit, 1)
+
+	if sc.ConcurrencyLimit == 0 {
+		sc.ConcurrencyLimit = sc.CPULimit * 2
+	}
 }
 
 // SchedulerConfig holds scheduling settings for updates and scans.
@@ -165,6 +394,26 @@ type SchedulerConfig struct {
 	UpdateInterval string `yaml:"update_interval" mapstructure:"update_interval"`
 	ScanInterval   string `yaml:"scan_interval" mapstructure:"scan_interval"`
 }
+
+// Validate checks that each interval is a cron schedule the scheduler accepts.
+// An empty one switches that job off.
+func (sc *SchedulerConfig) Validate() error {
+	for name, spec := range map[string]string{"update_interval": sc.UpdateInterval, "scan_interval": sc.ScanInterval} {
+		if spec == "" {
+			continue
+		}
+
+		if _, err := cron.ParseStandard(spec); err != nil {
+			return fmt.Errorf("%s %q is not a valid cron schedule (for example \"0 */6 * * *\"): %w", name, spec, err)
+		}
+	}
+
+	return nil
+}
+
+// defaultClamAVDatabases are the containers worth downloading: bytecode.cvd
+// holds only bytecode signatures, which this engine does not run.
+var defaultClamAVDatabases = []string{"daily.cvd", "main.cvd"}
 
 // UpdaterConfig holds signature and binary updater settings.
 type UpdaterConfig struct {
@@ -242,12 +491,30 @@ func setDefaultConfig(config *Config) {
 	config.Logging.MaxAge = 1
 	config.Logging.Compress = true
 
+	config.Monitor.SettleTime = "1s"
+	config.Monitor.MaxWait = "30s"
+	config.Monitor.MaxPending = 100000
+	config.Monitor.Workers = 0
+	config.Monitor.BurstDetection = BurstConfig{
+		Mode: "notify", Threshold: 50, Window: "60s", MinDirs: 5,
+		ExcludePaths: []string{
+			// Places where bulk rewrites are routine: system and packages, games, caches, build output
+			"/usr/**", "/bin/**", "/sbin/**", "/lib/**", "/lib32/**", "/lib64/**", "/opt/**", "/boot/**", "/etc/**",
+			"/var/lib/**", "/var/cache/**", "/var/log/**", "/snap/**",
+			"/home/*/.wine/**", "/home/*/.local/share/Steam/**", "/home/*/.steam/**", "/home/*/.local/share/lutris/**",
+			"/home/*/.local/share/bottles/**", "/home/*/.var/**", "/home/*/Games/**",
+			"**/.cache/**", "**/.git/**", "**/node_modules/**", "**/target/**", "**/__pycache__/**",
+			"**/.local/share/Trash/**", "**/*Cache*/**",
+		},
+	}
+
 	config.Server.Network = "unix"
 	config.Server.SocketPath = filepath.Join(config.App.BasePath, "lmd-ng.sock")
 	config.Server.Address = "127.0.0.1:7890"
 	config.Server.SocketBacklog = 1024
 	config.Server.ConnectionPoolLimit = 256
 	config.Server.StreamBufferLimit = "10M"
+	config.Server.AllowPathScan = true
 
 	config.Server.TLS.AutoCert = true
 	config.Server.TLS.CertsDir = filepath.Join(config.App.BasePath, "certs")
@@ -256,7 +523,7 @@ func setDefaultConfig(config *Config) {
 	config.Quarantine.Path = config.App.QuarantineDir
 	config.Quarantine.EnableEncryption = true
 	config.Quarantine.EncryptionKey = DefaultEncryptionKey
-	config.Quarantine.MaxFileSize = "20M"
+	config.Quarantine.MaxFileSize = "100M"
 
 	switch runtime.GOOS {
 	case "linux":
@@ -282,7 +549,41 @@ func setDefaultConfig(config *Config) {
 	config.Scanner.MaxSymlinkDepth = 0
 	config.Scanner.HexDepth = 262144
 	config.Scanner.CPULimit = 0
-	config.Scanner.ConcurrencyLimit = 192
+	config.Scanner.ConcurrencyLimit = 0
+	config.Scanner.MaxLoad = 1.5
+	config.Scanner.HeuristicAction = "alert"
+	config.Scanner.Archive = ArchiveConfig{
+		Enabled: true, MaxDepth: 3, MaxEntries: 10000, MaxEntrySize: "50M", MaxTotalSize: "500M",
+		MaxRatio: 100, Timeout: "60s", MaxArchiveSize: "100M",
+	}
+	config.Scanner.TrustSystemPackages = true
+	config.Scanner.IgnoreSignatures = []string{"PUA.*"}
+	config.Scanner.HeuristicExcludePaths = []string{
+		// Wine, Proton, Steam, Lutris, Bottles
+		"/home/*/.wine/**",
+		"/home/*/.local/share/wineprefixes/**",
+		"/home/*/.local/share/Steam/**",
+		"/home/*/.steam/**",
+		"/home/*/.local/share/lutris/**",
+		"/home/*/.local/share/bottles/**",
+		"/home/*/.var/app/com.valvesoftware.Steam/**",
+		"/home/*/.var/app/com.usebottles.bottles/**",
+		"/home/*/.var/app/net.lutris.Lutris/**",
+		"/home/*/Games/**",
+		"/root/.wine/**",
+		"/root/.local/share/Steam/**",
+		"/Users/*/.wine/**",
+		"/Users/*/Library/Application Support/Steam/**",
+		// System-wide Wine and sandboxed app stores
+		"/usr/lib/wine/**",
+		"/usr/lib/*/wine/**",
+		"/usr/lib32/wine/**",
+		"/usr/share/wine/**",
+		"/opt/wine*/**",
+		"/var/lib/flatpak/**",
+		"/var/lib/snapd/**",
+	}
+	config.Scanner.CacheSize = 262144
 
 	config.Scanner.IgnoreRoot = false
 	config.Scanner.IgnoreUsers = []string{}
@@ -292,8 +593,8 @@ func setDefaultConfig(config *Config) {
 	config.Scanner.ExcludeRegex = ""
 	config.Scanner.HashAllowlistPaths = []string{}
 	config.Scanner.ScanIgnoreFilePatterns = []string{
-		// Archives
-		".tar", ".gz", ".bz2", ".7z", ".rar", ".arj", ".cab", ".iso",
+		// Archives LMD-NG cannot open; zip, tar, gz, bz2, xz, 7z and rar are scanned by content
+		".arj", ".cab", ".iso",
 		// VM/Disk
 		".vmdk", ".vdi", ".vhd", ".vhdx", ".qcow2", ".img", ".dmg",
 		// Logs
@@ -322,7 +623,7 @@ func setDefaultConfig(config *Config) {
 
 	config.Updater.ClamAVUpdateEnabled = false
 	config.Updater.ClamAVMirrorURL = "https://database.clamav.net"
-	config.Updater.ClamAVDatabases = []string{"daily.cvd", "bytecode.cvd", "main.cvd"}
+	config.Updater.ClamAVDatabases = slices.Clone(defaultClamAVDatabases)
 
 	config.Updater.ReleaseAPIURL = "https://api.github.com/repos/dimaskiddo/lmd-ng/releases/latest"
 

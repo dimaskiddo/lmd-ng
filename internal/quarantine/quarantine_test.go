@@ -2,11 +2,15 @@ package quarantine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 )
@@ -317,5 +321,150 @@ func TestList(t *testing.T) {
 	}
 	if entries[0].OriginalPath != orig || entries[0].DetectionInfo != "Sig.One" || len(entries[0].ShortID) != 8 {
 		t.Fatalf("unexpected entry %+v", entries[0])
+	}
+}
+
+func TestConcurrentLargeArchivesAreBothQuarantined(t *testing.T) {
+	e := newEnv(t, true)
+	e.qm.cfg.MaxFileSize = "100M"
+
+	content := strings.Repeat("A", bigFileThreshold+1<<20)
+	paths := []string{e.write(t, "one.zip", content), e.write(t, "two.zip", content)}
+
+	var wg sync.WaitGroup
+	errs := make([]error, len(paths))
+
+	for i, p := range paths {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+			_, errs[i] = e.qm.Quarantine(context.Background(), p, "Known.Bad (in archive: x.php)", "MD5")
+		}()
+	}
+
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("archive %d: %v", i, err)
+		}
+
+		if _, statErr := os.Stat(paths[i]); !os.IsNotExist(statErr) {
+			t.Errorf("original %s still present after quarantine", paths[i])
+		}
+	}
+
+	entries, err := e.qm.List(context.Background())
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("list = %d entries, err %v", len(entries), err)
+	}
+}
+
+func TestDigestHashesThePlaintextFromQuarantine(t *testing.T) {
+	for _, encrypt := range []bool{false, true} {
+		e := newEnv(t, encrypt)
+		orig := e.write(t, "evil.php", "payload bytes")
+
+		qPath, err := e.qm.Quarantine(context.Background(), orig, "Sig", "LMD")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		d, err := e.qm.Digest(qPath)
+		if err != nil {
+			t.Fatalf("encrypt=%v: %v", encrypt, err)
+		}
+
+		sum := sha256.Sum256([]byte("payload bytes"))
+		if d.SHA256 != hex.EncodeToString(sum[:]) || d.Size != 13 || d.OriginalPath != orig {
+			t.Errorf("encrypt=%v: digest = %+v", encrypt, d)
+		}
+
+		if info, err := os.Stat(qPath); err != nil || info.Mode().Perm() != filePerm {
+			t.Errorf("encrypt=%v: quarantined file not locked down again: %v %v", encrypt, info, err)
+		}
+	}
+}
+
+func TestLargeEncryptionWaitsForTheSlotAndHonoursTheContext(t *testing.T) {
+	e := newEnv(t, true)
+	e.qm.cfg.MaxFileSize = "100M"
+
+	big := e.write(t, "big.zip", strings.Repeat("A", bigFileThreshold+1<<20))
+
+	e.qm.big <- struct{}{} // another large quarantine is in progress
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	if _, err := e.qm.Quarantine(ctx, big, "Sig", "LMD"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want to wait for the slot and give up with the context", err)
+	}
+
+	if _, err := os.Stat(big); err != nil {
+		t.Fatal("the file must stay in place when the quarantine gave up")
+	}
+
+	<-e.qm.big
+
+	if _, err := e.qm.Quarantine(context.Background(), big, "Sig", "LMD"); err != nil {
+		t.Fatalf("quarantine after the slot freed: %v", err)
+	}
+}
+
+func TestUnencryptedQuarantineDoesNotNeedTheSlot(t *testing.T) {
+	e := newEnv(t, false)
+	e.qm.cfg.MaxFileSize = "100M"
+
+	big := e.write(t, "big.zip", strings.Repeat("A", bigFileThreshold+1<<20))
+
+	e.qm.big <- struct{}{}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := e.qm.Quarantine(ctx, big, "Sig", "LMD"); err != nil {
+		t.Fatalf("streaming quarantine blocked by the encryption slot: %v", err)
+	}
+}
+
+func TestLeftoverStagingFilesAreSweptButFreshOnesAreKept(t *testing.T) {
+	e := newEnv(t, false)
+	os.MkdirAll(e.qDir, 0o700)
+
+	stale := filepath.Join(e.qDir, "q-123.tmp")
+	staleMeta := filepath.Join(e.qDir, ".lmd-456.tmp")
+	fresh := filepath.Join(e.qDir, "q-789.tmp")
+
+	for _, p := range []string{stale, staleMeta, fresh} {
+		os.WriteFile(p, []byte("plaintext malware"), 0o600)
+	}
+
+	old := time.Now().Add(-2 * time.Hour)
+	os.Chtimes(stale, old, old)
+	os.Chtimes(staleMeta, old, old)
+
+	if _, err := e.qm.Quarantine(context.Background(), e.write(t, "a.php", "x"), "Sig", "LMD"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, p := range []string{stale, staleMeta} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("%s was not swept", filepath.Base(p))
+		}
+	}
+
+	if _, err := os.Stat(fresh); err != nil {
+		t.Error("a fresh staging file may belong to a quarantine in progress")
+	}
+}
+
+func TestQuarantineRefusesAnUnsetSizeLimit(t *testing.T) {
+	e := newEnv(t, false)
+	e.qm.cfg.MaxFileSize = ""
+
+	if _, err := e.qm.Quarantine(context.Background(), e.write(t, "a.php", "x"), "Sig", "LMD"); err == nil {
+		t.Fatal("an empty max_file_size must be an error, not a silent default")
 	}
 }

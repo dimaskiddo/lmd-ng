@@ -34,6 +34,8 @@ type SignatureEngine interface {
 // digests computed once for all engines.
 type digestEngine interface {
 	scanDigests(ctx context.Context, r io.ReadSeeker, filePath string, d fileDigests) ([]*ScanResult, error)
+	// wants lists the whole-file hashes the engine can match.
+	wants() hashSet
 }
 
 // HeuristicScanner is an optional interface for engines that perform pattern
@@ -98,12 +100,30 @@ func NewLMDSignatureScanner(cfg *config.Config) (*LMDSignatureScanner, error) {
 
 // Scan implements the SignatureEngine interface for LMDSignatureScanner.
 func (s *LMDSignatureScanner) Scan(ctx context.Context, r io.ReadSeeker, filePath string) ([]*ScanResult, error) {
-	d, err := computeDigests(ctx, r)
+	d, err := computeDigests(ctx, r, s.wants())
 	if err != nil {
 		return nil, err
 	}
 
 	return s.scanDigests(ctx, r, filePath, d)
+}
+
+func (s *LMDSignatureScanner) wants() hashSet {
+	var w hashSet
+
+	if len(s.md5Scanner.signatures) > 0 {
+		w |= hashMD5
+	}
+
+	if len(s.sha256Scanner.signatures) > 0 {
+		w |= hashSHA256
+	}
+
+	if s.clamavScanner != nil {
+		w |= hashesFor(s.clamavScanner.HDB)
+	}
+
+	return w
 }
 
 func (s *LMDSignatureScanner) scanDigests(ctx context.Context, r io.ReadSeeker, filePath string, d fileDigests) ([]*ScanResult, error) {
@@ -230,6 +250,15 @@ func (s *LMDSignatureScanner) HEXCount() int {
 	return s.hexScanner.Count()
 }
 
+// WeakSkipped counts RFXN pattern signatures dropped at load for being too short.
+func (s *LMDSignatureScanner) WeakSkipped() int {
+	if s.clamavScanner == nil {
+		return 0
+	}
+
+	return s.clamavScanner.NDB.SkippedWeak
+}
+
 // RFXNCount returns the total number of RFXN ClamAV signatures (NDB + HDB + MDB).
 // When NDB heuristic is disabled, NDB count is excluded from the total.
 func (s *LMDSignatureScanner) RFXNCount() int {
@@ -264,13 +293,15 @@ type ClamAVSignatureEngine struct {
 // all signature databases from the configured ClamAV directory.
 func NewClamAVSignatureEngine(cfg *config.Config) (*ClamAVSignatureEngine, error) {
 	clamDBPath := cfg.Scanner.ClamAVDBPath
-	if clamDBPath == "" {
-		clamDBPath = cfg.App.ClamAVDir
-	}
 
 	log.Info("Initializing ClamAV signature engine", "db_path", clamDBPath)
 
-	db, err := clamav.LoadFromDirectory(clamDBPath)
+	var opts []clamav.Option
+	if !cfg.Scanner.IsHeuristicEnabled("ndb") {
+		opts = append(opts, clamav.WithoutNDB())
+	}
+
+	db, err := clamav.LoadFromDirectory(clamDBPath, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load ClamAV signature databases from %s: %w", clamDBPath, err)
 	}
@@ -298,7 +329,7 @@ func NewClamAVSignatureEngine(cfg *config.Config) (*ClamAVSignatureEngine, error
 
 // Scan implements the SignatureEngine interface for ClamAVSignatureEngine.
 func (s *ClamAVSignatureEngine) Scan(ctx context.Context, r io.ReadSeeker, filePath string) ([]*ScanResult, error) {
-	d, err := computeDigests(ctx, r)
+	d, err := computeDigests(ctx, r, s.wants())
 	if err != nil {
 		return nil, err
 	}
@@ -306,21 +337,58 @@ func (s *ClamAVSignatureEngine) Scan(ctx context.Context, r io.ReadSeeker, fileP
 	return s.scanDigests(ctx, r, filePath, d)
 }
 
+func (s *ClamAVSignatureEngine) wants() hashSet {
+	return hashesFor(s.db.HDB) | s.fpWants()
+}
+
+// fpWants is the digests ClamAV's false-positive lists are keyed by.
+func (s *ClamAVSignatureEngine) fpWants() hashSet {
+	md5, sha1, sha256 := s.db.FalsePositiveHashes()
+
+	var w hashSet
+
+	if md5 {
+		w |= hashMD5
+	}
+
+	if sha1 {
+		w |= hashSHA1
+	}
+
+	if sha256 {
+		w |= hashSHA256
+	}
+
+	return w
+}
+
+// cleared reports whether ClamAV's false-positive lists clear the file.
+func (s *ClamAVSignatureEngine) cleared(d fileDigests) bool {
+	return s.db.IsFalsePositive(d.md5, d.sha1, d.sha256, d.size)
+}
+
 func (s *ClamAVSignatureEngine) scanDigests(ctx context.Context, r io.ReadSeeker, filePath string, d fileDigests) ([]*ScanResult, error) {
+	var found []*ScanResult
+
 	if hit := lookupHDB(s.db.HDB, d); hit != nil {
-		return single(hit.name, "ClamAV-"+strings.ToUpper(hit.kind), filePath, "clamav."+hit.kind+"."+hit.hash), nil
+		found = single(hit.name, "ClamAV-"+strings.ToUpper(hit.kind), filePath, "clamav."+hit.kind+"."+hit.hash)
+	} else {
+		hit, err := lookupMDB(ctx, r, s.db.MDB)
+		if err != nil {
+			return nil, err
+		}
+
+		if hit != nil {
+			found = single(hit.name, "ClamAV-MDB", filePath, "clamav.mdb."+hit.section+"."+hit.hash)
+		}
 	}
 
-	hit, err := lookupMDB(ctx, r, s.db.MDB)
-	if err != nil {
-		return nil, err
+	if len(found) > 0 && s.cleared(d) {
+		log.Debug("Detection dropped: the file is on ClamAV's false-positive list", "filepath", filePath)
+		return nil, nil
 	}
 
-	if hit != nil {
-		return single(hit.name, "ClamAV-MDB", filePath, "clamav.mdb."+hit.section+"."+hit.hash), nil
-	}
-
-	return nil, nil
+	return found, nil
 }
 
 // ScanHeuristics performs ClamAV NDB body-pattern scanning for the ClamAV
@@ -357,12 +425,33 @@ func (s *ClamAVSignatureEngine) ScanHeuristics(ctx context.Context, r io.ReadSee
 		results = append(results, single(sigName, "ClamAV-NDB", filePath, "clamav.ndb."+sigName)...)
 	}
 
+	if len(results) > 0 && s.fpWants() != 0 {
+		d, err := computeDigests(ctx, r, s.fpWants())
+		if err != nil {
+			return nil, err
+		}
+
+		if s.cleared(d) {
+			log.Debug("Detection dropped: the file is on ClamAV's false-positive list", "filepath", filePath)
+			return nil, nil
+		}
+	}
+
 	return results, nil
 }
 
 // Name returns the name of the ClamAV signature engine.
 func (s *ClamAVSignatureEngine) Name() string {
 	return "ClamAV Signature Engine"
+}
+
+// WeakSkipped counts ClamAV pattern signatures dropped at load for being too short.
+func (s *ClamAVSignatureEngine) WeakSkipped() int {
+	if s.db == nil {
+		return 0
+	}
+
+	return s.db.NDB.SkippedWeak
 }
 
 // HDBCount returns the number of HDB (file hash) signatures.

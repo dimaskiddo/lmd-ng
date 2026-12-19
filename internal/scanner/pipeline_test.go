@@ -1,0 +1,266 @@
+package scanner
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"encoding/hex"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/dimaskiddo/lmd-ng/internal/allowlist"
+	"github.com/dimaskiddo/lmd-ng/internal/config"
+	"github.com/dimaskiddo/lmd-ng/internal/trust"
+)
+
+// policyEngine is a hash engine that can also run a heuristic pass.
+type policyEngine struct {
+	hash, heuristic *ScanResult
+	heuristicRuns   int
+}
+
+func (e *policyEngine) Name() string { return "policy" }
+
+func (e *policyEngine) Scan(context.Context, io.ReadSeeker, string) ([]*ScanResult, error) {
+	if e.hash != nil {
+		return []*ScanResult{e.hash}, nil
+	}
+
+	return nil, nil
+}
+
+func (e *policyEngine) ScanHeuristics(context.Context, io.ReadSeeker, string) ([]*ScanResult, error) {
+	e.heuristicRuns++
+
+	if e.heuristic != nil {
+		return []*ScanResult{e.heuristic}, nil
+	}
+
+	return nil, nil
+}
+
+func policyConfig() *config.Config {
+	cfg := &config.Config{}
+	cfg.Scanner.HeuristicExcludePaths = []string{"/home/*/.wine/**", "/usr/lib/*/wine/**"}
+	cfg.Scanner.IgnoreSignatures = []string{"PUA.*"}
+
+	return cfg
+}
+
+func scanPath(t *testing.T, p *Pipeline, e SignatureEngine, path string) []*ScanResult {
+	t.Helper()
+
+	res, err := p.Scan(context.Background(), []SignatureEngine{e}, bytes.NewReader([]byte("x")), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return res
+}
+
+func TestPipelineSkipsPatternSignaturesInTrustedZones(t *testing.T) {
+	p := NewPipeline(policyConfig())
+	e := &policyEngine{heuristic: &ScanResult{SignatureName: "Win.Generic", SignatureType: "ClamAV-NDB"}}
+
+	if res := scanPath(t, p, e, "/home/dev/.wine/drive_c/windows/system32/kernel32.dll"); len(res) != 0 || e.heuristicRuns != 0 {
+		t.Errorf("pattern signatures ran inside a Wine prefix: results %v, runs %d", res, e.heuristicRuns)
+	}
+
+	if res := scanPath(t, p, e, "/home/dev/Downloads/setup.exe"); len(res) != 1 {
+		t.Errorf("pattern signatures must still run outside the zone: %v", res)
+	}
+}
+
+func TestPipelineTrustedZonesStillRunHashSignatures(t *testing.T) {
+	p := NewPipeline(policyConfig())
+	e := &policyEngine{hash: &ScanResult{SignatureName: "Known.Bad", SignatureType: "MD5"}}
+
+	if res := scanPath(t, p, e, "/home/dev/.wine/drive_c/dropper.exe"); len(res) != 1 || res[0].SignatureName != "Known.Bad" {
+		t.Fatalf("an exact hash match inside a Wine prefix must be reported: %v", res)
+	}
+}
+
+func TestPipelineZonesCannotBeUsedToHideWebShells(t *testing.T) {
+	p := NewPipeline(policyConfig())
+	e := &policyEngine{heuristic: &ScanResult{SignatureName: "php.shell", SignatureType: "HEX"}}
+
+	for _, path := range []string{
+		"/var/www/html/uploads/.wine/shell.php",
+		"/home/site/public_html/.wine/shell.php",
+		"/var/www/html/usr/lib/x86_64/wine/shell.php",
+	} {
+		if res := scanPath(t, p, e, path); len(res) != 1 {
+			t.Errorf("web shell hidden by a look-alike directory: %s", path)
+		}
+	}
+}
+
+func TestPipelineIgnoreListHidesOnlyMatchingNames(t *testing.T) {
+	p := NewPipeline(policyConfig())
+
+	noisy := &policyEngine{hash: &ScanResult{SignatureName: "PUA.Win.Packer.UPX", SignatureType: "ClamAV-MD5"}}
+	if res := scanPath(t, p, noisy, "/x"); len(res) != 0 {
+		t.Errorf("ignored signature reported: %v", res)
+	}
+
+	real := &policyEngine{hash: &ScanResult{SignatureName: "Win.Trojan.Agent", SignatureType: "ClamAV-MD5"}}
+	if res := scanPath(t, p, real, "/x"); len(res) != 1 {
+		t.Errorf("real detection lost: %v", res)
+	}
+}
+
+func TestIgnoredHashHitFallsThroughToLaterEngines(t *testing.T) {
+	p := NewPipeline(policyConfig())
+	first := &policyEngine{hash: &ScanResult{SignatureName: "PUA.Noise", SignatureType: "MD5"}}
+	second := &policyEngine{hash: &ScanResult{SignatureName: "Real.Threat", SignatureType: "SHA256"}}
+
+	res, err := p.Scan(context.Background(), []SignatureEngine{first, second}, bytes.NewReader([]byte("x")), "/x")
+	if err != nil || len(res) != 1 || res[0].SignatureName != "Real.Threat" {
+		t.Fatalf("results %v err %v, want the second engine's detection", res, err)
+	}
+}
+
+func TestNilPipelineAppliesNoPolicy(t *testing.T) {
+	e := &policyEngine{heuristic: &ScanResult{SignatureName: "x", SignatureType: "HEX"}}
+
+	res, err := (*Pipeline)(nil).Scan(context.Background(), []SignatureEngine{e}, bytes.NewReader([]byte("x")), "/home/u/.wine/a")
+	if err != nil || len(res) != 1 {
+		t.Fatalf("zero policy must scan everything: %v %v", res, err)
+	}
+}
+
+func TestPipelineTrustsUnmodifiedPackageFilesOnlyForPatternMatches(t *testing.T) {
+	root := t.TempDir()
+	info := filepath.Join(root, "info")
+	os.MkdirAll(info, 0o755)
+
+	body := "stock library"
+	sum := md5.Sum([]byte(body))
+	os.WriteFile(filepath.Join(info, "pkg.md5sums"), []byte(hex.EncodeToString(sum[:])+"  usr/lib/libstock.so\n"), 0o644)
+
+	p := NewPipeline(&config.Config{})
+	p.trust = trust.NewWithRoots(info, filepath.Join(root, "status"), "")
+
+	run := func(e SignatureEngine, content, path string) []*ScanResult {
+		res, err := p.Scan(context.Background(), []SignatureEngine{e}, bytes.NewReader([]byte(content)), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return res
+	}
+
+	pattern := &policyEngine{heuristic: &ScanResult{SignatureName: "Generic.Pattern", SignatureType: "HEX"}}
+
+	if res := run(pattern, body, "/usr/lib/libstock.so"); len(res) != 0 {
+		t.Errorf("pattern match on an unmodified package file reported: %v", res)
+	}
+	if res := run(pattern, body+" trojaned", "/usr/lib/libstock.so"); len(res) != 1 {
+		t.Errorf("a modified package file must still be reported: %v", res)
+	}
+
+	hash := &policyEngine{hash: &ScanResult{SignatureName: "Known.Bad", SignatureType: "MD5"}}
+	if res := run(hash, body, "/usr/lib/libstock.so"); len(res) != 1 {
+		t.Errorf("a hash match is never overridden by package trust: %v", res)
+	}
+}
+
+func TestPipelineAllowlistSkipsFilesAndSignatures(t *testing.T) {
+	tool := filepath.Join(t.TempDir(), "tool.exe")
+	os.WriteFile(tool, []byte("allowed content"), 0o644)
+
+	data := &allowlist.Data{}
+	if _, err := data.AddFile(tool); err != nil {
+		t.Fatal(err)
+	}
+	data.AddSignature("Win.Packed.*")
+
+	p := NewPipeline(&config.Config{})
+	p.SetAllowlist(data.Matcher())
+
+	bad := &policyEngine{hash: &ScanResult{SignatureName: "Known.Bad", SignatureType: "MD5"}}
+
+	scan := func(e SignatureEngine, content string) []*ScanResult {
+		res, err := p.Scan(context.Background(), []SignatureEngine{e}, bytes.NewReader([]byte(content)), "/anywhere/else/renamed.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return res
+	}
+
+	if res := scan(bad, "allowed content"); len(res) != 0 {
+		t.Errorf("allowlisted content must not be reported, whatever its name or location: %v", res)
+	}
+	if res := scan(bad, "allowed content!"); len(res) != 1 {
+		t.Errorf("changed content is no longer allowed: %v", res)
+	}
+
+	packed := &policyEngine{hash: &ScanResult{SignatureName: "Win.Packed.UPX", SignatureType: "ClamAV-MD5"}}
+	if res := scan(packed, "other"); len(res) != 0 {
+		t.Errorf("an allowed signature name must not be reported: %v", res)
+	}
+}
+
+func TestAllowlistedFileSkipsPatternSignaturesToo(t *testing.T) {
+	tool := filepath.Join(t.TempDir(), "tool.php")
+	os.WriteFile(tool, []byte("allowed PATTERN"), 0o644)
+
+	data := &allowlist.Data{}
+	if _, err := data.AddFile(tool); err != nil {
+		t.Fatal(err)
+	}
+
+	p := NewPipeline(archiveConfig(t))
+	p.SetAllowlist(data.Matcher())
+
+	e := &markerEngine{}
+
+	if res := scanBytes(t, p, e, []byte("allowed PATTERN"), "/x/tool.php"); len(res) != 0 || e.heuristicRuns != 0 {
+		t.Errorf("allowlisted file reported or pattern-scanned: %v (runs %d)", res, e.heuristicRuns)
+	}
+
+	if res := scanBytes(t, p, e, []byte("other PATTERN"), "/x/other.php"); len(res) != 1 {
+		t.Errorf("a different file must still be pattern-scanned: %v", res)
+	}
+}
+
+func TestAllowlistedFileInsideArchiveIsNotReported(t *testing.T) {
+	tool := filepath.Join(t.TempDir(), "tool.bin")
+	os.WriteFile(tool, []byte("EVIL but approved"), 0o644)
+
+	data := &allowlist.Data{}
+	if _, err := data.AddFile(tool); err != nil {
+		t.Fatal(err)
+	}
+
+	p := NewPipeline(archiveConfig(t))
+	p.SetAllowlist(data.Matcher())
+
+	zipped := zipOf(t, [2]string{"tool.bin", "EVIL but approved"})
+	if res := scanBytes(t, p, &markerEngine{}, zipped, "/x/tools.zip"); len(res) != 0 {
+		t.Errorf("allowlisted entry reported: %v", res)
+	}
+}
+
+func TestPathNeutralIsFalseOnlyForPathDependentVerdicts(t *testing.T) {
+	cfg := policyConfig()
+	cfg.Scanner.HashAllowlistPaths = []string{"/opt/known"}
+	p := NewPipeline(cfg)
+
+	for path, want := range map[string]bool{
+		"/home/dev/.wine/a.dll":   false,
+		"/opt/known/tool":         false,
+		"/var/www/html/index.php": true,
+	} {
+		if got := p.PathNeutral(path); got != want {
+			t.Errorf("PathNeutral(%q) = %v, want %v", path, got, want)
+		}
+	}
+
+	if !(*Pipeline)(nil).PathNeutral("/x") {
+		t.Error("a nil pipeline applies no policy")
+	}
+}

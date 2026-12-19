@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"strings"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
@@ -25,27 +26,29 @@ func NewTelegramNotifier(cfg *config.TelegramNotificationConfig) *TelegramNotifi
 	}
 }
 
+func telegramReady(c *config.TelegramNotificationConfig) bool {
+	return c.Enabled && c.BotToken != "" && c.ChatID != ""
+}
+
 // SendDetection sends an HTML formatted message to Telegram. File names are
 // attacker-controlled, so every value is escaped: unescaped markup makes the
 // API reject the message and drops the alert.
 func (n *TelegramNotifier) SendDetection(ctx context.Context, d Detection) error {
-	if !n.cfg.Enabled || n.cfg.BotToken == "" || n.cfg.ChatID == "" {
+	if !telegramReady(n.cfg) {
 		return nil
 	}
 
-	message := fmt.Sprintf(
-		"🚨 <b>LMD-NG Malware Alert</b>\n\n"+
-			"Malware has been %s.\n\n"+
-			"<b>Host:</b> %s\n"+
-			"<b>Time:</b> %s\n"+
-			"<b>File Path:</b> <code>%s</code>\n"+
-			"<b>Signature:</b> %s",
-		d.outcome(),
-		html.EscapeString(hostname()),
-		html.EscapeString(timestamp()),
-		html.EscapeString(truncate(d.FilePath, 1500)),
-		html.EscapeString(truncate(d.Signature, 500)),
-	)
+	host := hostname()
+
+	var msg strings.Builder
+	fmt.Fprintf(&msg, "<b>%s</b>\n\n%s\n\n", html.EscapeString(d.Title()), html.EscapeString(d.Summary(host)))
+
+	for _, f := range d.Fields() {
+		fmt.Fprintf(&msg, "<b>%s:</b> <code>%s</code>\n", html.EscapeString(f.Label), html.EscapeString(f.Value))
+	}
+
+	fmt.Fprintf(&msg, "<b>Time:</b> %s\n\n%s", html.EscapeString(timestamp()), html.EscapeString(d.Advice()))
+	message := msg.String()
 
 	payload := map[string]any{
 		"chat_id":    n.cfg.ChatID,

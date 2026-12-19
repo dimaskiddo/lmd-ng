@@ -2,7 +2,6 @@ package notifier
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -51,38 +50,61 @@ func NewDiscordNotifier(cfg *config.DiscordNotificationConfig) *DiscordNotifier 
 	}
 }
 
+func discordReady(c *config.DiscordNotificationConfig) bool {
+	return c.Enabled && c.WebhookURL != ""
+}
+
 // discordMarkdown backslash-escapes characters Discord would render as formatting.
 var discordMarkdown = strings.NewReplacer(
 	`\`, `\\`, "*", `\*`, "_", `\_`, "~", `\~`, "`", `\`+"`", "|", `\|`, ">", `\>`,
 )
 
+// codeSpan shows s verbatim. A backtick cannot be escaped inside a code span, so
+// it is swapped for a quote; nothing else grows, which keeps the value inside
+// Discord's 1024-character field limit.
+func codeSpan(s string) string {
+	return "`" + strings.ReplaceAll(s, "`", "'") + "`"
+}
+
+// color picks a calm accent: green when handled, amber for a review, red only
+// for known malware left in place.
+func (d Detection) color() int {
+	switch d.tone() {
+	case toneRemoved:
+		return 3066993
+	case toneReview:
+		return 15844367
+	default:
+		return 15158332
+	}
+}
+
 // SendDetection sends a rich embed message to a Discord channel. Field values
 // stay under Discord's 1024-character limit, which otherwise rejects the alert.
 func (n *DiscordNotifier) SendDetection(ctx context.Context, d Detection) error {
-	if !n.cfg.Enabled || n.cfg.WebhookURL == "" {
+	if !discordReady(n.cfg) {
 		return nil
 	}
 
 	host := hostname()
 
-	// A backtick cannot be escaped inside a code span, so swap it for a quote.
-	path := "`" + strings.ReplaceAll(truncate(d.FilePath, 900), "`", "'") + "`"
+	fields := []DiscordField{{Name: "Time", Value: timestamp()}}
+	for _, f := range d.Fields() {
+		fields = append(fields, DiscordField{Name: f.Label, Value: codeSpan(f.Value)})
+	}
+
+	fields = append(fields, DiscordField{Name: "Next step", Value: codeSpan(d.Advice())})
 
 	payload := DiscordPayload{
 		Username: "LMD-NG",
 		Embeds: []DiscordEmbed{
 			{
-				Title:       "LMD-NG Malware Alert",
-				Description: fmt.Sprintf("Malware has been %s on **%s**.", d.outcome(), discordMarkdown.Replace(host)),
-				Color:       15158332, // Red
-				Fields: []DiscordField{
-					{Name: "Host", Value: discordMarkdown.Replace(truncate(host, 900))},
-					{Name: "Time", Value: timestamp()},
-					{Name: "File Path", Value: path},
-					{Name: "Signature", Value: discordMarkdown.Replace(truncate(d.Signature, 900))},
-				},
-				Footer:    &DiscordFooter{Text: "Linux Malware Detect - Next Generation"},
-				Timestamp: time.Now().UTC().Format(time.RFC3339),
+				Title:       d.Title(),
+				Description: discordMarkdown.Replace(d.Summary(host)),
+				Color:       d.color(),
+				Fields:      fields,
+				Footer:      &DiscordFooter{Text: "Linux Malware Detect - Next Generation"},
+				Timestamp:   time.Now().UTC().Format(time.RFC3339),
 			},
 		},
 	}

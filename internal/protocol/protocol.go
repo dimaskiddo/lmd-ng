@@ -65,6 +65,27 @@ const (
 	// MsgStatusResponse carries the server's status data.
 	// Payload: JSON-encoded StatusData
 	MsgStatusResponse byte = 0x0B
+
+	// MsgScanPathRequest asks the server to open and scan a file by path
+	// instead of receiving its content. Only served over a local unix socket.
+	// Payload: absolute, clean UTF-8 path
+	// Reply: MsgScanResult, or MsgError with PathScanUnsupported or PathUnavailable text
+	MsgScanPathRequest byte = 0x0C
+
+	// MsgReloadAllowlist makes the server re-read the allowlist file, which is
+	// much cheaper than reloading every signature database.
+	// Payload: empty
+	// Reply: MsgReloadAck
+	MsgReloadAllowlist byte = 0x0D
+)
+
+// Error texts a server sends when it cannot scan by path. A client falls back
+// to streaming the file for either.
+const (
+	// PathScanUnsupported means the server will never scan by path on this connection.
+	PathScanUnsupported = "path scan unsupported"
+	// PathUnavailable means this one path cannot be opened by the server.
+	PathUnavailable = "path unavailable"
 )
 
 const (
@@ -293,6 +314,17 @@ type StatusData struct {
 	EngineNames         []string       `json:"engine_names"`
 	SignatureCounts     map[string]int `json:"signature_counts"`
 	CVDDatabaseVersions map[string]int `json:"cvd_database_versions,omitempty"`
+
+	// The fields below were added later; an older server leaves them zero.
+	UptimeSeconds       int64 `json:"uptime_seconds,omitempty"`
+	ArchivesScanned     int64 `json:"archives_scanned,omitempty"`
+	ArchivesPassworded  int64 `json:"archives_password_protected,omitempty"`
+	ArchivesPartial     int64 `json:"archives_partly_scanned,omitempty"`
+	CacheHits           int64 `json:"cache_hits,omitempty"`
+	CacheMisses         int64 `json:"cache_misses,omitempty"`
+	AllowedFiles        int   `json:"allowed_files,omitempty"`
+	AllowedSignatures   int   `json:"allowed_signatures,omitempty"`
+	WeakSignaturesSkips int   `json:"weak_signatures_skipped,omitempty"`
 }
 
 // EncodeStatusData serializes StatusData into a JSON payload.

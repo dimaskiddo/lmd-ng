@@ -41,9 +41,17 @@ func IsOrphanTempPath(path string) bool {
 	return false
 }
 
-// IsLockFilePath reports whether path is an editor/tool lock file (Emacs, GnuPG).
+// IsLockFilePath reports whether path is an Emacs interlock: a ".#" symlink.
+// A regular file with that name is not exempt, since a web server serves it
+// like any other.
 func IsLockFilePath(path string) bool {
-	return strings.HasPrefix(filepath.Base(path), ".#")
+	if !strings.HasPrefix(filepath.Base(path), ".#") {
+		return false
+	}
+
+	info, err := os.Lstat(path)
+
+	return err == nil && info.Mode()&os.ModeSymlink != 0
 }
 
 // IsOrphanTempFile reports whether the file is an orphan inode (Nlink == 0) or a

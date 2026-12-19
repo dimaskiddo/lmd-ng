@@ -25,18 +25,21 @@ Rewrite Linux Malware Detect (LMD/Maldet) from Bash into a modern Golang applica
 |---|---|
 | **DBS** | Database Signature Server — TCP/TLS daemon holding signature engines in memory, streams scan requests from clients |
 | **RTP** | Real-Time Protector — file system monitor client, streams changed files to DBS for matching, handles quarantine locally |
-| **Scanner** | Core engine: `SignatureEngine` interface + optional `HeuristicScanner`, two-pass orchestrator `ScanDataWithEngines` (Pass 1: hash-only `Scan`; Pass 2: heuristic `ScanHeuristics`). `LMDSignatureScanner` (LMD native MD5/SHA256/HEX + RFXN HDB/MDB/NDB), `ClamAVSignatureEngine` (ClamAV CVD HDB/MDB/NDB), `Walker`, `ScanCoordinator` |
-| **Monitor** | Platform-specific FS events: FSEvents on macOS, fsnotify on Linux/Windows |
+| **Scanner** | Core engine: `SignatureEngine` interface + optional `HeuristicScanner`, orchestrated by `scanner.Pipeline` (allowlist, hash pass, archive pass via `scanner/archive`, heuristic pass; heuristic matches are never auto-quarantined unless `heuristic_action: quarantine`; trusted zones and system-package files skip the heuristic pass). `LMDSignatureScanner` (LMD native MD5/SHA256/HEX + RFXN HDB/MDB/NDB), `ClamAVSignatureEngine` (ClamAV CVD HDB/MDB/NDB), `Walker`, `ScanCoordinator` |
+| **Monitor** | Platform-specific FS events: native inotify (close-after-write and modify, settled by the coalescer) on Linux with fsnotify fallback, FSEvents on macOS, fsnotify on Windows. A coalescer scans each file once after it settles; `burst.go` warns (alert only) when many existing documents change in an unusual way |
 | **Scheduler** | Cron-based update + scan scheduling via `robfig/cron/v3` |
 | **Updater** | Downloads LMD signature packs (.tar.gz) and ClamAV CVD databases; version checking, atomic writes |
 | **Quarantine** | AES-256-GCM encryption, POSIX metadata capture/restore, short-ID lookup |
 | **Protocol** | Custom binary wire protocol: `[1-byte type][4-byte length][payload]` over TLS |
-| **Notifier** | `Notifier` interface + MultiNotifier; Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook) |
+| **Notifier** | `Notifier` interface + MultiNotifier + `Limiter` (repeat filter, burst summary); calm wording, tone follows the detection tier; Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook) |
 | **Service** | OS service install/uninstall via `kardianos/service` — `dbs` and `rtp` as separate services with a startup dependency (RTP requires DBS); every operation checks the service registry first and skips (exit 0) when not installed / already installed; verified via `StatusService` when a component starts as a service (`--service`) |
 | **Upgrade** | Binary self-upgrade — GitHub Releases API, platform-specific swap (Unix: atomic rename; Windows: batch trampoline) |
 | **Config** | Viper YAML config, path resolution, SIGHUP reload (validated, then components restart with the new config) |
 | **Log** | `log/slog` + lumberjack rotation, dual stdout+file output |
-| **Util** | Helpers (size parsing, symlink resolution, temp path detection) |
+| **Allowlist** | `allowlist.json`: files by content hash, signature globs, ransomware-check paths; managed with `lmd-ng allow` |
+| **Status / Doctor** | `internal/status`: plain-language health report and active checks, text/JSON |
+| **Throttle / Trust** | `internal/throttle` holds background scans on high load; `internal/trust` recognises unchanged dpkg/pacman package files |
+| **Util** | Helpers (size parsing, symlink resolution, safe open, checksums, path globs, atomic writes) |
 
 ## Signature Types
 
@@ -64,7 +67,9 @@ lmd-ng [--config <path>]
   scan <path> [--log-file P]  # On-demand scan (DBS-first, local fallback)
   update                  # Manual signature update
   upgrade [--force]       # Self-upgrade binary from GitHub releases
-  status                  # Display DBS status, signature counts, versions, quarantine, RTP, scheduler
+  status [--json|--verbose|--check]  # Plain-language health report with fixes (--check exit: 0 ok, 1 look, 2 down, 3 could not run)
+  doctor [--test-notify]  # status plus active checks (folders, certs, disk, test scan, test alert)
+  allow file|signature|burst <x> | list | remove <id>  # Leave a file/signature/path alone
   service
     install [dbs|rtp] [--log-file P]  # Install as OS service
     uninstall [dbs|rtp]   # Remove OS service
@@ -73,7 +78,7 @@ lmd-ng [--config <path>]
   quarantine
     list                  # List quarantined files
     add <file>            # Manually quarantine
-    restore <id|path> [--to P] [--force]  # Restore to original path, or export to custom path (--to) keeping evidence; refuses to overwrite without --force
+    restore <id|path> [--to P] [--force] [--allow]  # Restore to original path, or export to custom path (--to) keeping evidence; refuses to overwrite without --force
     remove <id|path>      # Permanently delete (requires --force)
   version
 ```
@@ -131,7 +136,7 @@ Each daemon component has its own log file: `daemon dbs/rtp --log-file` (default
 - Every function must be complete and production-ready. No `// TODO`, `// rest of code`, or placeholder logic.
 
 ### Dependencies
-- Stdlib first. Third-party deps must be justified, widely adopted, CGO-free.
+- Stdlib first. Third-party deps must be justified, widely adopted, CGO-free. Archive formats beyond the stdlib (xz, 7z, rar) use the pure-Go `ulikunitz/xz`, `bodgit/sevenzip` (with its codec libraries) and `nwaples/rardecode/v2`.
 
 ### Build Artifacts
 - Output to `dist/` via Makefile. Integration tests validate compiled binary.
@@ -157,13 +162,17 @@ Each daemon component has its own log file: `daemon dbs/rtp --log-file` (default
 
 ```
 lmd-ng/
-├── cmd/lmd-ng/           # Entry: cobra CLI (main, daemon, scan, update, upgrade, status, service, quarantine, version)
+├── cmd/lmd-ng/           # Entry: cobra CLI (main, daemon, scan, update, upgrade, status, doctor, allow, service, quarantine, version)
 ├── internal/
 │   ├── config/           # Viper YAML config, path resolution, SIGHUP reload
 │   ├── dbs/              # Database Signature Server (TCP/TLS, Unix socket, persistent pooled connections, client)
 │   ├── rtp/              # Real-Time Protector (FS monitor client)
-│   ├── scanner/          # Signature engines, walker, scan coordinator
-│   ├── monitor/          # Platform-specific FS events (darwin/other)
+│   ├── scanner/          # Signature engines, pipeline, walker, scan coordinator (archive/: zip, tar, gz, bz2, xz, 7z, rar)
+│   ├── allowlist/        # Operator allowlist (files, signatures, paths)
+│   ├── status/           # status and doctor reports
+│   ├── throttle/         # Hold background scans while the machine is busy
+│   ├── trust/            # dpkg/pacman package file index
+│   ├── monitor/          # Platform-specific FS events (linux inotify / darwin FSEvents / fsnotify), coalescer, burst check
 │   ├── scheduler/        # Cron-based update + scan scheduling
 │   ├── updater/          # LMD + ClamAV signature download
 │   ├── upgrade/          # Binary self-upgrade (GitHub Releases API, platform-specific swap)

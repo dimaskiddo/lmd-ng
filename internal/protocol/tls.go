@@ -18,6 +18,7 @@ import (
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
+	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
 
 const (
@@ -422,44 +423,15 @@ func generateSignedCert(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, commo
 	return certPEM, keyPEM, nil
 }
 
-// writeCertFiles writes a certificate and key PEM. Each file is written to a
-// temp file and renamed, so a reader never sees a partial file, and the key is
-// created 0600 from the start (WriteFile would keep a looser existing mode).
+// writeCertFiles writes a certificate and key PEM. Each file is replaced
+// atomically, so a reader never sees a half-written one.
 func writeCertFiles(certPath string, certPEM []byte, keyPath string, keyPEM []byte) error {
-	if err := writeFileAtomic(certPath, certPEM, 0o644); err != nil {
+	if err := util.WriteFileAtomic(certPath, certPEM, 0o644); err != nil {
 		return fmt.Errorf("failed to write cert file %s: %w", certPath, err)
 	}
 
-	if err := writeFileAtomic(keyPath, keyPEM, 0o600); err != nil {
+	if err := util.WriteFileAtomic(keyPath, keyPEM, 0o600); err != nil {
 		return fmt.Errorf("failed to write key file %s: %w", keyPath, err)
-	}
-
-	return nil
-}
-
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-
-	tmpPath := tmp.Name()
-
-	_, werr := tmp.Write(data)
-	cerr := tmp.Close()
-	if err := cmp.Or(werr, cerr); err != nil {
-		os.Remove(tmpPath)
-		return err
-	}
-
-	if err := os.Chmod(tmpPath, perm); err != nil {
-		os.Remove(tmpPath)
-		return err
-	}
-
-	if err := os.Rename(tmpPath, path); err != nil {
-		os.Remove(tmpPath)
-		return err
 	}
 
 	return nil

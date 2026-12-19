@@ -120,7 +120,7 @@ func TestScanRejectsNegativeSize(t *testing.T) {
 
 func TestScanRejectsOverMaxFilesize(t *testing.T) {
 	s := newTestServer()
-	s.maxFilesize = 5
+	s.gate = scanner.SizeGate{Max: 5}
 
 	cli, _ := serve(t, s)
 	msgType, _ := scanRequest(t, cli, 10)

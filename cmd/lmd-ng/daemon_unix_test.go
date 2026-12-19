@@ -65,7 +65,7 @@ func TestRunWithReloadRestartsOnValidConfigOnly(t *testing.T) {
 	hup()
 	expect(16)
 
-	writeCfg(t, cfgPath, 0) // invalid: concurrency_limit 0
+	writeCfg(t, cfgPath, -1) // invalid: negative concurrency_limit
 	hup()
 	select {
 	case got := <-starts:

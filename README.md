@@ -9,17 +9,19 @@ A centralized **Database Signature Service (DBS)** loads signature databases int
 ## ✨ Why LMD-NG?
 
 *   **⚡ Client-Server Architecture:** Centralized signature matching via **DBS** (server) while **RTP** and **On-Demand Scan** act as lightweight clients, reducing memory overhead across multiple nodes.
-*   **🕵️ Real-Time Protection:** Native file system monitoring—**FSEvents** on macOS (via CGO/Zig) and **fsnotify** on Linux/Windows.
+*   **🕵️ Real-Time Protection:** Native file system monitoring—**inotify** (scan once a file is closed after writing) on Linux, **FSEvents** on macOS (via CGO/Zig) and **fsnotify** on Windows. A file is scanned once, after it stops changing, so a large upload costs one scan, not hundreds.
 *   **🔍 On-Demand Scanning:** Manual scans of any directory. Scan CLI acts as a DBS client for centralized, in-memory signatures.
 *   **🔄 Intelligent Updates:** Automated signature updates with hot-reload—DBS stays current without restarting active scans.
 *   **⬆️ Self-Upgrade:** One-command binary upgrade from GitHub releases. Downloads, stops services, replaces the binary, restarts — with automatic checksum verification.
-*   **📊 Status Dashboard:** `lmd-ng status` shows DBS reachability, engine signature counts (MD5, SHA256, HEX, RFXN, ClamAV HDB/NDB/MDB), CVD database versions, quarantine count, RTP paths, and scheduler config.
+*   **📦 Archive Scanning:** Looks inside zip, tar, gz, bz2, xz, 7z and rar archives (recognised by content, nested archives included). A detection marks the whole archive, which is quarantined. Password-protected archives are skipped. Limits on depth, size, ratio and time stop archive bombs.
+*   **🎯 Few False Alarms:** Pattern-based (HEX/NDB) matches are reported but never quarantine a file on their own; only exact hash matches do. Wine, Proton and Steam folders only get exact-match signatures, files unchanged since their dpkg/pacman package are trusted, ClamAV's own false-positive lists are honoured, and `lmd-ng allow` clears anything else in one command.
+*   **🪶 Low Footprint:** Event coalescing, hash only what the loaded signatures need, skip files unchanged since the last clean scan, hold background scans while the machine is busy, and run services at low CPU and I/O priority.
+*   **🩺 Plain-Language Status:** `lmd-ng status` says whether you are protected, what is wrong in words anyone can follow, and the command that fixes it. `lmd-ng doctor` tests the setup for real. Both have `--json` and `--check` for scripts.
 *   **📦 Native ClamAV Loader:** Pure Go support for ClamAV databases (`.cvd`, `.cld`, `.ndb`, `.hdb`, `.mdb`). No `libclamav` or `os/exec` dependencies.
 *   **📥 Secure Quarantine:** AES-256-GCM encryption, POSIX attribute preservation, short-ID lookup.
 *   **🔒 Secure Streaming:** TLS mutual authentication over Unix domain sockets or TCP.
-*   **📧 Multi-Channel Alerts:** Email (SMTP), Telegram, Discord, and Slack notifications on quarantine events.
+*   **📧 Calm Multi-Channel Alerts:** Email (SMTP), Telegram, Discord, and Slack. Messages say what happened and what to do, repeats are not re-sent, and a burst becomes one summary. An early warning (alert only) fires when many existing documents change in an unusual way at once.
 *   **📊 Structured Logging:** Go `slog` with lumberjack rotation.
-*   **🚀 Auto-Tuned System Limits:** Automatically optimizes file descriptor limits for heavy scans.
 *   **🌍 Cross-Platform:** Linux, macOS, Windows. No legacy bash dependencies.
 *   **🛠️ Zig CGO Toolchain:** Compiled with `CGO_ENABLED=1` using the **Zig compiler** for reproducible cross-platform builds.
 ---
@@ -171,13 +173,15 @@ Each daemon component writes to its **own log file** (default `<logs_dir>/lmd-ng
 *   **`lmd-ng scan <path>`**: Perform an on-demand scan. Streams data to the local DBS. Uses the main config log path by default; pass `--log-file` to redirect to a separate scan log.
 *   **`lmd-ng update`**: Update signatures and, when something changed, reload the engines in the running DBS.
 *   **`lmd-ng upgrade [--force]`**: Self-upgrade binary from GitHub releases. Without `--force`, exits early if already up-to-date.
-*   **`lmd-ng status`**: Display DBS reachability, signature counts, CVD versions, quarantine, RTP config.
+*   **`lmd-ng status [--json] [--verbose] [--no-color] [--check]`**: Plain-language health report: protected or not, what needs attention and how to fix it. `--check` sets the exit code (0 healthy, 1 worth a look, 2 protection down, 3 the check itself could not run). `--json` keeps stdout pure JSON; log lines go to stderr.
+*   **`lmd-ng doctor [--test-notify]`**: Everything `status` checks, plus real tests: folders writable, certificates, disk space, a scan through the server, and optionally a test alert.
+*   **`lmd-ng allow file|signature|burst|list|remove`**: Tell LMD-NG to leave something alone after a false alarm. `allow file <path>` recognises the exact content, wherever the file goes. It asks for `--yes` when the file matches a known-malware signature or cannot be checked. `quarantine restore <id> --allow` allows the content from the quarantined copy and then restores it. When run as root, LMD-NG ignores an allowlist that is not owned by root or is writable by others.
 *   **`lmd-ng version`**: Display binary version and commit hash.
 
 ### 📥 Quarantine Management
 *   **`lmd-ng quarantine list`**: List all quarantined files.
 *   **`lmd-ng quarantine add <file>`**: Manually move a suspicious file into quarantine.
-*   **`lmd-ng quarantine restore <id|path> [--force]`**: Restore a file to its original location with full attribute preservation. An existing file at the target is never overwritten without `--force`, and a symlink at the target is always refused.
+*   **`lmd-ng quarantine restore <id|path> [--force] [--allow]`**: Restore a file to its original location with full attribute preservation. An existing file at the target is never overwritten without `--force`, and a symlink at the target is always refused.
 *   **`lmd-ng quarantine restore <id|path> --to <path>`**: Export the file to a custom path for analysis. The file **remains in quarantine** (evidence preserved); the original path is recorded in `<path>.original-path.txt`.
 *   **`lmd-ng quarantine remove <id|path>`**: Permanently delete a threat (requires `--force`).
 

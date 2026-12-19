@@ -22,6 +22,7 @@ type fakeImpl struct {
 
 func (f *fakeImpl) Start(ctx context.Context) error { return f.start(ctx, f.m) }
 func (f *fakeImpl) Stop() error                     { return nil }
+func (f *fakeImpl) Info() (string, int)             { return "fake", 0 }
 
 func newTestMonitor(cfg *config.Config, scan ScanFunc, n notifier.Notifier) *Monitor {
 	return &Monitor{
@@ -29,18 +30,30 @@ func newTestMonitor(cfg *config.Config, scan ScanFunc, n notifier.Notifier) *Mon
 		scanFunc: scan,
 		notifier: n,
 		workers:  4,
-		queue:    make(chan func(), eventQueueSize),
+		coal:     newCoalescer(20*time.Millisecond, time.Second, 1000),
+		dirTasks: make(chan func(), dirTaskQueueSize),
 	}
 }
 
-func TestMonitorDrainsBurstWithoutBlockingEventLoop(t *testing.T) {
-	var ran atomic.Int64
-	m := newTestMonitor(&config.Config{}, nil, nil)
+func TestMonitorScansSettledFilesOnceAndStopsCleanly(t *testing.T) {
+	var scans atomic.Int64
+	m := newTestMonitor(&config.Config{}, func(ctx context.Context, p string) ([]*scanner.ScanResult, bool) {
+		scans.Add(1)
+		return nil, false
+	}, nil)
 
-	const events = 5000
+	dir := t.TempDir()
+	files := make([]string, 200)
+	for i := range files {
+		files[i] = filepath.Join(dir, "f"+string(rune('a'+i%26))+string(rune('a'+i/26)))
+		os.WriteFile(files[i], []byte("x"), 0o644)
+	}
+
 	m.impl = &fakeImpl{m: m, start: func(ctx context.Context, m *Monitor) error {
-		for i := 0; i < events; i++ {
-			m.enqueue(ctx, func() { time.Sleep(50 * time.Microsecond); ran.Add(1) })
+		for burst := 0; burst < 5; burst++ {
+			for _, f := range files {
+				m.touch(f)
+			}
 		}
 		<-ctx.Done()
 		return nil
@@ -51,14 +64,15 @@ func TestMonitorDrainsBurstWithoutBlockingEventLoop(t *testing.T) {
 	go func() { done <- m.Start(ctx) }()
 
 	deadline := time.After(10 * time.Second)
-	for ran.Load() < events {
+	for scans.Load() < int64(len(files)) {
 		select {
 		case <-deadline:
-			t.Fatalf("only %d of %d events processed", ran.Load(), events)
+			t.Fatalf("only %d of %d files scanned", scans.Load(), len(files))
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
 
+	time.Sleep(100 * time.Millisecond)
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -70,6 +84,10 @@ func TestMonitorDrainsBurstWithoutBlockingEventLoop(t *testing.T) {
 	case <-waited:
 	case <-time.After(3 * time.Second):
 		t.Fatal("workers did not exit after the event loop returned")
+	}
+
+	if got := scans.Load(); got != int64(len(files)) {
+		t.Errorf("scanned %d times for %d files touched 5 times each; events must coalesce", got, len(files))
 	}
 }
 
@@ -98,12 +116,29 @@ func TestScanNewTreeScansFilesInMovedInDirectory(t *testing.T) {
 		return nil, false
 	}, nil)
 
-	m.scanNewTree(context.Background(), filepath.Join(root, "kit"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m.startWorkers(ctx)
 
+	m.scanTree(ctx, filepath.Join(root, "kit"), time.Time{})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(scanned)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	mu.Lock()
 	sort.Strings(scanned)
 	if len(scanned) != 2 || scanned[0] != "a.php" || scanned[1] != "b.php" {
 		t.Fatalf("scanned %v, want [a.php b.php] (excluded dir skipped)", scanned)
 	}
+	mu.Unlock()
 
 	if !m.ignoredPath(filepath.Join(quarantineDir, "q.quarantined")) {
 		t.Error("files inside the quarantine directory must be ignored")

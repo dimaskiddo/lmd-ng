@@ -3,6 +3,7 @@ package dbs
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -13,8 +14,10 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/dimaskiddo/lmd-ng/internal/allowlist"
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/internal/protocol"
@@ -30,7 +33,8 @@ const (
 	// chunkTimeout bounds a stalled client mid-stream.
 	chunkTimeout = 30 * time.Second
 
-	defaultStreamBufferLimit = 10 * 1024 * 1024
+	// handshakeTimeout bounds the TLS handshake of a new connection.
+	handshakeTimeout = 10 * time.Second
 )
 
 // Server is the centralized Database Signature Service. It loads signature
@@ -42,10 +46,20 @@ type Server struct {
 	engines  []scanner.SignatureEngine
 	mu       sync.RWMutex
 	reloadMu sync.Mutex
+	allowMu  sync.Mutex // serialises allowlist reloads so an older read cannot win
 	wg       sync.WaitGroup
 
 	bufferLimit int64
-	maxFilesize int64
+	gate        scanner.SizeGate
+
+	// cache holds clean verdicts for path scans. generation changes with every
+	// engine reload, which retires them.
+	cache      *scanner.ResultCache
+	generation atomic.Uint64
+	pipeline   *scanner.Pipeline
+	started    time.Time
+
+	allowedFiles, allowedSigs atomic.Int32
 
 	// EngineFactory rebuilds engines from signature databases on disk.
 	// Set by the caller (daemon command) at wiring time.
@@ -55,22 +69,9 @@ type Server struct {
 // NewServer creates a new DBS server. It builds signature engines from the
 // current configuration and prepares the network listener.
 func NewServer(cfg *config.Config, engines []scanner.SignatureEngine) (*Server, error) {
-	bufferLimit := int64(defaultStreamBufferLimit)
-	if cfg.Server.StreamBufferLimit != "" {
-		v, err := util.ParseSizeString(cfg.Server.StreamBufferLimit)
-		if err != nil || v <= 0 {
-			return nil, fmt.Errorf("invalid server.stream_buffer_limit %q", cfg.Server.StreamBufferLimit)
-		}
-		bufferLimit = v
-	}
-
-	var maxFilesize int64
-	if cfg.Scanner.MaxFilesize != "" {
-		v, err := util.ParseSizeString(cfg.Scanner.MaxFilesize)
-		if err != nil {
-			return nil, fmt.Errorf("invalid scanner.max_filesize %q: %w", cfg.Scanner.MaxFilesize, err)
-		}
-		maxFilesize = v
+	bufferLimit, err := cfg.Server.StreamBufferBytes()
+	if err != nil {
+		return nil, err
 	}
 
 	ln, err := newListener(cfg)
@@ -83,10 +84,16 @@ func NewServer(cfg *config.Config, engines []scanner.SignatureEngine) (*Server, 
 		listener:    ln,
 		engines:     engines,
 		bufferLimit: bufferLimit,
-		maxFilesize: maxFilesize,
+		gate:        scanner.NewSizeGate(cfg),
+		cache:       scanner.NewResultCache(cfg.Scanner.CacheSize),
+		pipeline:    scanner.NewPipeline(cfg),
+		started:     time.Now(),
 	}
 
-	// Clean up temp files from prior unclean shutdowns
+	if err := s.ReloadAllowlist(); err != nil {
+		log.Error("Could not load the allowlist, continuing without it", "error", err)
+	}
+
 	s.cleanOrphanTempFiles()
 
 	return s, nil
@@ -151,6 +158,28 @@ func (s *Server) Shutdown() {
 	log.Info("DBS server shut down successfully")
 }
 
+// ReloadAllowlist re-reads the allowlist file. A bad file leaves the previous
+// list in force. Cached clean verdicts are retired, because removing an entry
+// can make a cached file reportable again.
+func (s *Server) ReloadAllowlist() error {
+	s.allowMu.Lock()
+	defer s.allowMu.Unlock()
+
+	data, err := allowlist.Load(allowlist.Path(s.cfg))
+	if err != nil {
+		return err
+	}
+
+	s.pipeline.SetAllowlist(data.Matcher())
+	s.generation.Add(1)
+	s.allowedFiles.Store(int32(len(data.Files)))
+	s.allowedSigs.Store(int32(len(data.Signatures)))
+
+	log.Info("Allowlist loaded", "files", len(data.Files), "signatures", len(data.Signatures))
+
+	return nil
+}
+
 // ReloadEngines rebuilds all signature engines from their database files.
 // Active scans continue using the old engines; new scans pick up fresh ones.
 func (s *Server) ReloadEngines() error {
@@ -170,6 +199,7 @@ func (s *Server) ReloadEngines() error {
 
 	s.mu.Lock()
 	s.engines = newEngines
+	s.generation.Add(1)
 	s.mu.Unlock()
 
 	// Hint Go GC to collect old engine data promptly
@@ -241,8 +271,28 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 	stop := context.AfterFunc(ctx, func() { conn.SetReadDeadline(time.Unix(1, 0)) })
 	defer stop()
 
+	// A peer that opens a connection and says nothing must not hold it for the
+	// idle timeout.
+	if tc, ok := conn.(*tls.Conn); ok {
+		hctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+		err := tc.HandshakeContext(hctx)
+
+		cancel()
+
+		if err != nil {
+			log.Debug("TLS handshake with client failed", "error", err)
+			return
+		}
+	}
+
 	for {
 		if err := conn.SetReadDeadline(time.Now().Add(idleTimeout)); err != nil {
+			return
+		}
+
+		// The shutdown wake-up above set a past deadline that the line before
+		// just replaced.
+		if ctx.Err() != nil {
 			return
 		}
 
@@ -270,11 +320,22 @@ func (s *Server) dispatch(ctx context.Context, conn net.Conn, msgType byte, payl
 	case protocol.MsgScanRequest:
 		return s.handleScanRequest(ctx, conn, payload)
 
+	case protocol.MsgScanPathRequest:
+		return s.handleScanPath(ctx, conn, payload)
+
 	case protocol.MsgPing:
 		return s.reply(conn, protocol.MsgPong, nil)
 
 	case protocol.MsgReloadSignatures:
 		return s.handleReloadRequest(conn)
+
+	case protocol.MsgReloadAllowlist:
+		if err := s.ReloadAllowlist(); err != nil {
+			s.sendError(conn, fmt.Sprintf("allowlist reload failed: %v", err))
+			return true
+		}
+
+		return s.reply(conn, protocol.MsgReloadAck, nil)
 
 	case protocol.MsgStatusRequest:
 		return s.handleStatusRequest(conn)
@@ -304,8 +365,10 @@ func (s *Server) handleScanRequest(ctx context.Context, conn net.Conn, requestPa
 		return false
 	}
 
-	if s.maxFilesize > 0 && req.FileSize > s.maxFilesize {
-		s.sendError(conn, fmt.Sprintf("file size %d exceeds max_filesize %d", req.FileSize, s.maxFilesize))
+	// The content has not arrived yet, so only the largest size any file may
+	// have can be enforced here; the client already checked the format.
+	if ceiling := s.gate.Ceiling(); ceiling > 0 && req.FileSize > ceiling {
+		s.sendError(conn, fmt.Sprintf("file size %d exceeds max_filesize %d", req.FileSize, ceiling))
 		return false
 	}
 
@@ -401,11 +464,70 @@ stream:
 	// Scanning can outlast the idle timeout; the next frame read resets it.
 	conn.SetReadDeadline(time.Time{})
 
-	allResults, scanErr := scanner.ScanDataWithEngines(ctx, s.getEngines(), data, req.FilePath)
-	if scanErr != nil {
-		log.Error("Scan failed", "file", req.FilePath, "error", scanErr)
-		s.sendError(conn, fmt.Sprintf("scan failed: %v", scanErr))
+	_, ok := s.scanAndReply(ctx, conn, data, req.FilePath)
+
+	return ok
+}
+
+// handleScanPath scans a file the server opens itself. That saves reading the
+// file twice and pushing it through TLS, which dominates the cost of a clean
+// scan of a large file. It is only offered on the local unix socket.
+func (s *Server) handleScanPath(ctx context.Context, conn net.Conn, payload []byte) bool {
+	if !s.cfg.Server.AllowPathScan || conn.LocalAddr().Network() != "unix" {
+		s.sendError(conn, protocol.PathScanUnsupported)
+		return true
+	}
+
+	path := string(payload)
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		s.sendError(conn, "invalid scan request: path must be absolute and clean")
 		return false
+	}
+
+	file, info, err := util.OpenRegular(path)
+	if err != nil {
+		if errors.Is(err, util.ErrNotRegular) {
+			log.Debug("Skipping non-regular file", "file", path, "error", err)
+			return s.reply(conn, protocol.MsgScanResult, protocol.EncodeScanResult(&protocol.ScanResultMessage{}))
+		}
+
+		// A file the client can see but this process cannot open (another mount
+		// namespace, missing permission) must not pass as clean: the client
+		// streams it instead.
+		s.sendError(conn, fmt.Sprintf("%s: %v", protocol.PathUnavailable, err))
+		return true
+	}
+	defer file.Close()
+
+	if !s.gate.Allow(info.Size(), func() []byte { return scanner.HeadAt(file) }) {
+		log.Debug("Skipping file due to max_filesize", "file", path, "size", info.Size())
+		return s.reply(conn, protocol.MsgScanResult, protocol.EncodeScanResult(&protocol.ScanResultMessage{}))
+	}
+
+	gen := s.generation.Load()
+	key, cacheable := scanner.KeyOf(info)
+
+	if cacheable && s.cache.Clean(key, gen) {
+		log.Debug("Unchanged since last clean scan", "file", path)
+		return s.reply(conn, protocol.MsgScanResult, protocol.EncodeScanResult(&protocol.ScanResultMessage{}))
+	}
+
+	results, ok := s.scanAndReply(ctx, conn, file, path)
+	if ok && cacheable && len(results) == 0 && s.pipeline.PathNeutral(path) {
+		s.cache.MarkClean(key, gen)
+	}
+
+	return ok
+}
+
+// scanAndReply runs the engines on data and writes the result frame. It
+// returns the detections and whether the reply was written.
+func (s *Server) scanAndReply(ctx context.Context, conn net.Conn, data io.ReadSeeker, filePath string) ([]*scanner.ScanResult, bool) {
+	allResults, scanErr := s.pipeline.Scan(ctx, s.getEngines(), data, filePath)
+	if scanErr != nil {
+		log.Error("Scan failed", "file", filePath, "error", scanErr)
+		s.sendError(conn, fmt.Sprintf("scan failed: %v", scanErr))
+		return nil, false
 	}
 
 	resultMsg := &protocol.ScanResultMessage{
@@ -427,7 +549,7 @@ stream:
 			"detection_id", r.DetectionID)
 	}
 
-	return s.reply(conn, protocol.MsgScanResult, protocol.EncodeScanResult(resultMsg))
+	return allResults, s.reply(conn, protocol.MsgScanResult, protocol.EncodeScanResult(resultMsg))
 }
 
 // handleReloadRequest processes a signature reload request from a client
@@ -463,12 +585,14 @@ func (s *Server) handleStatusRequest(conn net.Conn) bool {
 			data.SignatureCounts["HEX Patterns"] += e.HEXCount()
 			data.SignatureCounts["RFXN Signatures"] += e.RFXNCount()
 			totalSigs += e.MD5Count() + e.SHA256Count() + e.HEXCount() + e.RFXNCount()
+			data.WeakSignaturesSkips += e.WeakSkipped()
 
 		case *scanner.ClamAVSignatureEngine:
 			data.SignatureCounts["HDB Signatures"] += e.HDBCount()
 			data.SignatureCounts["NDB Signatures"] += e.NDBCount()
 			data.SignatureCounts["MDB Signatures"] += e.MDBCount()
 			totalSigs += e.TotalSignatures()
+			data.WeakSignaturesSkips += e.WeakSkipped()
 
 			if cvdVersions := e.CVDVersions(); len(cvdVersions) > 0 {
 				data.CVDDatabaseVersions = cvdVersions
@@ -476,6 +600,12 @@ func (s *Server) handleStatusRequest(conn net.Conn) bool {
 		}
 	}
 	data.SignatureCounts["Total"] = totalSigs
+
+	archives := s.pipeline.ArchiveCounters()
+	data.ArchivesScanned, data.ArchivesPassworded, data.ArchivesPartial = archives.Scanned, archives.PasswordProtected, archives.Partial
+	data.CacheHits, data.CacheMisses = s.cache.Stats()
+	data.AllowedFiles, data.AllowedSignatures = int(s.allowedFiles.Load()), int(s.allowedSigs.Load())
+	data.UptimeSeconds = int64(time.Since(s.started).Seconds())
 
 	payload, err := protocol.EncodeStatusData(data)
 	if err != nil {
