@@ -223,9 +223,9 @@ func ReadCVDHeader(path string) (*CVDHeader, error) {
 }
 
 // VerifyCVD checks that the file starts with a valid header and, when
-// checkDigest is set (for a .cvd), that the payload matches the MD5 the header
-// states. That catches a truncated or damaged download before it is used.
-func VerifyCVD(path string, checkDigest bool) error {
+// authenticate is set (for a .cvd), that the payload matches the header's MD5
+// and that ClamAV signed that MD5. That refuses a damaged download and a forged one.
+func VerifyCVD(path string, authenticate bool) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -237,16 +237,16 @@ func VerifyCVD(path string, checkDigest bool) error {
 		return fmt.Errorf("%s: %w", path, err)
 	}
 
-	if !checkDigest {
+	if !authenticate {
 		return nil
 	}
 
-	return verifyPayload(f, hdr)
+	return verifyCVD(f, hdr)
 }
 
-// verifyPayload hashes the rest of f, which must be positioned after the
-// header, and compares it with the header's MD5.
-func verifyPayload(f io.Reader, hdr *CVDHeader) error {
+// verifyCVD hashes the rest of f, which must be positioned after the header,
+// compares it with the header's MD5, and checks ClamAV's signature of that MD5.
+func verifyCVD(f io.Reader, hdr *CVDHeader) error {
 	h := md5.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return fmt.Errorf("failed to read the database: %w", err)
@@ -256,13 +256,14 @@ func verifyPayload(f io.Reader, hdr *CVDHeader) error {
 		return fmt.Errorf("database is damaged or incomplete: checksum %s does not match the header's %s", got, hdr.MD5Sum)
 	}
 
-	return nil
+	return verifyDSig(cvdKey, hdr.MD5Sum, hdr.DSig)
 }
 
 // loadCVD loads signatures from a single .cvd or .cld container file.
-// The CVD format: 512-byte text header + tar.gz payload. A .cvd is checked
-// against its header digest first, so a damaged one is refused before any of
-// it is loaded.
+// The CVD format: 512-byte text header + tar.gz payload. A .cvd must carry
+// ClamAV's signature and match its header digest, so a forged or damaged one
+// is refused before any of it is loaded. A .cld is built locally by
+// ClamAV's updater, so it has no signature to check.
 func (db *ClamAVSignatureDB) loadCVD(filePath string) error {
 	file, err := os.Open(filePath)
 	if err != nil {
@@ -270,8 +271,10 @@ func (db *ClamAVSignatureDB) loadCVD(filePath string) error {
 	}
 	defer file.Close()
 
+	isCVD := strings.EqualFold(filepath.Ext(filePath), ".cvd")
+
 	cvdHeader, err := readCVDHeader(file)
-	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+	if err != nil && (isCVD || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)) {
 		return fmt.Errorf("failed to read CVD header from %s: %w", filePath, err)
 	}
 
@@ -285,8 +288,8 @@ func (db *ClamAVSignatureDB) loadCVD(filePath string) error {
 			"flevel", cvdHeader.FLevel,
 			"builder", cvdHeader.Builder)
 
-		if strings.EqualFold(filepath.Ext(filePath), ".cvd") {
-			if err := verifyPayload(file, cvdHeader); err != nil {
+		if isCVD {
+			if err := verifyCVD(file, cvdHeader); err != nil {
 				return fmt.Errorf("%s: %w", filePath, err)
 			}
 

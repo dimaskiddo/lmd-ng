@@ -3,6 +3,7 @@ package trust
 import (
 	"compress/gzip"
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/hex"
 	"os"
 	"path/filepath"
@@ -15,6 +16,15 @@ func sum(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
+func sum256(s string) string {
+	h := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(h[:])
+}
+
+func installed(name, arch string) string {
+	return "Package: " + name + "\nVersion: 1.0\nArchitecture: " + arch + "\nStatus: install ok installed\nDescription: x\n more text\n\n"
+}
+
 func fixture(t *testing.T) *Index {
 	t.Helper()
 
@@ -24,7 +34,7 @@ func fixture(t *testing.T) *Index {
 	os.MkdirAll(info, 0o755)
 	os.WriteFile(filepath.Join(info, "wine:amd64.md5sums"),
 		[]byte(sum("kernel32 body")+"  usr/lib/x86_64-linux-gnu/wine/kernel32.dll\n"+sum("ls body")+"  bin/ls\n"), 0o644)
-	os.WriteFile(filepath.Join(root, "status"), []byte("Package: wine\n"), 0o644)
+	os.WriteFile(filepath.Join(root, "status"), []byte(installed("wine", "amd64")), 0o644)
 
 	pac := filepath.Join(root, "local", "wine-9-1")
 	os.MkdirAll(pac, 0o755)
@@ -34,11 +44,18 @@ func fixture(t *testing.T) *Index {
 	gz.Close()
 	f.Close()
 
-	return NewWithRoots(info, filepath.Join(root, "status"), filepath.Join(root, "local"))
+	return NewWithRoots(Roots{DpkgInfo: info, DpkgStatus: filepath.Join(root, "status"), PacmanLocal: filepath.Join(root, "local")})
 }
 
-func md5Of(content string) func() (string, error) {
-	return func() (string, error) { return sum(content), nil }
+// md5Of answers with the digest of content in whichever algorithm the index asks for.
+func md5Of(content string) func(Alg) (string, error) {
+	return func(a Alg) (string, error) {
+		if a == SHA256 {
+			return sum256(content), nil
+		}
+
+		return sum(content), nil
+	}
 }
 
 func TestVerifiedMatchesUnmodifiedPackageFilesOnly(t *testing.T) {
@@ -70,7 +87,7 @@ func TestVerifiedHashesOnlyKnownPaths(t *testing.T) {
 	x := fixture(t)
 
 	called := false
-	x.Verified("/var/www/upload.php", func() (string, error) { called = true; return "", nil })
+	x.Verified("/var/www/upload.php", func(Alg) (string, error) { called = true; return "", nil })
 
 	if called {
 		t.Error("the file must not be hashed when no package owns the path")
@@ -84,9 +101,10 @@ func TestIndexFollowsPackageDatabaseChanges(t *testing.T) {
 		t.Fatal("unknown file trusted")
 	}
 
-	os.WriteFile(filepath.Join(x.dpkgInfo, "newpkg.md5sums"), []byte(sum("new")+"  usr/bin/new-tool\n"), 0o644)
+	os.WriteFile(filepath.Join(x.roots.DpkgInfo, "newpkg.md5sums"), []byte(sum("new")+"  usr/bin/new-tool\n"), 0o644)
+	os.WriteFile(x.roots.DpkgStatus, []byte(installed("wine", "amd64")+installed("newpkg", "all")), 0o644)
 	future := x.cur.Load().stamp.Add(2 * recheckEvery)
-	os.Chtimes(x.dpkgStatus, future, future)
+	os.Chtimes(x.roots.DpkgStatus, future, future)
 	x.checked.Add(-int64(2 * recheckEvery))
 
 	if !x.Verified("/usr/bin/new-tool", md5Of("new")) {
@@ -141,11 +159,127 @@ func TestReadersKeepUsingTheOldIndexWhileItIsRebuilt(t *testing.T) {
 func TestADamagedPacmanListIsSkippedNotFatal(t *testing.T) {
 	x := fixture(t)
 
-	bad := filepath.Join(filepath.Dir(x.dpkgStatus), "local", "broken-1")
+	bad := filepath.Join(filepath.Dir(x.roots.DpkgStatus), "local", "broken-1")
 	os.MkdirAll(bad, 0o755)
 	os.WriteFile(filepath.Join(bad, "mtree"), []byte("not gzip at all"), 0o644)
 
 	if !x.Verified("/usr/lib/x86_64-linux-gnu/wine/kernel32.dll", md5Of("kernel32 body")) {
 		t.Error("one damaged list must not hide the others")
+	}
+}
+
+// dpkgIndex builds an index over a status file and the given md5sums lists.
+func dpkgIndex(t *testing.T, status string, lists map[string]string) *Index {
+	t.Helper()
+
+	root := t.TempDir()
+	info := filepath.Join(root, "info")
+
+	if err := os.MkdirAll(info, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, body := range lists {
+		if err := os.WriteFile(filepath.Join(info, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(root, "status"), []byte(status), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	return NewWithRoots(Roots{DpkgInfo: info, DpkgStatus: filepath.Join(root, "status")})
+}
+
+func TestDpkgListsOfRemovedOrUnknownPackagesAreNotTrusted(t *testing.T) {
+	status := installed("kept", "amd64") +
+		"Package: removed\nVersion: 1\nStatus: deinstall ok config-files\n\n" +
+		"Package: purged\nVersion: 1\nStatus: purge ok not-installed\n\n" +
+		"Package: noversion\nStatus: install ok installed\n\n"
+
+	lists := map[string]string{}
+	for _, n := range []string{"kept", "removed", "purged", "noversion", "orphan"} {
+		lists[n+".md5sums"] = sum(n) + "  usr/bin/" + n + "\n"
+	}
+
+	x := dpkgIndex(t, status, lists)
+
+	for name, want := range map[string]bool{"kept": true, "removed": false, "purged": false, "noversion": false, "orphan": false} {
+		if got := x.Verified("/usr/bin/"+name, md5Of(name)); got != want {
+			t.Errorf("%s trusted = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestDpkgListsAreFoundByNameOrNameAndArchitecture(t *testing.T) {
+	status := installed("plain", "amd64") + installed("multi", "i386") + installed("other", "amd64")
+
+	x := dpkgIndex(t, status, map[string]string{
+		"plain.md5sums":       sum("plain") + "  usr/bin/plain\n",
+		"multi:i386.md5sums":  sum("multi") + "  usr/bin/multi\n",
+		"other:arm64.md5sums": sum("other") + "  usr/bin/other\n",
+	})
+
+	for name, want := range map[string]bool{"plain": true, "multi": true, "other": false} {
+		if got := x.Verified("/usr/bin/"+name, md5Of(name)); got != want {
+			t.Errorf("%s trusted = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestDpkgStatusWithoutAStatusFieldCountsAsInstalled(t *testing.T) {
+	x := dpkgIndex(t, "Package: bare\nVersion: 2\n", map[string]string{"bare.md5sums": sum("bare") + "  usr/bin/bare\n"})
+
+	if !x.Verified("/usr/bin/bare", md5Of("bare")) {
+		t.Error("a package paragraph with no Status line is taken as installed")
+	}
+}
+
+func TestDpkgStatusDirHoldsPackagesAndTheirLists(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "status.d")
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "base-files"), []byte(installed("base-files", "amd64")), 0o644)
+	os.WriteFile(filepath.Join(dir, "base-files.md5sums"), []byte(sum("issue")+"  etc/issue\n"), 0o644)
+
+	x := NewWithRoots(Roots{DpkgStatusDir: dir})
+
+	if !x.Verified("/etc/issue", md5Of("issue")) {
+		t.Error("distroless layout (status.d) must be read")
+	}
+}
+
+func TestSHA256RecordsAreComparedWithSHA256(t *testing.T) {
+	x := &Index{}
+	x.cur.Store(&snapshot{files: map[string]record{}})
+
+	rec, ok := newRecord(SHA256, sum256("body"))
+	if !ok {
+		t.Fatal("valid record refused")
+	}
+
+	x.cur.Load().files["/usr/bin/x"] = rec
+	x.checked.Store(time.Now().UnixNano())
+
+	var asked []Alg
+
+	probe := func(content string) func(Alg) (string, error) {
+		return func(a Alg) (string, error) {
+			asked = append(asked, a)
+			return md5Of(content)(a)
+		}
+	}
+
+	if !x.Verified("/usr/bin/x", probe("body")) || x.Verified("/usr/bin/x", probe("body2")) {
+		t.Error("SHA-256 record: right content must verify, other content must not")
+	}
+
+	if len(asked) != 2 || asked[0] != SHA256 {
+		t.Errorf("the index must ask for the digest the package recorded, asked %v", asked)
+	}
+
+	if _, ok := newRecord(SHA256, sum("short")); ok {
+		t.Error("an MD5-length value must not become a SHA-256 record")
 	}
 }

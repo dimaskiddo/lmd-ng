@@ -1,9 +1,11 @@
 package quarantine
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -328,7 +330,7 @@ func TestConcurrentLargeArchivesAreBothQuarantined(t *testing.T) {
 	e := newEnv(t, true)
 	e.qm.cfg.MaxFileSize = "100M"
 
-	content := strings.Repeat("A", bigFileThreshold+1<<20)
+	content := strings.Repeat("A", 5<<20)
 	paths := []string{e.write(t, "one.zip", content), e.write(t, "two.zip", content)}
 
 	var wg sync.WaitGroup
@@ -387,48 +389,6 @@ func TestDigestHashesThePlaintextFromQuarantine(t *testing.T) {
 	}
 }
 
-func TestLargeEncryptionWaitsForTheSlotAndHonoursTheContext(t *testing.T) {
-	e := newEnv(t, true)
-	e.qm.cfg.MaxFileSize = "100M"
-
-	big := e.write(t, "big.zip", strings.Repeat("A", bigFileThreshold+1<<20))
-
-	e.qm.big <- struct{}{} // another large quarantine is in progress
-
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	defer cancel()
-
-	if _, err := e.qm.Quarantine(ctx, big, "Sig", "LMD"); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("err = %v, want to wait for the slot and give up with the context", err)
-	}
-
-	if _, err := os.Stat(big); err != nil {
-		t.Fatal("the file must stay in place when the quarantine gave up")
-	}
-
-	<-e.qm.big
-
-	if _, err := e.qm.Quarantine(context.Background(), big, "Sig", "LMD"); err != nil {
-		t.Fatalf("quarantine after the slot freed: %v", err)
-	}
-}
-
-func TestUnencryptedQuarantineDoesNotNeedTheSlot(t *testing.T) {
-	e := newEnv(t, false)
-	e.qm.cfg.MaxFileSize = "100M"
-
-	big := e.write(t, "big.zip", strings.Repeat("A", bigFileThreshold+1<<20))
-
-	e.qm.big <- struct{}{}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	if _, err := e.qm.Quarantine(ctx, big, "Sig", "LMD"); err != nil {
-		t.Fatalf("streaming quarantine blocked by the encryption slot: %v", err)
-	}
-}
-
 func TestLeftoverStagingFilesAreSweptButFreshOnesAreKept(t *testing.T) {
 	e := newEnv(t, false)
 	os.MkdirAll(e.qDir, 0o700)
@@ -466,5 +426,157 @@ func TestQuarantineRefusesAnUnsetSizeLimit(t *testing.T) {
 
 	if _, err := e.qm.Quarantine(context.Background(), e.write(t, "a.php", "x"), "Sig", "LMD"); err == nil {
 		t.Fatal("an empty max_file_size must be an error, not a silent default")
+	}
+}
+
+func TestEncryptedFilesBeyondOldMemoryLimitsRoundTrip(t *testing.T) {
+	e := newEnv(t, true)
+	e.qm.cfg.MaxFileSize = "100M"
+
+	content := bytes.Repeat([]byte("0123456789abcdef"), 6<<20/16+3)
+	orig := e.write(t, "big.bin", string(content))
+
+	qPath, err := e.qm.Quarantine(context.Background(), orig, "Sig", "LMD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	meta, err := readMetadata(qPath)
+	if err != nil || meta.ChunkSize != chunkSize || len(meta.Nonce) != 0 || !meta.encrypted() {
+		t.Fatalf("metadata = %+v, %v; want the streamed format", meta, err)
+	}
+
+	d, err := e.qm.Digest(qPath)
+	if want := sha256.Sum256(content); err != nil || d.SHA256 != hex.EncodeToString(want[:]) || d.Size != int64(len(content)) {
+		t.Fatalf("digest = %+v, %v", d, err)
+	}
+
+	restored, err := e.qm.Restore(context.Background(), qPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got, _ := os.ReadFile(restored); !bytes.Equal(got, content) {
+		t.Fatal("restored content differs")
+	}
+}
+
+func TestDamagedEncryptedEntryIsNotRestored(t *testing.T) {
+	e := newEnv(t, true)
+	orig := e.write(t, "evil.php", strings.Repeat("payload ", 40000))
+
+	qPath, err := e.qm.Quarantine(context.Background(), orig, "Sig", "LMD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(qPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	data, _ := os.ReadFile(qPath)
+	data[len(data)-20] ^= 1
+
+	if err := os.WriteFile(qPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.qm.Restore(context.Background(), qPath, false); !errors.Is(err, errDamaged) {
+		t.Fatalf("err = %v, want errDamaged", err)
+	}
+
+	if _, err := os.Stat(orig); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a half-decrypted file was left at the original path")
+	}
+
+	if entries, _ := os.ReadDir(e.workDir); len(entries) != 0 {
+		t.Fatalf("restore left files behind: %v", entries)
+	}
+
+	if info, err := os.Stat(qPath); err != nil || info.Mode().Perm() != filePerm {
+		t.Fatalf("the entry must stay, locked down: %v %v", info, err)
+	}
+}
+
+func TestUnsupportedChunkSizeInMetadataIsRefused(t *testing.T) {
+	e := newEnv(t, true)
+
+	qPath, err := e.qm.Quarantine(context.Background(), e.write(t, "a.php", "x"), "Sig", "LMD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	meta, _ := readMetadata(qPath)
+	meta.ChunkSize = 1 << 30
+
+	raw, _ := json.Marshal(meta)
+	if err := os.WriteFile(qPath+metadataSuffix, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.qm.Digest(qPath); err == nil || !strings.Contains(err.Error(), "chunk size") {
+		t.Fatalf("err = %v, want an unsupported chunk size error", err)
+	}
+}
+
+// writeLegacy stores content the way versions before streaming did: one
+// AES-GCM seal of the whole file.
+func writeLegacy(t *testing.T, e *env, content string) string {
+	t.Helper()
+
+	aead, wrapped, err := newFileKey(deriveMasterKey(e.qm.cfg.EncryptionKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nonce := randomBytes(aead.NonceSize())
+
+	if err := os.MkdirAll(e.qDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	qPath := filepath.Join(e.qDir, "old.php.00112233445566778899aabbccddeeff"+quarantinedSuffix)
+	if err := os.WriteFile(qPath, aead.Seal(nil, nonce, []byte(content), nil), 0o000); err != nil {
+		t.Fatal(err)
+	}
+
+	meta := Metadata{
+		OriginalPath: filepath.Join(e.workDir, "old.php"), QuarantinePath: qPath, FileMode: 0o640,
+		FileSize: int64(len(content)), EncryptionKey: wrapped, Nonce: nonce,
+	}
+
+	raw, _ := json.Marshal(meta)
+	if err := os.WriteFile(qPath+metadataSuffix, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	return qPath
+}
+
+func TestEntriesFromBeforeStreamingStillRestore(t *testing.T) {
+	e := newEnv(t, true)
+	qPath := writeLegacy(t, e, "old malware")
+
+	d, err := e.qm.Digest(qPath)
+	if want := sha256.Sum256([]byte("old malware")); err != nil || d.SHA256 != hex.EncodeToString(want[:]) {
+		t.Fatalf("digest = %+v, %v", d, err)
+	}
+
+	restored, err := e.qm.Restore(context.Background(), qPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got, _ := os.ReadFile(restored); string(got) != "old malware" {
+		t.Fatalf("restored %q", got)
+	}
+}
+
+func TestEntriesFromBeforeStreamingKeepTheirMemoryBound(t *testing.T) {
+	e := newEnv(t, true)
+	qPath := writeLegacy(t, e, strings.Repeat("A", 2<<20))
+
+	if _, err := e.qm.Digest(qPath); !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("err = %v, want ErrFileTooLarge for a whole-file entry over max_file_size", err)
 	}
 }

@@ -141,7 +141,8 @@ func TestPipelineTrustsUnmodifiedPackageFilesOnlyForPatternMatches(t *testing.T)
 	os.WriteFile(filepath.Join(info, "pkg.md5sums"), []byte(hex.EncodeToString(sum[:])+"  usr/lib/libstock.so\n"), 0o644)
 
 	p := NewPipeline(&config.Config{})
-	p.trust = trust.NewWithRoots(info, filepath.Join(root, "status"), "")
+	os.WriteFile(filepath.Join(root, "status"), []byte("Package: pkg\nVersion: 1\nStatus: install ok installed\n"), 0o644)
+	p.trust = trust.NewWithRoots(trust.Roots{DpkgInfo: info, DpkgStatus: filepath.Join(root, "status")})
 
 	run := func(e SignatureEngine, content, path string) []*ScanResult {
 		res, err := p.Scan(context.Background(), []SignatureEngine{e}, bytes.NewReader([]byte(content)), path)

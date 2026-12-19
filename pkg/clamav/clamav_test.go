@@ -41,7 +41,7 @@ func writeCVDFiles(t *testing.T, dir, name string, version int, files map[string
 	}
 
 	sum := md5.Sum(payload.Bytes())
-	header := fmt.Sprintf("ClamAV-VDB:01 Jan 2026 00-00 +0000:%d:1:90:%x:dsig:builder:1767225600", version, sum)
+	header := fmt.Sprintf("ClamAV-VDB:01 Jan 2026 00-00 +0000:%d:1:90:%x:%s:builder:1767225600", version, sum, signMD5(t, fmt.Sprintf("%x", sum)))
 	data := append([]byte(header), bytes.Repeat([]byte{0}, 512-len(header))...)
 	data = append(data, payload.Bytes()...)
 

@@ -80,12 +80,16 @@ type Metadata struct {
 
 	QuarantinedAt time.Time `json:"quarantined_at"`
 
+	// EncryptionKey is the file key wrapped with the master key. ChunkSize marks
+	// the streamed format; entries from older versions carry a single Nonce for
+	// the whole file instead.
 	EncryptionKey []byte `json:"encryption_key,omitempty"`
+	ChunkSize     int    `json:"chunk_size,omitempty"`
 	Nonce         []byte `json:"nonce,omitempty"`
 }
 
 func (m *Metadata) encrypted() bool {
-	return len(m.EncryptionKey) > 0 && len(m.Nonce) > 0
+	return len(m.EncryptionKey) > 0 && (m.ChunkSize > 0 || len(m.Nonce) > 0)
 }
 
 // ListEntry is a summary of a single quarantined file returned by List.
@@ -117,21 +121,14 @@ type QuarantineManager struct {
 	cfg *config.QuarantineConfig
 
 	warnKeyOnce, sweepOnce sync.Once
-
-	// big admits one large encryption at a time: encryption holds the whole
-	// file in memory, so a burst of big archives must not do it all at once.
-	big chan struct{}
 }
-
-// bigFileThreshold is the size from which encrypting a file takes the big slot.
-const bigFileThreshold = 16 << 20
 
 // staleStaging is how old a leftover staging file must be before it is removed.
 const staleStaging = time.Hour
 
 // NewQuarantineManager creates a new QuarantineManager.
 func NewQuarantineManager(cfg *config.QuarantineConfig) *QuarantineManager {
-	return &QuarantineManager{cfg: cfg, big: make(chan struct{}, 1)}
+	return &QuarantineManager{cfg: cfg}
 }
 
 // maxFileSize returns the configured quarantine file size limit in bytes.
@@ -201,16 +198,6 @@ func (qm *QuarantineManager) Quarantine(ctx context.Context, filePath string, de
 
 	if info.Size() > maxSize {
 		return "", fmt.Errorf("file %s is %d bytes, exceeds quarantine max_file_size (%d): %w", resolved, info.Size(), maxSize, ErrFileTooLarge)
-	}
-
-	if qm.cfg.EnableEncryption && info.Size() > bigFileThreshold {
-		select {
-		case qm.big <- struct{}{}:
-			defer func() { <-qm.big }()
-
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
 	}
 
 	originalPath := canonicalPath(resolved)
@@ -305,7 +292,13 @@ func (qm *QuarantineManager) stage(src io.Reader, maxSize int64, metadata *Metad
 		return "", err
 	}
 
+	// One byte more than the limit tells a file that grew from one that fits.
 	limited := io.LimitReader(src, maxSize+1)
+
+	var (
+		n       int64
+		copyErr error
+	)
 
 	if qm.cfg.EnableEncryption {
 		if qm.cfg.EncryptionKey == "" {
@@ -318,36 +311,23 @@ func (qm *QuarantineManager) stage(src io.Reader, maxSize int64, metadata *Metad
 			})
 		}
 
-		plaintext, err := io.ReadAll(limited)
+		aead, wrappedKey, err := newFileKey(deriveMasterKey(qm.cfg.EncryptionKey))
 		if err != nil {
-			return fail(fmt.Errorf("failed to read file for quarantine: %w", err))
+			return fail(err)
 		}
 
-		if int64(len(plaintext)) > maxSize {
-			return fail(fmt.Errorf("file grew beyond quarantine max_file_size (%d): %w", maxSize, ErrFileTooLarge))
-		}
-
-		sealed, wrappedKey, nonce, sealErr := sealWithFreshKey(plaintext, deriveMasterKey(qm.cfg.EncryptionKey))
-		if sealErr != nil {
-			log.Error("Failed to encrypt file, quarantining unencrypted", "error", sealErr)
-			sealed = plaintext
-		} else {
-			metadata.EncryptionKey = wrappedKey
-			metadata.Nonce = nonce
-		}
-
-		if _, err := tmp.Write(sealed); err != nil {
-			return fail(fmt.Errorf("failed to write quarantined data: %w", err))
-		}
+		metadata.EncryptionKey, metadata.ChunkSize = wrappedKey, chunkSize
+		n, copyErr = sealStream(tmp, limited, aead)
 	} else {
-		n, err := io.Copy(tmp, limited)
-		if err != nil {
-			return fail(fmt.Errorf("failed to copy file into quarantine: %w", err))
-		}
+		n, copyErr = io.Copy(tmp, limited)
+	}
 
-		if n > maxSize {
-			return fail(fmt.Errorf("file grew beyond quarantine max_file_size (%d): %w", maxSize, ErrFileTooLarge))
-		}
+	if copyErr != nil {
+		return fail(fmt.Errorf("failed to copy file into quarantine: %w", copyErr))
+	}
+
+	if n > maxSize {
+		return fail(fmt.Errorf("file grew beyond quarantine max_file_size (%d): %w", maxSize, ErrFileTooLarge))
 	}
 
 	// A Sync or Close failure here means the data may not be on disk, and the
@@ -457,11 +437,6 @@ func (qm *QuarantineManager) ExportTo(ctx context.Context, quarantinePath, destP
 // openPlain returns the plaintext of a quarantined file. The caller must call
 // release, which locks the file down again.
 func (qm *QuarantineManager) openPlain(quarantinePath string, metadata *Metadata) (plain io.Reader, release func(), err error) {
-	maxSize, err := qm.maxFileSize()
-	if err != nil {
-		return nil, nil, err
-	}
-
 	// The file is locked down (mode 000) at rest.
 	if err := os.Chmod(quarantinePath, 0o400); err != nil {
 		return nil, nil, fmt.Errorf("failed to grant read permission on quarantined file: %w", err)
@@ -488,15 +463,6 @@ func (qm *QuarantineManager) openPlain(quarantinePath string, metadata *Metadata
 		return fail(fmt.Errorf("failed to open quarantined file %s: %w", quarantinePath, err))
 	}
 
-	info, err := src.Stat()
-	if err != nil {
-		return fail(fmt.Errorf("failed to stat quarantined file %s: %w", quarantinePath, err))
-	}
-
-	if info.Size() > maxSize+gcmTagSize {
-		return fail(fmt.Errorf("quarantined file %s is %d bytes, exceeds quarantine max_file_size (%d): %w", quarantinePath, info.Size(), maxSize, ErrFileTooLarge))
-	}
-
 	// Decryption follows what the metadata says, not the current config: turning
 	// encryption off must not turn existing ciphertext into "restored" garbage.
 	if !metadata.encrypted() {
@@ -507,17 +473,66 @@ func (qm *QuarantineManager) openPlain(quarantinePath string, metadata *Metadata
 		return fail(errors.New("quarantined file is encrypted but encryption_key is empty in config"))
 	}
 
-	ciphertext, err := io.ReadAll(io.LimitReader(src, maxSize+gcmTagSize+1))
-	if err != nil {
-		return fail(fmt.Errorf("failed to read ciphertext: %w", err))
+	master := deriveMasterKey(qm.cfg.EncryptionKey)
+
+	if metadata.ChunkSize == 0 {
+		opened, err := qm.openWhole(src, quarantinePath, metadata, master)
+		if err != nil {
+			return fail(err)
+		}
+
+		return opened, release, nil
 	}
 
-	opened, err := openWithWrappedKey(ciphertext, metadata.EncryptionKey, metadata.Nonce, deriveMasterKey(qm.cfg.EncryptionKey))
-	if err != nil {
-		return fail(fmt.Errorf("failed to decrypt quarantined file: %w", err))
+	if metadata.ChunkSize != chunkSize {
+		return fail(fmt.Errorf("quarantined file %s uses an unsupported chunk size %d", quarantinePath, metadata.ChunkSize))
 	}
 
-	return bytes.NewReader(opened), release, nil
+	aead, err := unwrapKey(metadata.EncryptionKey, master)
+	if err != nil {
+		return fail(err)
+	}
+
+	return openStream(src, aead), release, nil
+}
+
+// openWhole decrypts an entry written before streaming, which was sealed in
+// one piece and has to be held in memory, so max_file_size still bounds it.
+func (qm *QuarantineManager) openWhole(src *os.File, quarantinePath string, metadata *Metadata, master []byte) (io.Reader, error) {
+	maxSize, err := qm.maxFileSize()
+	if err != nil {
+		return nil, err
+	}
+
+	info, err := src.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat quarantined file %s: %w", quarantinePath, err)
+	}
+
+	if info.Size() > maxSize+gcmTagSize {
+		return nil, fmt.Errorf("quarantined file %s is %d bytes, exceeds quarantine max_file_size (%d): %w", quarantinePath, info.Size(), maxSize, ErrFileTooLarge)
+	}
+
+	ciphertext, err := io.ReadAll(src)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read ciphertext: %w", err)
+	}
+
+	aead, err := unwrapKey(metadata.EncryptionKey, master)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(metadata.Nonce) != aead.NonceSize() {
+		return nil, fmt.Errorf("invalid nonce size: expected %d, got %d", aead.NonceSize(), len(metadata.Nonce))
+	}
+
+	opened, err := aead.Open(nil, metadata.Nonce, ciphertext, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decrypt quarantined file: %w", err)
+	}
+
+	return bytes.NewReader(opened), nil
 }
 
 // Digest describes a quarantined file's plaintext.
@@ -574,7 +589,7 @@ func (qm *QuarantineManager) extract(quarantinePath string, metadata *Metadata, 
 	}
 
 	if _, err := io.Copy(tmp, plain); err != nil {
-		return fail(fmt.Errorf("failed to write restored data: %w", err))
+		return fail(fmt.Errorf("failed to restore the data: %w", err))
 	}
 
 	applyFileAttrs(tmp, metadata)
@@ -853,39 +868,34 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	return gcm, nil
 }
 
-// sealWithFreshKey encrypts plaintext under a new random file key and returns
-// that key wrapped with masterKey.
-func sealWithFreshKey(plaintext, masterKey []byte) (sealed, wrappedKey, nonce []byte, err error) {
+// newFileKey makes a fresh random file key and returns its cipher together
+// with the key wrapped under masterKey.
+func newFileKey(masterKey []byte) (aead cipher.AEAD, wrappedKey []byte, err error) {
 	fileKey := make([]byte, 32)
 	if _, err := rand.Read(fileKey); err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to generate file encryption key: %w", err)
+		return nil, nil, fmt.Errorf("failed to generate file encryption key: %w", err)
 	}
 
-	gcm, err := newGCM(fileKey)
+	aead, err = newGCM(fileKey)
 	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	nonce = make([]byte, gcm.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to generate nonce: %w", err)
+		return nil, nil, err
 	}
 
 	masterGCM, err := newGCM(masterKey)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
 	keyNonce := make([]byte, masterGCM.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, keyNonce); err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to generate nonce for master key encryption: %w", err)
+		return nil, nil, fmt.Errorf("failed to generate nonce for master key encryption: %w", err)
 	}
 
-	return gcm.Seal(nil, nonce, plaintext, nil), masterGCM.Seal(keyNonce, keyNonce, fileKey, nil), nonce, nil
+	return aead, masterGCM.Seal(keyNonce, keyNonce, fileKey, nil), nil
 }
 
-// openWithWrappedKey unwraps the file key with masterKey and decrypts ciphertext.
-func openWithWrappedKey(ciphertext, wrappedKey, nonce, masterKey []byte) ([]byte, error) {
+// unwrapKey recovers the cipher of a file key wrapped by newFileKey.
+func unwrapKey(wrappedKey, masterKey []byte) (cipher.AEAD, error) {
 	masterGCM, err := newGCM(masterKey)
 	if err != nil {
 		return nil, err
@@ -900,21 +910,7 @@ func openWithWrappedKey(ciphertext, wrappedKey, nonce, masterKey []byte) ([]byte
 		return nil, fmt.Errorf("failed to decrypt file key with master key: %w", err)
 	}
 
-	gcm, err := newGCM(fileKey)
-	if err != nil {
-		return nil, err
-	}
-
-	if len(nonce) != gcm.NonceSize() {
-		return nil, fmt.Errorf("invalid nonce size: expected %d, got %d", gcm.NonceSize(), len(nonce))
-	}
-
-	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decrypt file: %w", err)
-	}
-
-	return plaintext, nil
+	return newGCM(fileKey)
 }
 
 // deriveMasterKey converts a passphrase to a 32-byte AES-256 key via SHA-256.

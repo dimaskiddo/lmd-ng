@@ -25,7 +25,7 @@ server:
   socket_backlog: 1024               # Listen backlog for DBS server socket (no effect on Windows)
   connection_pool_limit: 256         # Max reusable DBS client connections
   stream_buffer_limit: "10M"
-  allow_path_scan: true               # Local unix-socket clients let DBS open files itself: nothing is copied or encrypted on the socket
+  allow_path_scan: true              # Local unix-socket clients let DBS open files itself: nothing is copied or encrypted on the socket
   tls:
     # TLS is always enabled (no toggle) to prevent payload tampering
     auto_cert: true                  # Auto-generate self-signed certs on any command
@@ -45,8 +45,9 @@ quarantine:
   enable_encryption: true
   encryption_key: "CHANGE-THIS-TO-YOUR-SECRET-KEY"
   # Max file size to quarantine. Larger files are refused (ErrFileTooLarge) and
-  # not quarantined; enforced in Quarantine/Restore/ExportTo. Keep it at or above
-  # scanner.archive.max_archive_size, or a malicious archive cannot be quarantined. Default: 100M.
+  # not quarantined. Encryption streams, so raising it costs disk space, not memory.
+  # Keep it at or above scanner.archive.max_archive_size, or a malicious archive
+  # cannot be quarantined. Default: 100M.
   max_file_size: "100M"
 
 monitor:
@@ -125,7 +126,7 @@ scanner:
     - "/opt/wine*/**"
     - "/var/lib/flatpak/**"
     - "/var/lib/snapd/**"
-  trust_system_packages: true         # Pattern matches on files still identical to what dpkg/pacman installed are not reported
+  trust_system_packages: true         # Pattern matches on files still identical to what dpkg, rpm or pacman installed are not reported
   heuristic_action: alert             # alert = report pattern-based (HEX/NDB) matches but leave the file alone; quarantine = move it
   enabled_heuristics:                 # Heuristic detection methods
     - "hex"                           # Possible values: "hex", "ndb"
@@ -195,13 +196,11 @@ updater:
   remote_uri_timeout: "30s"
   signature_pack_url: "https://cdn.rfxn.com/downloads/maldet-sigpack.tgz"
   signature_version_url: "https://cdn.rfxn.com/downloads/maldet.sigs.ver"
-  # The RFXN CDN publishes maldet-sigpack.tgz.sha256, so no manual URL is needed
   signature_checksum_suffix: ".sha256"
-  # Explicit override for the checksum file URL
   signature_checksum_url: ""
   clamav_update_enabled: false
   clamav_mirror_url: "https://database.clamav.net"
-  clamav_databases:                   # bytecode.cvd is not needed: this engine does not run bytecode signatures
+  clamav_databases:
     - "daily.cvd"
     - "main.cvd"
 

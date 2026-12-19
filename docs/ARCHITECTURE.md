@@ -117,7 +117,7 @@ sequenceDiagram
 | **Scanner** | `internal/scanner/` | Engine interface + LMD/ClamAV scanners + walker + coordinator |
 | **Monitor** | `internal/monitor/` | Platform-specific FS events (inotify Linux, FSEvents macOS, fsnotify Windows), event coalescer, load throttle, burst (ransomware-like activity) alert |
 | **Protocol** | `internal/protocol/` | Binary wire format over TLS (unix socket or TCP) |
-| **Quarantine** | `internal/quarantine/` | AES-256-GCM encrypt, POSIX metadata capture, short-ID lookup |
+| **Quarantine** | `internal/quarantine/` | Chunked AES-256-GCM encrypt, POSIX metadata capture, short-ID lookup |
 | **Updater** | `internal/updater/` | Download LMD/ClamAV signatures, version check, atomic install |
 | **Upgrade** | `internal/upgrade/` | Binary self-upgrade — GitHub Releases API, zip extraction, platform-specific swap |
 | **Scheduler** | `internal/scheduler/` | Cron-based update + scan scheduling |
@@ -183,7 +183,7 @@ Policy around the engines, built once from config and shared by DBS and the loca
 1. **Allowlist:** a file whose SHA-256 and size are allowed returns clean (this also applies to files inside archives). Allowed signature names are never reported.
 2. **Hash pass:** every engine's `Scan()`. Digests are computed once for all engines and only for the algorithms some loaded store can match.
 3. **Archive pass** (`archive/`): if the file is an archive (recognised by magic bytes), each file inside is scanned with the same hash and heuristic passes. A hash match returns at once; a pattern match is kept while the walk continues, and returned only if nothing stronger turns up. The result names the archive; the inner path travels in `DetectionID` as `archive:<path> :: <id>`. An archive up to 1 MiB also gets the pattern pass on its own bytes (a script with a small archive glued on must not hide); bigger archives are only opened, since their packed bytes would cost CPU for nothing. An allowlisted file skips every pass.
-4. **Heuristic pass:** `ScanHeuristics()`, skipped for paths in `heuristic_exclude_paths` (Wine/Proton/Steam prefixes anchored to home directories, so an upload folder named `.wine` cannot hide a web shell), ignoring `ignore_signatures` (`PUA.*` by default), and dropping a match on a file that still equals its dpkg/pacman package record.
+4. **Heuristic pass:** `ScanHeuristics()`, skipped for paths in `heuristic_exclude_paths` (Wine/Proton/Steam prefixes anchored to home directories, so an upload folder named `.wine` cannot hide a web shell), ignoring `ignore_signatures` (`PUA.*` by default), and dropping a match on a file that still equals its dpkg, rpm or pacman package record.
 
 Tiers: `MD5`, `SHA256`, `*-MD5/SHA1/SHA256`, `*-MDB` are **hash** tier (exact); `HEX` and `*-NDB` are **heuristic** tier. `scanner.Respond` quarantines on hash tier, and on heuristic tier only when `heuristic_action: quarantine`.
 
@@ -264,7 +264,7 @@ Platform-specific: `walker_unix.go` (`ownerFilter` — user/group names resolved
 flowchart LR
     A["Capture metadata<br/>(os.Lstat)"] --> B["Generate ID<br/>(16 random bytes)"]
     B --> C{"encryption<br/>enabled?"}
-    C -- Yes --> D["AES-256-GCM<br/>encrypt (single-pass)"]
+    C -- Yes --> D["AES-256-GCM<br/>encrypt (64 KiB chunks)"]
     C -- No --> E["Move to<br/>quarantine dir"]
     D --> E
     E --> F["chmod 0o000<br/>(lock)"]
@@ -321,7 +321,7 @@ Minimum 4 characters. Scans `*.quarantined` files, extracts hex ID after last `.
 | `updater` | Auto-update, LMD URLs + checksum, ClamAV mirror/databases, binary auto-upgrade, release API |
 | `notification` | Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook) |
 
-Files larger than `quarantine.max_file_size` are refused with `ErrFileTooLarge` and are **not** quarantined; the limit is enforced in `Quarantine()`, `Restore()`, and `ExportTo()`.
+Files larger than `quarantine.max_file_size` are refused with `ErrFileTooLarge` and are **not** quarantined. The limit is a policy, not a memory bound: encryption and decryption stream in 64 KiB chunks, so raising it costs disk space only. Entries written before streaming (single `Nonce` in the metadata) are decrypted in memory and still capped by it.
 
 ### Search Order
 
@@ -461,7 +461,7 @@ flowchart LR
 1. **No `os/exec` in core** — file traversal via `filepath.WalkDir`, monitoring via `fsnotify`/`fsevents`, signatures via Go `crypto` + `pkg/clamav`
 2. **DBS/RTP split** — signature engine runs as server, monitor as client. Enables multi-host deployments, shared signature database
 3. **Streaming I/O** — files read via `os.Open` + `io.Reader` in 32KB chunks. Never `os.ReadFile` on target files
-4. **AES-256-GCM quarantine** — single-pass encryption (one `gcm.Seal` per file), random per-file key, master key derived from config password via SHA-256
+4. **AES-256-GCM quarantine** — streamed in 64 KiB chunks (STREAM construction: counter nonce per chunk, last chunk flagged, so truncation, reordering and appended data fail authentication), random per-file key wrapped with a master key derived from the config password via SHA-256
 5. **Hot-swap engines** — DBS holds engines behind `sync.RWMutex`. In-flight scans use snapshot; reload swaps atomically
 6. **Two-pass short-circuit scan** — Pass 1 runs all engines' hash-based `Scan()` (deterministic, zero FP); first match returns immediately. If no hash match, Pass 2 runs all engines' `ScanHeuristics()` (heuristic, FP-prone); first match returns immediately. Hash matches always take priority over heuristic matches.
 7. **PE section hash matching (MDB)** — Both engines parse PE headers on detected PE files, hash each section (MD5+SHA1+SHA256), and check against MDB signature databases. Covers packed/mutated malware where full-file hashes differ but section content signatures match.

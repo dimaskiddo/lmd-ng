@@ -120,14 +120,21 @@ func (p *Pipeline) ignored(name string) bool {
 // packageFile reports whether filePath is a system-package file that still
 // matches the package record.
 func (p *Pipeline) packageFile(ctx context.Context, filePath string, r io.ReadSeeker, shared *sharedDigests) bool {
-	return p != nil && p.trust.Verified(filePath, func() (string, error) {
-		if shared.ok && shared.d.md5 != "" {
-			return shared.d.md5, nil
+	return p != nil && p.trust.Verified(filePath, func(alg trust.Alg) (string, error) {
+		want := hashMD5
+		if alg == trust.SHA256 {
+			want = hashSHA256
 		}
 
-		d, err := computeDigests(ctx, r, hashMD5)
+		if shared.ok {
+			if sum := shared.d.of(want); sum != "" {
+				return sum, nil
+			}
+		}
 
-		return d.md5, err
+		d, err := computeDigests(ctx, r, want)
+
+		return d.of(want), err
 	})
 }
 

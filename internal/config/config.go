@@ -272,7 +272,7 @@ type ScannerConfig struct {
 	// IgnoreSignatures lists signature-name globs that are never reported.
 	IgnoreSignatures []string `yaml:"ignore_signatures" mapstructure:"ignore_signatures"`
 	// TrustSystemPackages stops pattern signatures from reporting files that a
-	// system package (dpkg, pacman) installed and that still match its record.
+	// system package (dpkg, rpm, pacman) installed and that still match its record.
 	TrustSystemPackages bool `yaml:"trust_system_packages" mapstructure:"trust_system_packages"`
 	// HeuristicAction is what happens to a file only a pattern-based rule (HEX,
 	// NDB) matched: "alert" reports it and leaves it alone, "quarantine" moves it.

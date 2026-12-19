@@ -49,6 +49,18 @@ type fileDigests struct {
 	size              int64
 }
 
+// of returns the digest of one algorithm.
+func (d fileDigests) of(h hashSet) string {
+	switch h {
+	case hashMD5:
+		return d.md5
+	case hashSHA1:
+		return d.sha1
+	default:
+		return d.sha256
+	}
+}
+
 // computeDigests streams r once through the wanted hashes, checking ctx
 // between chunks. With nothing wanted the file is not read at all.
 func computeDigests(ctx context.Context, r io.ReadSeeker, want hashSet) (fileDigests, error) {

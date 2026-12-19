@@ -108,7 +108,7 @@ sequenceDiagram
 
 **ClamAV databases** (when `clamav_update_enabled` + `clamav_enabled`):
 1. Uses `If-Modified-Since` header (304 if unchanged)
-2. Downloads each DB (`daily.cvd`, `main.cvd`) independently; a `.cvd` is checked against the MD5 in its header before it replaces the old one
+2. Downloads each DB (`daily.cvd`, `main.cvd`) independently; a `.cvd` must match the MD5 in its header and carry ClamAV's digital signature of that MD5 before it replaces the old one (the loader repeats the check, and uses the `.cld` when a `.cvd` fails it)
 3. User-Agent: `ClamAV/<version>` (fetched from GitHub releases API, fallback `1.5.2`)
 
 ### 3. File System Monitoring (`internal/monitor/`)
@@ -202,7 +202,7 @@ flowchart TD
 
 **Pass 2 details:**
 - Only runs if Pass 1 found no match, and not for paths in `heuristic_exclude_paths` (Wine/Proton/Steam prefixes under home directories)
-- A match on a file still identical to its dpkg/pacman package record is dropped; so are signatures in `ignore_signatures`
+- A match on a file still identical to its dpkg, rpm or pacman package record is dropped; so are signatures in `ignore_signatures`
 - Each engine must implement `HeuristicScanner` interface — engines without it are skipped
 - Each engine's `ScanHeuristics()` is individually gated by `enabled_heuristics` config
 - LMDSignatureScanner: HEX patterns + RFXN NDB (if `"ndb"` enabled)
@@ -216,7 +216,7 @@ flowchart TD
 2. **Quarantine check:** If `quarantine.enabled` and a hash-tier match was found (a heuristic-only match is reported and left alone unless `heuristic_action: quarantine`):
 3. **Capture metadata:** `os.Lstat` (no symlink follow) — FileMode, UID/GID, ModTime, FileSize
 4. **Generate ID:** 16 random bytes → 32-char hex
-5. **Encrypt:** Random 32-byte AES-256-GCM key → single-pass encrypt → encrypt file key with master key (SHA-256 of config password)
+5. **Encrypt:** Random 32-byte AES-256-GCM key → encrypt in 64 KiB chunks (each with its own nonce, the last one flagged) → encrypt file key with master key (SHA-256 of config password)
 6. **Atomic move:** `os.Rename` to quarantine dir (fallback copy+delete for cross-device)
 7. **Lock:** `chmod 0o000`
 8. **Sidecar:** Write `.metadata.json` (permission `0o600`)

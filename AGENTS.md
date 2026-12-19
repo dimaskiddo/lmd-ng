@@ -29,7 +29,7 @@ Rewrite Linux Malware Detect (LMD/Maldet) from Bash into a modern Golang applica
 | **Monitor** | Platform-specific FS events: native inotify (close-after-write and modify, settled by the coalescer) on Linux with fsnotify fallback, FSEvents on macOS, fsnotify on Windows. A coalescer scans each file once after it settles; `burst.go` warns (alert only) when many existing documents change in an unusual way |
 | **Scheduler** | Cron-based update + scan scheduling via `robfig/cron/v3` |
 | **Updater** | Downloads LMD signature packs (.tar.gz) and ClamAV CVD databases; version checking, atomic writes |
-| **Quarantine** | AES-256-GCM encryption, POSIX metadata capture/restore, short-ID lookup |
+| **Quarantine** | Chunked AES-256-GCM (64 KiB chunks, streamed), POSIX metadata capture/restore, short-ID lookup |
 | **Protocol** | Custom binary wire protocol: `[1-byte type][4-byte length][payload]` over TLS |
 | **Notifier** | `Notifier` interface + MultiNotifier + `Limiter` (repeat filter, burst summary); calm wording, tone follows the detection tier; Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook) |
 | **Service** | OS service install/uninstall via `kardianos/service` — `dbs` and `rtp` as separate services with a startup dependency (RTP requires DBS); every operation checks the service registry first and skips (exit 0) when not installed / already installed; verified via `StatusService` when a component starts as a service (`--service`) |
@@ -38,7 +38,7 @@ Rewrite Linux Malware Detect (LMD/Maldet) from Bash into a modern Golang applica
 | **Log** | `log/slog` + lumberjack rotation, dual stdout+file output |
 | **Allowlist** | `allowlist.json`: files by content hash, signature globs, ransomware-check paths; managed with `lmd-ng allow` |
 | **Status / Doctor** | `internal/status`: plain-language health report and active checks, text/JSON |
-| **Throttle / Trust** | `internal/throttle` holds background scans on high load; `internal/trust` recognises unchanged dpkg/pacman package files |
+| **Throttle / Trust** | `internal/throttle` holds background scans on high load; `internal/trust` recognises unchanged dpkg/rpm/pacman package files |
 | **Util** | Helpers (size parsing, symlink resolution, safe open, checksums, path globs, atomic writes) |
 
 ## Signature Types
@@ -98,7 +98,7 @@ Each daemon component has its own log file: `daemon dbs/rtp --log-file` (default
 - Signature matching: `crypto` for MD5/SHA256 hashes; `internal/scanner/hex.go` for LMD native HEX patterns; `pkg/clamav` for RFXN/ClamAV HDB, MDB, and NDB signatures.
 
 ### ClamAV
-- Fully implemented: `ClamAVSignatureEngine`, pure-Go CVD/CLD/HDB/MDB/NDB parsers in `pkg/clamav/`.
+- Fully implemented: `ClamAVSignatureEngine`, pure-Go CVD/CLD/HDB/MDB/NDB parsers in `pkg/clamav/`. A `.cvd` is loaded only when its payload matches the header MD5 and ClamAV's RSA signature of that MD5 (`pkg/clamav/dsig.go`).
 - Toggled via `clamav_enabled: false` in config. Off by default — enable when needed.
 - ClamAV NDB body-pattern matching is additionally gated by `enabled_heuristics: ["ndb"]` — even with `clamav_enabled: true`, NDB requires explicit heuristic enablement.
 
@@ -136,7 +136,7 @@ Each daemon component has its own log file: `daemon dbs/rtp --log-file` (default
 - Every function must be complete and production-ready. No `// TODO`, `// rest of code`, or placeholder logic.
 
 ### Dependencies
-- Stdlib first. Third-party deps must be justified, widely adopted, CGO-free. Archive formats beyond the stdlib (xz, 7z, rar) use the pure-Go `ulikunitz/xz`, `bodgit/sevenzip` (with its codec libraries) and `nwaples/rardecode/v2`.
+- Stdlib first. Third-party deps must be justified, widely adopted, CGO-free. Archive formats beyond the stdlib (xz, 7z, rar) use the pure-Go `ulikunitz/xz`, `bodgit/sevenzip` (with its codec libraries) and `nwaples/rardecode/v2`. rpm package trust reads the rpm database (SQLite, Berkeley DB or NDB) with `knqyf263/go-rpmdb` and the pure-Go SQLite driver `glebarez/go-sqlite`, linked on Linux only.
 
 ### Build Artifacts
 - Output to `dist/` via Makefile. Integration tests validate compiled binary.
@@ -171,12 +171,12 @@ lmd-ng/
 │   ├── allowlist/        # Operator allowlist (files, signatures, paths)
 │   ├── status/           # status and doctor reports
 │   ├── throttle/         # Hold background scans while the machine is busy
-│   ├── trust/            # dpkg/pacman package file index
+│   ├── trust/            # dpkg/rpm/pacman package file index
 │   ├── monitor/          # Platform-specific FS events (linux inotify / darwin FSEvents / fsnotify), coalescer, burst check
 │   ├── scheduler/        # Cron-based update + scan scheduling
 │   ├── updater/          # LMD + ClamAV signature download
 │   ├── upgrade/          # Binary self-upgrade (GitHub Releases API, platform-specific swap)
-│   ├── quarantine/       # AES-256-GCM quarantine, metadata capture
+│   ├── quarantine/       # Streamed AES-256-GCM quarantine, metadata capture
 │   ├── protocol/         # Binary wire protocol + TLS
 │   ├── notifier/         # Email, Telegram, Discord, and Slack notifications
 │   ├── service/          # OS service management (kardianos/service)
