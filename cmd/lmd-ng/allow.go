@@ -310,6 +310,11 @@ func knownMalwareMatch(cfg *config.Config, path string) (string, error) {
 	}
 	defer client.Close()
 
+	// ScanFile waits for a restarting server; a command the operator is watching should fail at once.
+	if err := client.Ping(ctx); err != nil {
+		return "", err
+	}
+
 	results, err := client.ScanFile(ctx, path)
 	if err != nil {
 		return "", err

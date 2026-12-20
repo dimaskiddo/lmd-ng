@@ -109,13 +109,31 @@ func TestOwnerFilterNumericIDsAndRoot(t *testing.T) {
 	stat := info.Sys().(*syscall.Stat_t)
 	uid, gid := strconv.Itoa(int(stat.Uid)), strconv.Itoa(int(stat.Gid))
 
-	t.Run("user and group entries are names, so a bare number matches nothing", func(t *testing.T) {
+	t.Run("a bare number is the owner's uid or gid", func(t *testing.T) {
 		cfg := &config.Config{}
-		cfg.Scanner.IgnoreUsers = []string{"4000000"}
-		cfg.Scanner.IgnoreGroups = []string{"4000000"}
+		cfg.Scanner.IgnoreUsers = []string{uid}
 
-		if newOwnerFilter(cfg).skip(path, info) {
-			t.Error("an entry that is no account name must not skip anything")
+		if !newOwnerFilter(cfg).skip(path, info) {
+			t.Errorf("ignore_users %q did not skip a file owned by uid %s", uid, uid)
+		}
+
+		cfg = &config.Config{}
+		cfg.Scanner.IgnoreGroups = []string{gid}
+
+		if !newOwnerFilter(cfg).skip(path, info) {
+			t.Errorf("ignore_groups %q did not skip a file owned by gid %s", gid, gid)
+		}
+	})
+
+	t.Run("a number that is not the owner's, or no number at all, skips nothing", func(t *testing.T) {
+		for _, entry := range []string{"4000000", "-1", "abc"} {
+			cfg := &config.Config{}
+			cfg.Scanner.IgnoreUsers = []string{entry}
+			cfg.Scanner.IgnoreGroups = []string{entry}
+
+			if newOwnerFilter(cfg).skip(path, info) {
+				t.Errorf("entry %q skipped a file it does not own", entry)
+			}
 		}
 	})
 

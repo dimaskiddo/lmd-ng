@@ -231,6 +231,27 @@ func TestAllowFileCheckedAgainstTheDatabaseServer(t *testing.T) {
 	})
 }
 
+func TestAllowFileWithTheServerDownFailsAtOnce(t *testing.T) {
+	env := newCLIEnv(t, "")
+	env.seedSignature(t, md5Of("x"), "Some.Signature")
+	victim := env.file(t, "www/page.php", "<?php echo 'hello';")
+
+	start := time.Now()
+	r, err := env.reportOf(t, "allow", "file", victim)
+
+	if !errors.Is(err, errReported) || find(t, r, "File").Value != "could not be checked against the known-malware signatures" {
+		t.Fatalf("err = %v, report = %+v", err, r.Items)
+	}
+
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("took %v: the check waited for a server that is not there", took)
+	}
+
+	if list, _ := env.reportOf(t, "allow", "list"); list.Headline != "Nothing is allowed" {
+		t.Errorf("the unchecked file was stored: %+v", list.Items)
+	}
+}
+
 func TestAllowOnARemoteHostKeepsTheListLocal(t *testing.T) {
 	env := newCLIEnv(t, "")
 	victim := env.file(t, "x.txt", "x")

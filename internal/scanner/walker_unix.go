@@ -30,7 +30,14 @@ func newOwnerFilter(cfg *config.Config) ownerFilter {
 	for _, name := range cfg.Scanner.IgnoreUsers {
 		u, err := user.Lookup(name)
 		if err != nil {
+			// Like find -user: a name that is no account is taken as a numeric ID, which may have no account.
+			if id, ok := parseID(name); ok {
+				f.uids[id] = name
+				continue
+			}
+
 			log.Warn("ignore_users entry does not resolve to a user", "user", name, "error", err)
+
 			continue
 		}
 
@@ -42,7 +49,13 @@ func newOwnerFilter(cfg *config.Config) ownerFilter {
 	for _, name := range cfg.Scanner.IgnoreGroups {
 		g, err := user.LookupGroup(name)
 		if err != nil {
+			if id, ok := parseID(name); ok {
+				f.gids[id] = name
+				continue
+			}
+
 			log.Warn("ignore_groups entry does not resolve to a group", "group", name, "error", err)
+
 			continue
 		}
 

@@ -162,8 +162,8 @@ scanner:
   cache_size: 262144                  # Clean-file verdicts DBS remembers (unchanged files are not rescanned). 0 = off
   max_load: 1.5                       # Hold background scans while load average per core is above this (Linux). 0 = off
   ignore_root: false
-  ignore_users: []
-  ignore_groups: []
+  ignore_users: []                    # Files owned by these accounts are skipped: names or numeric IDs
+  ignore_groups: []                   # Same, by group
   include_regex: ""
   exclude_regex: ""
   hash_allowlist_paths: []            # Suppress hash detections of every engine under these directories (matched on path boundaries: /usr/bin does not cover /usr/binx)

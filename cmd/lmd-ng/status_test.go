@@ -186,10 +186,33 @@ func TestStatusCheckExitCodes(t *testing.T) {
 			t.Fatalf("verdict = %q: %+v", r.Verdict, r.Items)
 		}
 
-		// "Last update = never" is a warning, so the exit code is 1; it can
-		// only be 0 on a machine that has no warning at all.
+		if it := find(t, r, "Last update"); it.Value != "never" || it.Severity != status.Warn {
+			t.Errorf("Last update = %q (%v), want a warning before the first update", it.Value, it.Severity)
+		}
+
 		if want := r.ExitCode(); code != want || want != 1 {
 			t.Errorf("exit code = %d, report says %d, want 1", code, want)
+		}
+	})
+
+	t.Run("updated", func(t *testing.T) {
+		env.startDBS(t)
+		env.freshRTPState(t)
+
+		if err := os.WriteFile(filepath.Join(env.dir, "sigs", "maldet.sigs.ver"), []byte("1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		out, code := env.runSubprocess(t, "status", "--check", "--json")
+		r := decodeReport(t, out)
+
+		if it := find(t, r, "Last update"); it.Severity != status.Good {
+			t.Errorf("Last update = %q (%v), want good once signatures were installed", it.Value, it.Severity)
+		}
+
+		// "Starts at boot" reads this machine's services, so a hard 0 is not promised.
+		if want := r.ExitCode(); code != want {
+			t.Errorf("exit code = %d, report says %d", code, want)
 		}
 	})
 

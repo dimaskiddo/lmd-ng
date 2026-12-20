@@ -38,6 +38,14 @@ func TestYARAForOverAModuleOfAFileThatIsNotThatFormatHasNoItems(t *testing.T) {
 		`not for any s in pe.sections : ( true )`:        true,
 		`for any k, v in pe.version_info : ( true )`:     false,
 		`not for any k, v in pe.version_info : ( true )`: true,
+
+		// libyara: a loop with no iterations is false whatever the quantifier.
+		`for all s in pe.sections : ( true )`:                    false,
+		`for none s in pe.sections : ( false )`:                  false,
+		`not for all s in pe.sections : ( true )`:                true,
+		`for all k, v in pe.version_info : ( true )`:             false,
+		`for none k, v in pe.version_info : ( false )`:           false,
+		`for all i in (0..pe.number_of_sections - 1) : ( true )`: false,
 	} {
 		if got := fires(t, `import "pe" rule r { condition: `+cond+` }`, text); got != want {
 			t.Errorf("%s: fired = %v, want %v", cond, got, want)
