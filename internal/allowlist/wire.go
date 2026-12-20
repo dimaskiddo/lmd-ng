@@ -52,10 +52,9 @@ func (d *Data) Wire() Wire {
 // Empty reports whether the list allows nothing.
 func (w Wire) Empty() bool { return len(w.Files) == 0 && len(w.Signatures) == 0 }
 
-// EncodeWire serialises w for one frame.
-//
-// a list that does not fit one frame (about 11,000 files) is refused
-// instead of split across frames. Chunk it when allowlists grow that large.
+// EncodeWire serialises w for one frame. A list that does not fit one frame
+// (about 12,000 files) is refused instead of split; chunk it when allowlists
+// grow that large.
 func EncodeWire(w Wire) ([]byte, error) {
 	raw, err := json.Marshal(w)
 	if err != nil {

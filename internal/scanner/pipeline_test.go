@@ -13,7 +13,7 @@ import (
 
 	"github.com/dimaskiddo/lmd-ng/internal/allowlist"
 	"github.com/dimaskiddo/lmd-ng/internal/config"
-	"github.com/dimaskiddo/lmd-ng/internal/trust"
+	"github.com/dimaskiddo/lmd-ng/pkg/trust"
 )
 
 // policyEngine is a hash engine that can also run a heuristic pass.

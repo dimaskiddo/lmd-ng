@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/dimaskiddo/lmd-ng/pkg/clamav"
+	"github.com/dimaskiddo/lmd-ng/pkg/webshell"
+	"github.com/dimaskiddo/lmd-ng/pkg/yara"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
@@ -50,7 +52,7 @@ type LMDSignatureScanner struct {
 	sha256Scanner *hashScanner
 	hexScanner    *hexScanner
 	clamavScanner *clamav.ClamAVSignatureDB
-	yara          *clamav.YARAStore
+	yara          *yara.Store
 }
 
 // NewLMDSignatureScanner creates a new LMD native signature scanner.
@@ -86,7 +88,7 @@ func NewLMDSignatureScanner(cfg *config.Config) (*LMDSignatureScanner, error) {
 			"ndb_sigs", clamavS.NDB.TotalCount())
 	}
 
-	var yaraS *clamav.YARAStore
+	var yaraS *yara.Store
 	if cfg.Scanner.IsHeuristicEnabled("yara") {
 		yaraS = loadYARA(cfg)
 	}
@@ -219,7 +221,7 @@ func (s *LMDSignatureScanner) ScanHeuristics(ctx context.Context, r io.ReadSeeke
 
 	content := buf[:min(int64(len(buf)), hexDepth)]
 
-	if zone && !trustedZoneScript(content, strings.ToLower(filepath.Ext(filePath))) {
+	if zone && !webshell.TrustedZoneScript(content, filePath) {
 		return nil, nil
 	}
 
@@ -236,14 +238,19 @@ func (s *LMDSignatureScanner) ScanHeuristics(ctx context.Context, r io.ReadSeeke
 	}
 
 	if yaraOn {
-		if matches := s.yara.Match(ctx, buf, size); len(matches) > 0 {
+		in := yara.Input{Head: buf, Size: size, Path: filePath}
+		if ra, ok := r.(io.ReaderAt); ok {
+			in.File = ra
+		}
+
+		if matches := s.yara.MatchInput(ctx, in); len(matches) > 0 {
 			return single(matches[0], "YARA", filePath, "yara."+matches[0]), nil
 		}
 	}
 
 	if shellOn {
-		if name, score := webshellScore(content, filePath); name != "" {
-			return single(name, "WEBSHELL", filePath, webshellDetectionID(name, score)), nil
+		if name, score := webshell.Score(content, filePath); name != "" {
+			return single(name, "WEBSHELL", filePath, webshell.DetectionID(name, score)), nil
 		}
 	}
 

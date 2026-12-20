@@ -21,8 +21,7 @@ import (
 )
 
 const (
-	secConfig     = "Settings"
-	configNothing = "Nothing was changed"
+	secConfig = "Settings"
 
 	encryptionKeySetting = "quarantine.encryption_key"
 )
@@ -139,7 +138,7 @@ func configPaths() (file, passFile string, err error) {
 func configFailure(out *outputFlags, title, label, value string, err error) error {
 	return runReport(title, out, func(r *status.Report, _ *status.Spinner) {
 		failErr(r, secConfig, label, value, configError(err, label))
-		r.Finish(configNothing)
+		r.Finish(nothingChanged)
 	})
 }
 
@@ -307,7 +306,7 @@ refused while encrypted files are in quarantine, unless --force is given.`
 		return runReport(title, &out, func(r *status.Report, _ *status.Spinner) {
 			if !ch.Changed {
 				r.Add(secConfig, ch.Key, "already set to this value", status.Note)
-				r.Finish(configNothing)
+				r.Finish(nothingChanged)
 
 				return
 			}

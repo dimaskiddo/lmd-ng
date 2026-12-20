@@ -188,7 +188,13 @@ The argument can be:
 			return failf("--allow only applies when restoring to the original path, not with --to.")
 		}
 
-		return runReport("LMD-NG Quarantine Restore", &out, func(r *status.Report, _ *status.Spinner) {
+		const title = "LMD-NG Quarantine Restore"
+
+		if err := gate(title, &out); err != nil {
+			return err
+		}
+
+		return runReport(title, &out, func(r *status.Report, _ *status.Spinner) {
 			restoreEntry(r, args[0], toPath, force, allow)
 		})
 	}
@@ -322,7 +328,16 @@ The argument can be:
 
 You must pass --force to confirm the deletion.`
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runReport("LMD-NG Quarantine Remove", &out, func(r *status.Report, _ *status.Spinner) {
+		const title = "LMD-NG Quarantine Remove"
+
+		// Without --force nothing is deleted, so there is nothing to guard.
+		if force {
+			if err := gate(title, &out); err != nil {
+				return err
+			}
+		}
+
+		return runReport(title, &out, func(r *status.Report, _ *status.Spinner) {
 			ref := args[0]
 
 			if !force {

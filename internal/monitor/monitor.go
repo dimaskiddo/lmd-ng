@@ -86,7 +86,6 @@ type Stats struct {
 	Backend     string
 	WatchedDirs int
 	Events      int64 // file events received
-	Scans       int64 // files handed to the scanner
 	Dropped     int64 // events lost because too many files were waiting
 	Queued      int   // files waiting for, or in, a scan
 }
@@ -99,7 +98,6 @@ func (m *Monitor) Stats() Stats {
 		Backend:     backend,
 		WatchedDirs: dirs,
 		Events:      m.coal.events.Load(),
-		Scans:       m.coal.scanned.Load(),
 		Dropped:     m.coal.dropped.Load(),
 		Queued:      m.coal.depth(),
 	}
@@ -224,7 +222,8 @@ func (m *Monitor) enqueueDir(ctx context.Context, task func()) {
 const overflowLookback = time.Minute
 
 // Recheck asks for a walk of the watched paths for files changed since the
-// given time. RTP calls it for files it could not scan while DBS was down.
+// given time. RTP calls it for files it could not scan while DBS was down or
+// while it was paused.
 func (m *Monitor) Recheck(ctx context.Context, since time.Time) { m.requestRecheck(ctx, since) }
 
 // requestRecheck asks for a walk of the watched paths for files changed since
@@ -263,7 +262,7 @@ func (m *Monitor) requestRecheck(ctx context.Context, since time.Time) {
 
 		from := time.Unix(0, ns)
 
-		log.Warn("File system events were lost, re-checking watched paths", "since", from.Format(time.RFC3339))
+		log.Warn("Re-checking watched paths for changes that were not seen", "since", from.Format(time.RFC3339))
 		m.enqueueDir(ctx, func() { m.recheckTree(ctx, from) })
 	})
 }

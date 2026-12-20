@@ -148,6 +148,8 @@ func main() {
 	rootCmd.AddCommand(updateCmd())
 	rootCmd.AddCommand(upgradeCmd())
 	rootCmd.AddCommand(serviceCmd())
+	rootCmd.AddCommand(rtpControlCmd())
+	rootCmd.AddCommand(hookScanCmd())
 	rootCmd.AddCommand(quarantineCmd())
 	rootCmd.AddCommand(allowCmd())
 	rootCmd.AddCommand(certCmd())
@@ -161,6 +163,11 @@ func main() {
 	markUsageErrors(rootCmd)
 
 	if failed, err := rootCmd.ExecuteC(); err != nil {
+		var exit exitError
+		if errors.As(err, &exit) {
+			os.Exit(exit.code)
+		}
+
 		if !errors.Is(err, errReported) {
 			printFailure(failed, err)
 		}

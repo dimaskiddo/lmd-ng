@@ -38,7 +38,13 @@ Services are managed automatically:
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		force, _ := cmd.Flags().GetBool("force")
 
-		return runReport("LMD-NG Upgrade", &out, func(r *status.Report, sp *status.Spinner) {
+		const title = "LMD-NG Upgrade"
+
+		if err := gate(title, &out); err != nil {
+			return err
+		}
+
+		return runReport(title, &out, func(r *status.Report, sp *status.Spinner) {
 			runUpgrade(r, sp, force)
 		})
 	}

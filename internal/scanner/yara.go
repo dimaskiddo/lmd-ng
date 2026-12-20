@@ -1,10 +1,11 @@
 package scanner
 
 import (
-	"os"
+	"errors"
+	"io/fs"
 	"path/filepath"
 
-	"github.com/dimaskiddo/lmd-ng/pkg/clamav"
+	"github.com/dimaskiddo/lmd-ng/pkg/yara"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
@@ -12,7 +13,7 @@ import (
 
 // loadYARA reads the rules LMD ships (rfxn/rfxn.yara) and the operator's own
 // (custom.yara and custom.yara.d/*.yar|*.yara), the same places LMD looks.
-func loadYARA(cfg *config.Config) *clamav.YARAStore {
+func loadYARA(cfg *config.Config) *yara.Store {
 	sigs := cfg.App.SignaturesDir
 
 	files := []string{filepath.Join(sigs, "rfxn", "rfxn.yara"), filepath.Join(sigs, "custom.yara")}
@@ -22,23 +23,13 @@ func loadYARA(cfg *config.Config) *clamav.YARAStore {
 		files = append(files, extra...)
 	}
 
-	store := clamav.NewYARAStore()
+	store := yara.New()
 
 	for _, path := range files {
-		f, err := os.Open(path)
-		if err != nil {
-			if !os.IsNotExist(err) {
-				log.Warn("Failed to open YARA rules", "file", path, "error", err)
-			}
-
-			continue
-		}
-
-		if err := store.LoadYARA(f, path); err != nil {
+		// An include in a rule file may only reach files inside the signatures folder.
+		if err := store.LoadFile(path, sigs); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			log.Warn("Failed to read YARA rules", "file", path, "error", err)
 		}
-
-		f.Close()
 	}
 
 	if store.TotalCount() == 0 {

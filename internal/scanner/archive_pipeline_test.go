@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
-	"github.com/dimaskiddo/lmd-ng/internal/scanner/archive"
+	"github.com/dimaskiddo/lmd-ng/pkg/archive"
 )
 
 // markerEngine reports a hash match for content containing "EVIL" and a

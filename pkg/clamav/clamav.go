@@ -1,3 +1,7 @@
+// Package clamav reads ClamAV signature databases (CVD and CLD archives, and
+// the HDB, MDB and NDB signature files) and matches files against them, in pure
+// Go. A .cvd is loaded only when its payload matches the header MD5 and
+// ClamAV's RSA signature of that MD5.
 package clamav
 
 import (

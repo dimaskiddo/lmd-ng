@@ -11,10 +11,10 @@ import (
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/dbs"
-	"github.com/dimaskiddo/lmd-ng/internal/disinfect"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/internal/status"
 	"github.com/dimaskiddo/lmd-ng/internal/updater"
+	"github.com/dimaskiddo/lmd-ng/pkg/disinfect"
 )
 
 func updateCmd() *cobra.Command {

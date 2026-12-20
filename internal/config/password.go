@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -49,10 +50,12 @@ func PasswordFile(configFile string) string {
 	return filepath.Join(filepath.Dir(configFile), passwordFileName)
 }
 
-// PasswordSet reports whether a password record exists.
+// PasswordSet reports whether a password record exists. A record that cannot be
+// looked at counts as set, so a gate asks for it and shows the real error
+// instead of letting the command through.
 func PasswordSet(file string) bool {
 	_, err := os.Stat(file)
-	return err == nil
+	return !errors.Is(err, fs.ErrNotExist)
 }
 
 // CheckStrength refuses a password that is too short.

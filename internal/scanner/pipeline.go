@@ -13,9 +13,9 @@ import (
 	"github.com/dimaskiddo/lmd-ng/internal/allowlist"
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
-	"github.com/dimaskiddo/lmd-ng/internal/scanner/archive"
-	"github.com/dimaskiddo/lmd-ng/internal/trust"
 	"github.com/dimaskiddo/lmd-ng/internal/util"
+	"github.com/dimaskiddo/lmd-ng/pkg/archive"
+	"github.com/dimaskiddo/lmd-ng/pkg/trust"
 )
 
 // Pipeline is the scan policy around the signature engines: which paths only

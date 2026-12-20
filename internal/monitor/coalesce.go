@@ -38,7 +38,6 @@ type coalescer struct {
 
 	events  atomic.Int64
 	dropped atomic.Int64
-	scanned atomic.Int64
 	lastLog atomic.Int64
 }
 
@@ -126,7 +125,6 @@ func (c *coalescer) run(scan func(path string)) {
 	for path := range c.ready {
 		c.begin(path)
 		scan(path)
-		c.scanned.Add(1)
 		c.done(path)
 	}
 }

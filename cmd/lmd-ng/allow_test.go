@@ -27,6 +27,8 @@ func TestAFailedAllowChangeFailsAndReleasesTheLock(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	allowAdmin(t)
+
 	cmd := allowRemoveCmd()
 
 	err = cmd.RunE(cmd, []string{"nosuchid"})

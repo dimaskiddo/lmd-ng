@@ -141,7 +141,7 @@ func absPath(p string) string {
 
 // UninstallLegacyService removes the old monolithic "lmd-ng" service. Idempotent.
 func UninstallLegacyService() error {
-	if err := checkPrivilege(); err != nil {
+	if err := CheckPrivilege(); err != nil {
 		return fmt.Errorf("uninstall legacy service: %w", err)
 	}
 
@@ -181,7 +181,7 @@ func UninstallLegacyService() error {
 // RTP orders itself after a DBS service only when that service exists
 // at install time; reinstall RTP after adding DBS to get the ordering.
 func InstallService(exePath, cfgPath, logFilePath string, comp Component, remote bool) error {
-	if err := checkPrivilege(); err != nil {
+	if err := CheckPrivilege(); err != nil {
 		return fmt.Errorf("install service %s: %w", comp, err)
 	}
 
@@ -218,7 +218,7 @@ func UninstallService(comp Component) error {
 		return err
 	}
 
-	if err := checkPrivilege(); err != nil {
+	if err := CheckPrivilege(); err != nil {
 		return fmt.Errorf("uninstall service %s: %w", comp, err)
 	}
 
@@ -241,7 +241,7 @@ func StartService(comp Component) error {
 		return err
 	}
 
-	if err := checkPrivilege(); err != nil {
+	if err := CheckPrivilege(); err != nil {
 		return fmt.Errorf("start service %s: %w", comp, err)
 	}
 
@@ -259,7 +259,7 @@ func StopService(comp Component) error {
 		return err
 	}
 
-	if err := checkPrivilege(); err != nil {
+	if err := CheckPrivilege(); err != nil {
 		return fmt.Errorf("stop service %s: %w", comp, err)
 	}
 
@@ -277,7 +277,7 @@ func RestartService(comp Component) error {
 		return err
 	}
 
-	if err := checkPrivilege(); err != nil {
+	if err := CheckPrivilege(); err != nil {
 		return fmt.Errorf("restart service %s: %w", comp, err)
 	}
 
@@ -321,7 +321,7 @@ func IsServiceInstalled(comp Component) bool {
 // StatusService reports the current OS service status for a component. It
 // requires elevated privileges to query.
 func StatusService(comp Component) (*kservice.Status, error) {
-	if err := checkPrivilege(); err != nil {
+	if err := CheckPrivilege(); err != nil {
 		return nil, fmt.Errorf("status service %s: %w", comp, err)
 	}
 

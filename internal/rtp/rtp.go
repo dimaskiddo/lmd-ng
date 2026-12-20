@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/dbs"
@@ -27,7 +28,16 @@ type RTP struct {
 	quarantineMgr quarantine.Manager
 	walker        *scanner.Walker
 	detections    atomic.Int64
-	wg            sync.WaitGroup // the state publisher
+	wg            sync.WaitGroup // the state publisher and the pause watcher
+
+	// pausedUntil is the unix-nano end of a pause, 0 when scanning is on.
+	pausedUntil atomic.Int64
+
+	scans atomic.Int64  // files scanned, which leaves out the ones skipped while paused
+	poke  chan struct{} // asks the state publisher to write now
+
+	// recheck asks the monitor for the files that changed while it was not looking.
+	recheck func(ctx context.Context, since time.Time)
 }
 
 // NewRTP creates a new Real-Time Protector client. It establishes a DBS client
@@ -51,6 +61,7 @@ func NewRTP(cfg *config.Config, n notifier.Notifier) (*RTP, error) {
 		dbsClient:     dbsClient,
 		quarantineMgr: qMgr,
 		walker:        walker,
+		poke:          make(chan struct{}, 1),
 	}
 
 	mon, err := monitor.NewMonitor(cfg, rtp.scanAndAct, n)
@@ -59,6 +70,7 @@ func NewRTP(cfg *config.Config, n notifier.Notifier) (*RTP, error) {
 	}
 
 	rtp.monitor = mon
+	rtp.recheck = mon.Recheck
 
 	return rtp, nil
 }
@@ -72,11 +84,22 @@ func (r *RTP) Start(ctx context.Context) error {
 
 	log.Info("LMD-NG Real-Time Protector started")
 
-	r.wg.Add(1)
+	r.dropLeftoverPause()
+
+	if err := ensureRunDir(r.cfg); err != nil {
+		log.Warn("Cannot secure the folder of the pause request", "error", err)
+	}
+
+	r.wg.Add(2)
 
 	go func() {
 		defer r.wg.Done()
 		r.publishState(ctx)
+	}()
+
+	go func() {
+		defer r.wg.Done()
+		r.watchPause(ctx)
 	}()
 
 	return r.monitor.Start(ctx)
@@ -96,6 +119,13 @@ func (r *RTP) Stop() error {
 
 // scanAndAct scans one settled file through DBS and quarantines a detection.
 func (r *RTP) scanAndAct(ctx context.Context, filePath string) ([]*scanner.ScanResult, scanner.Action) {
+	if r.paused(time.Now()) {
+		log.Debug("Real-time protection is paused, not scanning", "file", filePath)
+		return nil, scanner.ActionNone
+	}
+
+	r.scans.Add(1)
+
 	info, err := os.Lstat(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {

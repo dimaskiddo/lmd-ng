@@ -8,11 +8,21 @@ import "golang.org/x/sys/windows"
 // folder: only SYSTEM and Administrators, passed on to everything created inside.
 const adminOnly = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 
+// adminWritable is adminOnly with read access for every user, so `lmd-ng status`
+// still works without elevation.
+const adminWritable = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;BU)"
+
 // RestrictDir limits dir to SYSTEM and Administrators. Windows ignores POSIX
 // modes, so without this a folder under Program Files stays readable by every
 // user.
-func RestrictDir(dir string) error {
-	sd, err := windows.SecurityDescriptorFromString(adminOnly)
+func RestrictDir(dir string) error { return setDACL(dir, adminOnly) }
+
+// RestrictDirReadable lets only SYSTEM and Administrators write dir, and every
+// user read it.
+func RestrictDirReadable(dir string) error { return setDACL(dir, adminWritable) }
+
+func setDACL(dir, sddl string) error {
+	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return err
 	}

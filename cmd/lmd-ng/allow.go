@@ -21,8 +21,8 @@ import (
 )
 
 const (
-	secAllow     = "Allowlist"
-	allowNothing = "Nothing was changed"
+	secAllow   = "Allowlist"
+	allowTitle = "LMD-NG Allow"
 )
 
 func allowCmd() *cobra.Command {
@@ -48,13 +48,17 @@ func allowFileCmd() *cobra.Command {
 
 	cmd := reportCmd("file <path>", "Never report or quarantine this exact file", cobra.ExactArgs(1), &out)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runReport("LMD-NG Allow", &out, func(r *status.Report, sp *status.Spinner) {
+		if err := gate(allowTitle, &out); err != nil {
+			return err
+		}
+
+		return runReport(allowTitle, &out, func(r *status.Report, sp *status.Spinner) {
 			cfg := cfgMgr.GetConfig()
 
 			path, err := filepath.Abs(args[0])
 			if err != nil {
 				r.Fail(secAllow, "File", "cannot be used", err, err.Error(), "Check the path and try again")
-				r.Finish(allowNothing)
+				r.Finish(nothingChanged)
 
 				return
 			}
@@ -69,7 +73,7 @@ func allowFileCmd() *cobra.Command {
 					r.Fail(secAllow, "File", "matches a known-malware signature ("+util.CleanLabel(sig, 256)+")", nil,
 						"Allowing it means LMD-NG will never report or quarantine this exact file.",
 						"If you are sure it is safe, run the command again with --yes")
-					r.Finish(allowNothing)
+					r.Finish(nothingChanged)
 
 					return
 
@@ -77,7 +81,7 @@ func allowFileCmd() *cobra.Command {
 					r.Fail(secAllow, "File", "could not be checked against the known-malware signatures", err,
 						"LMD-NG could not ask the database server whether this file is known malware.",
 						"If you are sure it is safe, run the command again with --yes")
-					r.Finish(allowNothing)
+					r.Finish(nothingChanged)
 
 					return
 				}
@@ -107,12 +111,16 @@ func allowSignatureCmd() *cobra.Command {
 
 	cmd := reportCmd("signature <name-pattern>", "Never report detections with this signature name (* works as a wildcard)", cobra.ExactArgs(1), &out)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runReport("LMD-NG Allow", &out, func(r *status.Report, _ *status.Spinner) {
+		if err := gate(allowTitle, &out); err != nil {
+			return err
+		}
+
+		return runReport(allowTitle, &out, func(r *status.Report, _ *status.Spinner) {
 			if strings.Trim(args[0], "*?") == "" && !yes {
 				r.Fail(secAllow, "Signature", "matches every signature", nil,
 					fmt.Sprintf("%q would turn all detections off.", args[0]),
 					"If that is really what you want, run the command again with --yes")
-				r.Finish(allowNothing)
+				r.Finish(nothingChanged)
 
 				return
 			}
@@ -137,7 +145,11 @@ func allowBurstCmd() *cobra.Command {
 
 	cmd := reportCmd("burst <path-pattern>", "Exclude a path from the check for many documents changing at once", cobra.ExactArgs(1), &out)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runReport("LMD-NG Allow", &out, func(r *status.Report, _ *status.Spinner) {
+		if err := gate(allowTitle, &out); err != nil {
+			return err
+		}
+
+		return runReport(allowTitle, &out, func(r *status.Report, _ *status.Spinner) {
 			allowChange(r, cfgMgr.GetConfig(), "Path excluded", func(d *allowlist.Data) (string, error) {
 				if err := d.AddBurstPath(args[0]); err != nil {
 					return "", err
@@ -191,7 +203,11 @@ func allowRemoveCmd() *cobra.Command {
 
 	cmd := reportCmd("remove <id>", "Stop allowing an entry shown by 'allow list'", cobra.ExactArgs(1), &out)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runReport("LMD-NG Allow", &out, func(r *status.Report, _ *status.Spinner) {
+		if err := gate(allowTitle, &out); err != nil {
+			return err
+		}
+
+		return runReport(allowTitle, &out, func(r *status.Report, _ *status.Spinner) {
 			allowChange(r, cfgMgr.GetConfig(), "Entry removed", func(d *allowlist.Data) (string, error) {
 				e, err := d.Remove(args[0])
 				if err != nil {
@@ -207,10 +223,10 @@ func allowRemoveCmd() *cobra.Command {
 }
 
 // allowChange applies change and finishes the report with done, or with
-// allowNothing when the list was not changed.
+// nothingChanged when the list was not changed.
 func allowChange(r *status.Report, cfg *config.Config, done string, change func(d *allowlist.Data) (string, error)) {
 	if !updateAllowlist(r, cfg, change) {
-		done = allowNothing
+		done = nothingChanged
 	}
 
 	r.Finish(done)

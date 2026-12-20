@@ -13,12 +13,12 @@ import (
 	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
-	"github.com/dimaskiddo/lmd-ng/internal/disinfect"
 	"github.com/dimaskiddo/lmd-ng/internal/notifier"
 	"github.com/dimaskiddo/lmd-ng/internal/protocol"
 	"github.com/dimaskiddo/lmd-ng/internal/rtp"
 	"github.com/dimaskiddo/lmd-ng/internal/scanner"
 	"github.com/dimaskiddo/lmd-ng/internal/service"
+	"github.com/dimaskiddo/lmd-ng/pkg/disinfect"
 )
 
 // Severity ranks an item.
@@ -273,6 +273,14 @@ func (c *collector) rtpProtection(sec string) {
 	switch {
 	case err == nil && st.Running(c.env.Now()):
 		c.rtpState, c.rtpUp = st, true
+
+		if st.Paused {
+			it := c.add(sec, "Real-time protection", "paused "+st.PauseText(c.env.Now()), Fail)
+			it.Why = "New and changed files are not being checked."
+			it.Fix = "sudo lmd-ng rtp resume"
+
+			break
+		}
 
 		c.add(sec, "Real-time protection", fmt.Sprintf("running, watching %s", plural(st.WatchedDirs, "folder")), Good)
 

@@ -37,12 +37,17 @@ graph LR
         Allowlist["allowlist/"]
         StatusPkg["status/"]
         Throttle["throttle/"]
-        Trust["trust/"]
         Util["util/"]
     end
 
-    subgraph pkg["pkg/"]
+    subgraph pkg["pkg/ (public, no import of internal/)"]
         ClamAV["clamav/"]
+        Yara["yara/"]
+        BytePattern["bytepattern/"]
+        Archive["archive/"]
+        Disinfect["disinfect/"]
+        Trust["trust/"]
+        Webshell["webshell/"]
     end
 
     Config --> Daemon
@@ -83,6 +88,11 @@ graph LR
     StatusPkg --> RTP
     Scanner --> Allowlist
     Scanner --> Trust
+    Scanner --> Yara
+    Scanner --> Archive
+    Scanner --> Webshell
+    ClamAV --> BytePattern
+    Yara --> BytePattern
     Monitor --> Throttle
 ```
 
@@ -113,17 +123,18 @@ sequenceDiagram
 | Component | Package | Role |
 |---|---|---|
 | **DBS** | `internal/dbs/` | Signature server — holds engines, accepts scan requests, returns results |
-| **RTP** | `internal/rtp/` | FS monitor — watches paths, streams changes to DBS, handles quarantine locally |
+| **RTP** | `internal/rtp/` | FS monitor — watches paths, streams changes to DBS, handles quarantine locally; publishes `run/rtp.state.json` and honours a trusted `run/rtp.pause.json` request (`lmd-ng rtp pause`) |
 | **Scanner** | `internal/scanner/` | Engine interface + LMD/ClamAV scanners + walker + coordinator |
 | **Monitor** | `internal/monitor/` | Platform-specific FS events (inotify Linux, FSEvents macOS, fsnotify Windows), event coalescer, load throttle, burst (ransomware-like activity) alert |
 | **Protocol** | `internal/protocol/` | Binary wire format over TLS (unix socket or TCP) |
 | **Quarantine** | `internal/quarantine/` | Chunked AES-256-GCM encrypt, POSIX metadata capture, short-ID lookup |
 | **Updater** | `internal/updater/` | Download LMD/ClamAV signatures and the cleaner rule pack, version check, atomic install |
-| **Disinfect** | `internal/disinfect/` | Read maldet cleaner rules as data; apply their `sed` expressions natively |
+| **Disinfect** | `pkg/disinfect/` | Read maldet cleaner rules as data; apply their `sed` expressions natively |
+| **Hook scan** | `cmd/lmd-ng/hook_scan.go` | Web server upload hook: checks one file through DBS and prints the verdict ModSecurity reads (or a line per file with exit codes 0, 1, 2); see [HOOKSCAN.md](HOOKSCAN.md) |
 | **Upgrade** | `internal/upgrade/` | Binary self-upgrade — GitHub Releases API, zip extraction, platform-specific swap |
 | **Scheduler** | `internal/scheduler/` | Cron-based update + scan scheduling |
 | **Notifier** | `internal/notifier/` | Email (SMTP), Telegram (Bot API), Discord (webhook), Slack (incoming webhook), desktop popups (local feed) on quarantine events |
-| **Service** | `internal/service/` | OS service install via `kardianos/service` |
+| **Service** | `internal/service/` | OS service install via `kardianos/service`; `CheckPrivilege` is also the administrator check of the CLI gate (`cmd/lmd-ng/gate.go`) |
 | **Config** | `internal/config/` | YAML via Viper, path resolution, reload on SIGHUP or file change, `config get/set` editing |
 | **Log** | `internal/log/` | `log/slog` + lumberjack rotation, dual stdout+file output. `InitLoggerWithPath` splits per-component logs (DBS/RTP/scan), all sharing the same rotation config |
 
@@ -160,7 +171,7 @@ Binary wire format: `[1-byte type][4-byte length BE][payload]`
 
 - **Trust:** mutual TLS is unchanged. The server accepts only client certificates signed by its CA. `lmd-ng cert issue <name>` (`protocol.IssueClientCert`) writes `ca.crt`, `client.crt` and `client.key` for one client; the client keeps them in its `certs_dir`. `EnsureCerts` never generates anything on a remote host, so it cannot create a second CA. Certificates cannot be revoked one by one: replace the CA and issue again.
 - **No local signatures:** the remote host downloads none, `scan` does not fall back to local engines (an unreachable server is a failure with a fix), and `update` fetches only the cleaner rule pack. `status` reads the server's signature age and ClamAV versions from `StatusData` (`last_update_unix`, `cvd_database_versions`).
-- **Allowlist:** `allowlist.json` stays on the client. `dbs.Client` sends it as `MsgClientAllowlist` after each dial, re-checks the file on every use and replaces pooled connections whose copy is old, so an entry from `allow file` counts for the very next scan. The pipeline checks `server list ∪ client list` (`allowlist.Union`, via `scanner.WithClientAllowlist`), so an allowed signature name still lets a later pass run, exactly as locally. A verdict reached with a client list is never cached for other clients. A server too old to know the message is detected once and the client goes on without it, with a warning. A list that does not fit one 1 MB frame (about 11,000 files) is not sent.
+- **Allowlist:** `allowlist.json` stays on the client. `dbs.Client` sends it as `MsgClientAllowlist` after each dial, re-checks the file on every use and replaces pooled connections whose copy is old, so an entry from `allow file` counts for the very next scan. The pipeline checks `server list ∪ client list` (`allowlist.Union`, via `scanner.WithClientAllowlist`), so an allowed signature name still lets a later pass run, exactly as locally. A verdict reached with a client list is never cached for other clients. A server too old to know the message is detected once and the client goes on without it, with a warning. A list that does not fit one 1 MB frame (about 12,000 files) is not sent.
 - **Services:** `service.DependenciesFor(comp, remote)` drops the DBS dependency of RTP, `daemon` runs RTP only, `service install dbs` is refused, and `service` commands without a component act on RTP only.
 
 ---
@@ -193,12 +204,12 @@ Policy around the engines, built once from config and shared by DBS and the loca
 
 1. **Allowlist:** a file whose SHA-256 and size are allowed returns clean (this also applies to files inside archives). Allowed signature names are never reported.
 2. **Hash pass:** every engine's `Scan()`. Digests are computed once for all engines and only for the algorithms some loaded store can match.
-3. **Archive pass** (`archive/`): if the file is an archive (recognised by magic bytes), each file inside is scanned with the same hash and heuristic passes. A hash match returns at once; a pattern match is kept while the walk continues, and returned only if nothing stronger turns up. The result names the archive; the inner path travels in `DetectionID` as `archive:<path> :: <id>`. An archive up to 1 MiB also gets the pattern pass on its own bytes (a script with a small archive glued on must not hide); bigger archives are only opened, since their packed bytes would cost CPU for nothing. An allowlisted file skips every pass.
+3. **Archive pass** (`pkg/archive`): if the file is an archive (recognised by magic bytes), each file inside is scanned with the same hash and heuristic passes. A hash match returns at once; a pattern match is kept while the walk continues, and returned only if nothing stronger turns up. The result names the archive; the inner path travels in `DetectionID` as `archive:<path> :: <id>`. An archive up to 1 MiB also gets the pattern pass on its own bytes (a script with a small archive glued on must not hide); bigger archives are only opened, since their packed bytes would cost CPU for nothing. An allowlisted file skips every pass.
 4. **Heuristic pass:** `ScanHeuristics()`, for paths in `heuristic_exclude_paths` (Wine/Proton/Steam prefixes anchored to home directories, so an upload folder named `.wine` cannot hide a web shell) the HEX and NDB patterns are skipped, while YARA and web-shell scoring still run on scripts (by extension, `#!` or `<?php` in the first bytes), ignoring `ignore_signatures` (`PUA.*` by default), and dropping a match on a file that still equals its dpkg, rpm or pacman package record.
 
 Tiers: `MD5`, `SHA256`, `*-MD5/SHA1/SHA256`, `*-MDB` are **hash** tier (exact); `HEX` and `*-NDB` are **heuristic** tier. `scanner.Respond` quarantines on hash tier, and on heuristic tier only when `heuristic_action: quarantine`.
 
-### Archives (`archive/`)
+### Archives (`pkg/archive`)
 
 zip, tar, gzip, bzip2 (stdlib), xz (`ulikunitz/xz`), 7z (`bodgit/sevenzip`), rar (`nwaples/rardecode`), all pure Go. Entry names are only reported, never used as paths on disk. Encrypted entries (zip flag/AES, 7z, rar, including encrypted headers) are skipped and counted. Limits (`scanner.archive.*`): depth, entries, per-file and total size, unpacked-to-packed ratio, time. Reaching one stops that archive and counts it as partly scanned; it is not a detection. Entries up to `server.stream_buffer_limit` stay in memory, larger ones spill to `<base_path>/tmp`. `SizeGate` lets archives exceed `max_filesize` up to `archive.max_archive_size`.
 
@@ -224,17 +235,22 @@ HEX → RFXN NDB → YARA → web-shell score. Only runs if no hash match was fo
 | **RFXN MDB** | `signatures/rfxn/` via `pkg/clamav` | PE section hash lookup (PE files only) | 1 (Scan) |
 | **HEX** | `signatures/dat/hex*.dat` + `custom.hex` | `bytes.Contains` + wildcard matching (depth 256KB) | 2 (ScanHeuristics) |
 | **RFXN NDB** | `signatures/rfxn/` via `pkg/clamav` | Body hex patterns (depth 256KB) | 2 (ScanHeuristics) |
-| **YARA** | `signatures/rfxn/rfxn.yara`, `custom.yara`, `custom.yara.d/` via `pkg/clamav` | Atom index plus verification (depth `yara_depth`, 1 MiB) | 2 (ScanHeuristics) |
-| **Web-shell score** | `internal/scanner/webshell.go` | Weighted signals, threshold 10 (depth 256KB) | 2 (ScanHeuristics) |
+| **YARA** | `signatures/rfxn/rfxn.yara`, `custom.yara`, `custom.yara.d/` via `pkg/yara` | Atom index plus verification (depth `yara_depth`, 1 MiB) | 2 (ScanHeuristics) |
+| **Web-shell score** | `pkg/webshell` | Weighted signals, threshold 10 (depth 256KB) | 2 (ScanHeuristics) |
 
 **Guards:**
 - `HashAllowlistPaths`: files under these prefixes skip hash detection (protects `/usr/bin/*`)
 - PE detection (`clamav.DetectFileType`) decides whether to hash PE sections for MDB lookups. HEX signatures apply to every file type.
 - Hash engines share one MD5/SHA1/SHA256 pass per file (`sharedDigests`), so enabling ClamAV does not hash the file twice.
 - HEX and NDB heuristic sub-scanners gated by `enabled_heuristics` config. Default: `["hex", "yara", "webshell"]`. Add `"ndb"` to enable NDB body-pattern matching (accepts FP risk).
-- **YARA** (`pkg/clamav/yara*.go`) is a pure-Go matcher for the module-free subset real rule sets use: text (`ascii`, `wide`, `nocase`, `fullword`), hex (wildcards, nibbles, jumps, alternation) and regex strings; `and`/`or`/`not`, `N of`, `filesize`, `uintN`, `at`, `in`, `#a`, `@a`, `for <all|any|none|N> i in (lo..hi | a, b, ...)` loops (at most 4 deep, bounded work per rule and file), arithmetic and bit operators. Rules using modules, `for ... of`, `xor`/`base64`, `!a` or `global` are skipped and counted in the start-up log. Each string gets a 3-byte atom chosen to be rare; one pass over the buffer finds atoms and verifies only those candidates (the byte matcher is shared with NDB). A file cut off at `yara_depth` is evaluated with YARA's unknown-value logic, so `$a and not $b` cannot fire on a string that may sit in the unread part. On the 3,706-rule `rfxn.yara` the hit set equals libyara's on 11,680 generated samples (except one rule using an unsupported alternation).
-- **Web-shell score** (`internal/scanner/webshell.go`) adds weak signals (decoder, code-execution call, request input; each +1), language combinations (request input inside `eval`/`exec`, a decoder chain inside `eval`, `defineClass` or `Assembly.Load` of a decoded blob; +3 to +10) and capped generic signals (long unbroken runs, high-entropy string blobs, dense escapes; at most +6 together). A file scores at 10 or more to be reported, so no single weak signal does it. ionCube, SourceGuardian and Zend-encoded files are exempt. Each pattern runs only after a cheap literal check, so a large tree stays affordable.
-- NDB body signatures are matched on raw bytes by `pkg/clamav/bytepattern.go` (literal and masked bytes, `*` and `{n}` `{-n}` `{n-}` `{n-m}` gaps, `(aa|bbcc)` alternates). Go's `regexp` is not used: it works on UTF-8 runes, so it cannot match bytes >= 0x80 and rejects gaps above 1000. A step budget bounds the search, patterns need at least 4 static bytes, and offsets that need PE/ELF header parsing (`EP+n`, `Sx+n`) are rejected at load instead of matching anywhere. `EOF-n` offsets are only evaluated when the whole file was read.
+- **YARA** (`pkg/yara`) is a pure-Go matcher. It reads the YARA language and the `math`, `hash`, `string`, `time`, `console`, `pe` and `elf` modules; there is no libyara and no CGO.
+  - **Strings:** text with `ascii`, `wide`, `nocase`, `fullword`, `xor`, `xor(lo-hi)`, `base64` and `base64wide` (also with an alphabet); hex with wildcards, nibbles, `~XX`, jumps and alternation (a jump inside an alternation is spelled out as alternatives, at most 8); regex over bytes (a dot or a negated class is one byte, `\xNN` is one byte, `{,m}` works, `wide` matches UTF-16 text; a match is looked for at every place one could start, so matches overlap as in libyara (`/a+/` on `aaa` counts three), except for a pattern that looks at the edges of the text; `nocase` with a byte above 0x7F is skipped).
+  - **Conditions:** integer, float and string values with static types; `and`/`or`/`not`/`defined` with YARA's undefined logic (undefined counts as false in `and`/`or`, stays undefined under `not`); the comparison, bitwise and arithmetic operators at YARA's precedence; `contains`, `icontains`, `startswith`, `istartswith`, `endswith`, `iendswith`, `iequals`, `matches`; `filesize`, `uintN`/`intN`; `$a`, `$a at`, `$a in`, `#a`, `#a in`, `@a[n]`, `!a[n]`; `N of`, `N% of`, `all|any|none of` over strings (with `at` and `in`) or over earlier rules (`any of (r*)`); `for ... in (lo..hi | a, b)`, `for ... in module.array`, `for k, v in module.dict` and `for ... of` with the anonymous `$`, `#`, `@`, `!` (loops at most 4 deep, bounded work per rule and file); `global` and `private` rules (a global rule gates only its own file); `include` of files inside the signatures folder (16 deep, cycles refused); the externals `filename`, `filepath` (the full path) and `extension` (lower case).
+  - **Modules:** read each file lazily and once; a PE or ELF is parsed with bounds on every count, offset and walk, and what is not a PE or ELF is undefined. The tables are read from the file itself, so a rule can look past `yara_depth`; a file that was cut off with no file to read the rest from makes the module's values unknown, never absent. `pe` follows libyara 4.5: the headers, sections (with `full_name`), imports and delay imports (`imports()` with the `IMPORT_*` flags, `import_details`, `delayed_import_details`, `import_rva()`), exports, resources, `version_info`, the Rich header (`rich_signature.version()` and `toolid()` count uses), the debug path (PDB 2.0, 7.0 and Mach-O records), the overlay, `imphash()` (ordinals named from libyara's tables), `calculate_checksum()`, and the Authenticode signature (the signer certificate, the certificate set in `certificates[]`, `digest_alg`, `digest` and `valid_on()`; nothing is verified, so `is_signed` is undefined for a file that has one, and `verified`, `file_digest`, `countersignatures` and nested signatures are not offered); `elf` has the header, sections, segments, dynamic entries and symbols; a file whose section table `debug/elf` refuses (a bad name table index, a table past the end of the file) still shows its header fields, its segments and its dynamic entries, as in libyara, and a head cut off before the tables it names makes the module unknown. A module function that panics on a hostile file makes its answer unknown.
+  - **Skipped and counted** at start: `dotnet`, `magic` and `cuckoo` (`module <name>`), `entrypoint`, the externals `filetype`, `md5` and `owner`, a field or function of `pe`/`elf` not listed above (`module field`, `module function`), mixed types (`type`), `telfhash` and `import_md5`, `nocase` with high bytes in a regex (`regex bytes`), a regex that uses a form YARA lacks (`regex`) or looks at the text edges while `wide` (`regex wide anchor`), hex forms with nested alternation, and rules too big to hold (`too many strings`). A hex string with a modifier, a regex with `xor`, and a hex string that starts or ends with a jump are refused as libyara refuses them (`syntax`).
+  - **Matching:** each string gets a 3-byte atom chosen to be rare; one pass over the buffer finds atoms and verifies only those candidates (the byte matcher, `pkg/bytepattern`, is shared with NDB). A file cut off at `yara_depth` is evaluated with unknown-value logic, so `$a and not $b` cannot fire on a string that may sit in the unread part; after 1,000 matches of one string its count is a lower bound.
+- **Web-shell score** (`pkg/webshell`, with `Score`, `Candidate` as the cheap precheck, and `TrustedZoneScript`) adds weak signals (decoder, code-execution call, request input; each +1), language combinations (request input inside `eval`/`exec`, a decoder chain inside `eval`, `defineClass` or `Assembly.Load` of a decoded blob; +3 to +10) and capped generic signals (long unbroken runs, high-entropy string blobs, dense escapes; at most +6 together). A file scores at 10 or more to be reported, so no single weak signal does it. A marker of ionCube, SourceGuardian or Zend Guard in the first 4 KiB only drops the generic signals; a decoder chain or request input in the same file still counts. Each pattern runs only after a cheap literal check, so a large tree stays affordable.
+- NDB body signatures are matched on raw bytes by `pkg/bytepattern` (literal and masked bytes, `*` and `{n}` `{-n}` `{n-}` `{n-m}` gaps, `(aa|bbcc)` alternates). Go's `regexp` is not used: it works on UTF-8 runes, so it cannot match bytes >= 0x80 and rejects gaps above 1000. A step budget bounds the search, patterns need at least 4 static bytes, and offsets that need PE/ELF header parsing (`EP+n`, `Sx+n`) are rejected at load instead of matching anywhere. `EOF-n` offsets are only evaluated when the whole file was read.
 - PE section hashing (MDB) is bounded: sections extending past end of file are skipped, total hashed bytes stay within the file size, and zero-filled sections are capped.
 
 ### ClamAVSignatureEngine
@@ -286,7 +302,7 @@ flowchart LR
     F --> G["Write<br/>.metadata.json"]
 ```
 
-### Cleaning (`Clean`, `internal/disinfect/`)
+### Cleaning (`Clean`, `pkg/disinfect/`)
 
 With `quarantine.clean: true`, `scanner.Respond` first looks for a cleaner rule: each detection name loses its `{TYPE}` prefix and trailing `.N` (`{HEX}php.inject.n1zb.577` becomes `php.inject.n1zb`), and the folder `<signatures_dir>/clean/` is searched for that name and then `custom.<name>`. The rule files are maldet's bash scripts, but they are never executed: only the single-quoted `sed` expressions are read, and only `s/RE/TEXT/` (flag `g`), `/RE/d` and `/RE1/,/RE2/d` are understood. GNU basic regular expressions are rewritten to POSIX ERE and matched leftmost-longest like sed; a rule that needs anything else (`\<`, `\w`, a backreference, a `[\x41]` escape) is skipped, so it is never half applied, and `lmd-ng status` lists it. Only pattern-only detections are cleaned: a hash match is a known sample and is always quarantined. Archives are never cleaned.
 
@@ -356,7 +372,7 @@ Files larger than `quarantine.max_file_size` are refused with `ErrFileTooLarge` 
 
 ### Reload (SIGHUP or file change)
 
-On `SIGHUP`, or one second after the config file changes (`cmd/lmd-ng/configwatch.go` watches the file's folder with fsnotify, because an atomic save replaces the file), the daemon re-reads the YAML through the same `load()` used at startup (defaults → file → path resolution → validation). A config that fails to read or validate is rejected and the running component is left alone. A valid one replaces the active config, and the component (DBS, RTP, or both) is stopped and started again with it, so every setting takes effect. A file save that leaves every setting as it was (a `touch`, a comment edit) restarts nothing; SIGHUP always restarts. Windows has no SIGHUP; the file watch covers it, so no restart is needed. A symlinked config is watched at its target.
+On `SIGHUP`, or one second after the config file changes (`cmd/lmd-ng/config_watch.go` watches the file's folder with fsnotify, because an atomic save replaces the file), the daemon re-reads the YAML through the same `load()` used at startup (defaults → file → path resolution → validation). A config that fails to read or validate is rejected and the running component is left alone. A valid one replaces the active config, and the component (DBS, RTP, or both) is stopped and started again with it, so every setting takes effect. A file save that leaves every setting as it was (a `touch`, a comment edit) restarts nothing; SIGHUP always restarts. Windows has no SIGHUP; the file watch covers it, so no restart is needed. A symlinked config is watched at its target.
 
 ### Editing (`edit.go`, `password.go`)
 

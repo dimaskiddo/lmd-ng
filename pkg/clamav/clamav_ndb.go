@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/dimaskiddo/lmd-ng/pkg/bytepattern"
 )
 
 // NDB TargetType constants as defined by the ClamAV signature specification.
@@ -82,7 +84,7 @@ type NDBSignature struct {
 	TargetType int    // 0=any, 1=PE, 2=OLE2, 3=HTML, 4=Mail, 5=Graphics, 6=ELF, 7=ASCII, 9=MachO
 
 	offset  ndbOffset
-	pattern *bytePattern
+	pattern *bytepattern.Pattern
 }
 
 // NDBStore holds all loaded NDB body signatures.
@@ -112,7 +114,7 @@ func (s *NDBStore) index() *AtomIndex {
 
 	runs := make([][][]byte, len(s.Signatures))
 	for i, sig := range s.Signatures {
-		runs[i] = sig.pattern.required
+		runs[i] = sig.pattern.Required
 	}
 
 	x := NewAtomIndex(runs)
@@ -235,13 +237,9 @@ func (s *NDBStore) LoadNDB(r io.Reader, sourceName string) error {
 	return nil
 }
 
-// Match checks the given content against all loaded NDB signatures and returns
-// the names of any matching signatures. The fileSize is used for EOF-based offsets.
-//
-// TargetType enforcement: each signature carries a ClamAV target type (e.g. 1=PE,
-// 6=ELF). This method detects the actual file type from content magic bytes and
-// skips any signature whose TargetType does not match, preventing Windows-targeted
-// signatures (Win.Trojan.*) from firing on Linux ELF binaries.
+// Match returns the names of the NDB signatures that match content. fileSize
+// serves the offsets counted from the end of the file. A signature whose target
+// type differs from the type found in the content's magic bytes is skipped.
 func (s *NDBStore) Match(ctx context.Context, content []byte, fileSize int64) []string {
 	var matches []string
 
@@ -287,7 +285,7 @@ func (sig *NDBSignature) matches(content []byte, fileSize int64, detectedType in
 
 	region, maxStart, ok := sig.offset.region(content, fileSize)
 
-	return ok && sig.pattern.match(region, maxStart)
+	return ok && sig.pattern.Match(region, maxStart)
 }
 
 // compileNDBSignature compiles a ClamAV hex pattern string into an NDBSignature.
@@ -297,14 +295,14 @@ func compileNDBSignature(name string, targetType int, offset, hexSig string) (*N
 		return nil, err
 	}
 
-	pattern, err := parseBytePattern(hexSig)
+	pattern, err := bytepattern.Parse(hexSig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse hex pattern: %w", err)
 	}
 
 	// Too few static bytes matches unrelated files: high false positive risk.
-	if pattern.staticBytes < minStaticBytes {
-		return nil, fmt.Errorf("%w (%d static bytes, minimum %d)", errWeakPattern, pattern.staticBytes, minStaticBytes)
+	if pattern.StaticBytes < minStaticBytes {
+		return nil, fmt.Errorf("%w (%d static bytes, minimum %d)", errWeakPattern, pattern.StaticBytes, minStaticBytes)
 	}
 
 	return &NDBSignature{

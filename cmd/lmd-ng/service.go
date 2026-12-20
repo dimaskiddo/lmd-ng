@@ -18,9 +18,11 @@ func serviceCmd() *cobra.Command {
 		Short: "LMD-NG Service Management",
 		Long: `Manage LMD-NG Service Installation / Uninstallation.
 
-Service install and uninstall operations require elevated privileges:
+Every service operation requires elevated privileges:
   - Linux / macOS : run with sudo or as root
   - Windows       : run from an Administrator command prompt
+Once a configuration password is set ('lmd-ng config set-password'), it is asked
+too, typed at a terminal.
 
 Components:
   dbs   Database Signature Service (server)
@@ -48,7 +50,13 @@ reported and skipped.`,
 		sub := reportCmd(use, short, activeArgs, &out)
 		sub.ValidArgs = valid
 		sub.RunE = func(cmd *cobra.Command, args []string) error {
-			return runReport("LMD-NG Service "+strings.ToUpper(action[:1])+action[1:], &out, func(r *status.Report, sp *status.Spinner) {
+			title := "LMD-NG Service " + strings.ToUpper(action[:1]) + action[1:]
+
+			if err := gate(title, &out); err != nil {
+				return err
+			}
+
+			return runReport(title, &out, func(r *status.Report, sp *status.Spinner) {
 				runServiceAction(r, sp, action, past, resolveComponents(args, reverse), func(comp service.Component) error {
 					return do(cmd, comp)
 				})
@@ -136,13 +144,6 @@ func runServiceAction(r *status.Report, sp *status.Spinner, action, past string,
 		case errors.Is(err, errRemoteHost):
 			r.Fail(sec, label, "not installed here", err, err.Error(),
 				"Install it on the database server, or remove server.remote_address from this config")
-			r.Finish("Service " + action + " failed")
-
-			return
-
-		case errors.Is(err, service.ErrInsufficientPrivilege):
-			r.Fail(sec, label, "needs administrator rights", err, err.Error(),
-				fmt.Sprintf("sudo lmd-ng service %s %s (Linux/macOS), or run it from an Administrator prompt (Windows)", action, comp))
 			r.Finish("Service " + action + " failed")
 
 			return

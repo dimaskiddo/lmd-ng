@@ -133,8 +133,8 @@ func applyPlatformConfig(cfg *kservice.Config) {
 	}
 }
 
-// checkPrivilege verifies the process is running as root (UID 0).
-func checkPrivilege() error {
+// CheckPrivilege verifies the process is running as root (UID 0).
+func CheckPrivilege() error {
 	if os.Getuid() != 0 {
 		return fmt.Errorf("%w (current UID: %d)", ErrInsufficientPrivilege, os.Getuid())
 	}

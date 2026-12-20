@@ -21,12 +21,9 @@ func applyPlatformConfig(cfg *kservice.Config) {
 	}
 }
 
-// checkPrivilege verifies the process token is elevated.
-func checkPrivilege() error {
-	token := windows.Token(0)
-
-	elevated := token.IsElevated()
-	if !elevated {
+// CheckPrivilege verifies the process token is elevated.
+func CheckPrivilege() error {
+	if !windows.GetCurrentProcessToken().IsElevated() {
 		return fmt.Errorf("%w: re-run as Administrator or with UAC elevation", ErrInsufficientPrivilege)
 	}
 

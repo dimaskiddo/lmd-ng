@@ -146,7 +146,7 @@ scanner:
   max_depth: 0                        # Same as find -maxdepth: 1 = only files directly in the scan root (0 = unlimited)
   max_symlink_depth: 0                # Max symlink recursion depth (0 = no limit, hard cap 255)
   hex_depth: 262144                   # Maldet default: 256KB (~98.9% pattern coverage)
-  yara_depth: 1048576                 # Bytes of each file YARA rules see (1 MiB); filesize in a rule is still the real size
+  yara_depth: 1048576                 # Bytes of each file YARA strings are searched in (1 MiB); filesize is still the real size, and the pe/elf/hash/math modules read the whole file
   cpu_limit: 0                        # 0 = auto-detect (uses half of available CPU cores)
   concurrency_limit: 0                # Max concurrent scans. 0 = auto (twice cpu_limit)
   archive:                            # Look inside zip, tar, gz, bz2, xz, 7z and rar archives; a detection marks the whole archive

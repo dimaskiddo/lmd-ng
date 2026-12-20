@@ -303,6 +303,21 @@ Manual quarantine lifecycle via CLI:
 
 `status` reads, never changes: DBS ping and counters over the socket, RTP's state file (`<base_path>/run/rtp.state.json`, refreshed every 10 s and removed on a clean stop; older than 30 s means not running), OS service state, signature age, ClamAV versions from disk, quarantine, and settings. Each problem becomes an item with a plain explanation and the command that fixes it; raw errors appear only with `--verbose`. The headline is *Protected* (DBS up), *Partly protected* (DBS up, something else failed) or *Not protected* (DBS down). `doctor` adds active checks: writes to its folders, certificate files and permissions, free space for quarantine, a real scan of a harmless file, and with `--test-notify` a test alert.
 
+### 11b. Upload Hook Scan (`cmd/lmd-ng/hook_scan.go`)
+
+1. The web server (ModSecurity `@inspectFile`) runs a wrapper that calls `lmd-ng hook-scan <file>` as its own user, with a client-only config: `server.remote_address` points at DBS on the loopback address, and a certificate from `lmd-ng cert issue` authenticates it. `PersistentPreRunE` of the command loads that config without creating folders or certificates, and sends nothing to the console.
+2. `dbs.Client.ScanFile` sends the file to DBS, which runs the usual pipeline and the allowlist. A detection of any kind names the file as infected. There is no local fallback and no quarantine.
+3. The verdict goes to stdout: `1 OK`, `0 <signature>` or `1 error: <reason>` (`0 error: ...` with `--fail-closed`) in modsec mode, always with exit 0; or `CLEAN`, `INFECTED` and `ERROR` lines with exit 0, 1 or 2 in generic mode. Each file has a timeout (30 s). Details and web server setup: [HOOKSCAN.md](HOOKSCAN.md).
+
+### 11a. Pause and Resume Real-Time Protection (`cmd/lmd-ng/rtp_control.go`, `internal/rtp/pause.go`)
+
+1. `rtp pause [--for D]` passes the gate (administrator rights; then the configuration password at a terminal when one is set), reads `rtp.state.json` for the running RTP's PID, and writes `<base_path>/run/rtp.pause.json` (`{pid, until, by}`, mode 0644: the trust check, not secrecy, protects it).
+2. Every second the RTP stats that file. A changed file is read only when it is trusted (a root RTP refuses a file not owned by root or writable by others) and names this RTP's PID; a refused or damaged file leaves the state as it was. `scanAndAct` then returns without scanning until `until` (or until the file is removed).
+3. The RTP publishes `paused` and the end time in its state file at once; the command waits up to 5 s for that and reports it. `status` shows a failed item with `sudo lmd-ng rtp resume` as the fix.
+4. `rtp resume` removes the request file; the next poll resumes. A finished timed pause removes its own file. RTP start and stop remove any request, so a restart or reboot always begins protected. When a pause ends, by `rtp resume` or by its time, the watched folders are walked for files changed in the minute before the pause began or since (`Monitor.Recheck`), so nothing that changed meanwhile stays unchecked. Files skipped during a pause are not counted as scanned in `status`.
+
+The password belongs to the config file in use: a command run with `--config` pointing at a config that has no `.lmd-ng-config` beside it is not asked. The password stops scripts and mistakes, not an administrator; a script that supplies a pseudo-terminal can still type it.
+
 ---
 
 ## File Naming Conventions
@@ -338,6 +353,9 @@ Manual quarantine lifecycle via CLI:
 | `config set` value invalid | Refused with the reason; `config.yaml` is not touched |
 | `config set quarantine.encryption_key` with encrypted files in quarantine | Refused with the count; `--force` saves it and warns that those files need the old key |
 | `config set` run without enough rights | Refused before the password prompt, with the fix `sudo` |
+| `rtp pause`, `service`, `allow`, `quarantine restore/remove`, `upgrade` without enough rights | Refused first with the fix `sudo`; with a password set and input not from a terminal, refused without a prompt |
+| `rtp pause` with no running RTP | Refused with the fix `service start rtp`; no request file is written |
+| Pause request untrusted, damaged, a link to another file, holding fields a request does not have, or for another PID | Logged and ignored; the current state stays |
 | `config set` without a password, or input not from a terminal | Refused with the fix (`sudo lmd-ng config set-password`); nothing is changed |
 | Signature download fails | Log error, existing signatures remain. Update skipped |
 | Notification provider unreachable | Each provider has its own timeout and its error is logged; the others still send. Shutdown is never blocked by a hung provider |

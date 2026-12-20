@@ -30,7 +30,7 @@ func testRTP(t *testing.T) *RTP {
 		t.Fatal(err)
 	}
 
-	return &RTP{cfg: cfg, monitor: mon}
+	return &RTP{cfg: cfg, monitor: mon, poke: make(chan struct{}, 1), recheck: func(context.Context, time.Time) {}}
 }
 
 func TestPublishStateWritesRefreshesAndRemovesTheFile(t *testing.T) {

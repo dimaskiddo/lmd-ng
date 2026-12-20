@@ -17,10 +17,10 @@ import (
 	"time"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
-	"github.com/dimaskiddo/lmd-ng/internal/disinfect"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/internal/util"
 	"github.com/dimaskiddo/lmd-ng/pkg/clamav"
+	"github.com/dimaskiddo/lmd-ng/pkg/disinfect"
 )
 
 // Updater handles downloading and applying signature database updates.

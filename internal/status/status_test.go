@@ -158,6 +158,32 @@ func TestRealtimeProtectionDownMeansPartlyProtected(t *testing.T) {
 	}
 }
 
+func TestPausedRealtimeProtectionCountsAsDown(t *testing.T) {
+	env := healthy()
+	env.RTPState = func() (*rtp.State, error) {
+		return &rtp.State{Updated: now.Add(-5 * time.Second), Started: now, Paused: true, PausedUntil: now.Add(30 * time.Minute)}, nil
+	}
+
+	r := Collect(context.Background(), env)
+	it := find(r, "Real-time protection")
+
+	if it == nil || it.Severity != Fail || !strings.HasPrefix(it.Value, "paused until ") || !strings.Contains(it.Fix, "rtp resume") {
+		t.Fatalf("item = %+v", it)
+	}
+
+	if r.Verdict != PartlyProtected || r.ExitCode() != 2 {
+		t.Errorf("verdict %s exit %d, want partly protected with exit 2", r.Verdict, r.ExitCode())
+	}
+
+	env.RTPState = func() (*rtp.State, error) {
+		return &rtp.State{Updated: now.Add(-5 * time.Second), Started: now, Paused: true}, nil
+	}
+
+	if it := find(Collect(context.Background(), env), "Real-time protection"); it == nil || it.Value != "paused until you resume it" {
+		t.Errorf("item = %+v", it)
+	}
+}
+
 func TestWarningsKeepTheVerdictButChangeTheExitCode(t *testing.T) {
 	for name, mutate := range map[string]func(*Env){
 		"signatures too old": func(e *Env) { e.LastUpdate = func() time.Time { return now.Add(-9 * 24 * time.Hour) } },

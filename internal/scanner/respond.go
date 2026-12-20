@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
-	"github.com/dimaskiddo/lmd-ng/internal/disinfect"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 	"github.com/dimaskiddo/lmd-ng/internal/notifier"
 	"github.com/dimaskiddo/lmd-ng/internal/quarantine"
+	"github.com/dimaskiddo/lmd-ng/pkg/disinfect"
 )
 
 // Action is what Respond did to a detected file.

@@ -150,7 +150,7 @@ func TestDetectionWordingIsCalmAndHonest(t *testing.T) {
 	host := "web1"
 
 	removed := Detection{FilePath: "/up/a.php", Quarantined: true}
-	if !strings.Contains(removed.Title(), "removed") || !strings.Contains(removed.Summary(host), "moved to quarantine") {
+	if !strings.Contains(removed.Title(), "Removed") || !strings.Contains(removed.Summary(host), "moved to quarantine") {
 		t.Errorf("quarantined: %q / %q", removed.Title(), removed.Summary(host))
 	}
 

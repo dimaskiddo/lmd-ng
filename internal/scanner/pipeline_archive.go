@@ -11,8 +11,8 @@ import (
 
 	"github.com/dimaskiddo/lmd-ng/internal/config"
 	"github.com/dimaskiddo/lmd-ng/internal/log"
-	"github.com/dimaskiddo/lmd-ng/internal/scanner/archive"
 	"github.com/dimaskiddo/lmd-ng/internal/util"
+	"github.com/dimaskiddo/lmd-ng/pkg/archive"
 )
 
 // archiveSep separates the path inside an archive from the signature's own
