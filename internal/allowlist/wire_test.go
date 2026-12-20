@@ -1,6 +1,7 @@
 package allowlist
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,7 +47,7 @@ func TestDecodeWireRefusesWhatCannotBeTrusted(t *testing.T) {
 		}
 	}
 
-	if _, err := DecodeWire(make([]byte, wireMax+1)); err == nil {
+	if _, err := DecodeWire(make([]byte, WireMax+1)); err == nil {
 		t.Error("an oversized payload was accepted")
 	}
 }
@@ -141,5 +142,11 @@ func TestWatcherKeepsTheListWhenTheFileCannotBeChecked(t *testing.T) {
 
 	if d, v := w.Current(); len(d.Files) != 0 || v == v1 {
 		t.Errorf("a removed file means an empty list: %v version %d", d, v)
+	}
+}
+
+func TestEncodeWireRefusesMoreEntriesThanAServerTakes(t *testing.T) {
+	if _, err := EncodeWire(Wire{Files: make([]WireFile, maxWireEntries+1)}); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("err = %v, want ErrTooLarge", err)
 	}
 }

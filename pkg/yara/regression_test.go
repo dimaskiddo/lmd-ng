@@ -628,6 +628,25 @@ func TestYARALoadAfterMatchStillMatches(t *testing.T) {
 	}
 }
 
+func TestYARARulesFromTwoLoadsShareAtomsAndStillMatch(t *testing.T) {
+	s := loadYARA(t, `rule a { strings: $x = "abcdef" condition: $x }`)
+
+	if err := s.Load(strings.NewReader(`rule b { strings: $y = "abcxyz" condition: $y }`), "more"); err != nil {
+		t.Fatal(err)
+	}
+
+	for in, want := range map[string][]string{
+		"abcdef":        {"a"},
+		"abcxyz":        {"b"},
+		"abcdef abcxyz": {"a", "b"},
+		"abc":           nil,
+	} {
+		if got := match(s, in); !slices.Equal(got, want) {
+			t.Errorf("%q matched %v, want %v", in, got, want)
+		}
+	}
+}
+
 func TestYARACancelledScanReturnsNothing(t *testing.T) {
 	s := loadYARA(t, `rule a { condition: true }`)
 

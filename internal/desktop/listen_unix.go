@@ -10,6 +10,7 @@ import (
 	"strconv"
 
 	"github.com/dimaskiddo/lmd-ng/internal/log"
+	"github.com/dimaskiddo/lmd-ng/internal/util"
 )
 
 // listen opens the alert socket. Its mode is 0666 so any user's agent can
@@ -41,7 +42,7 @@ func listen(path string, users []string) (net.Listener, func(net.Conn) bool, err
 		return nil, nil, fmt.Errorf("set permissions on %s: %w", path, err)
 	}
 
-	return ln, uidAuthorizer(users, peerUID), nil
+	return ln, uidAuthorizer(users, util.PeerUID), nil
 }
 
 // uidAuthorizer admits root and the listed accounts. Names are resolved once:

@@ -187,6 +187,7 @@ Each daemon component writes to its **own log file** (default `<logs_dir>/lmd-ng
 *   **`lmd-ng config set <setting> [value...]`**: Change a setting in `config.yaml`. The whole file is checked first, so a value that would stop LMD-NG from starting is refused. Asks for the configuration password; running services reload by themselves, with no restart. A secret setting (password, token, key) asks for its value at the terminal when none is given. Changing `quarantine.encryption_key` is refused while encrypted files are in quarantine, unless you add `--force`.
 *   **`lmd-ng config set-password`** / **`lmd-ng config reset-password`**: Set the configuration password (typed twice at a terminal; it cannot be piped in), or change it after typing the current one. Only a hash is kept, in `.lmd-ng-config` beside `config.yaml`.
 *   **`lmd-ng cert issue <name> [--out DIR]`**: On the database server, create `ca.crt`, `client.crt` and `client.key` for one remote client.
+*   **`lmd-ng cert list` / `cert revoke <name|serial|file>`**: Show the issued client certificates, or cut one off at once (no restart; an open connection is closed at its next request).
 *   **`lmd-ng version`**: Display binary version and commit hash.
 
 `rtp pause`, `rtp resume`, `service` (every operation), `allow` (adding or removing), `quarantine restore`, `quarantine remove` and `upgrade` need administrator rights and, once a configuration password is set, that password typed at a terminal. The password belongs to the config file in use (`--config`), and it stops scripts and mistakes rather than an administrator.
@@ -194,7 +195,7 @@ Each daemon component writes to its **own log file** (default `<logs_dir>/lmd-ng
 `upgrade`, `update`, `version`, `service`, `quarantine`, `allow`, `cert`, `config`, `rtp` and `scan` print a report in the same layout as `status` (marks, sections, "What to do" hints) and take the same `--json`, `--verbose` and `--no-color` flags.
 
 ### 🌐 Remote Database Server
-RTP and `scan` can use a database server on another machine. On the server set `server.network: tcp` and `server.address: "0.0.0.0:7890"` (and firewall the port), run `lmd-ng cert issue <name>`, and copy the three files into the client's `tls.certs_dir`. On the client set `server.remote_address: "<server>:7890"`. That host keeps no signatures, runs RTP only (`lmd-ng daemon`, `service install`), and keeps its own `allowlist.json`, which is sent along with its scans.
+RTP and `scan` can use a database server on another machine. On the server set `server.network: both` (or `tcp`) and `server.address: "0.0.0.0:7890"` (and firewall the port), run `lmd-ng cert issue <name>`, and copy the three files into the client's `tls.certs_dir`. On the client set `server.remote_address: "<server>:7890"`. That host keeps no signatures, runs RTP only (`lmd-ng daemon`, `service install`), and keeps its own `allowlist.json`, which is sent along with its scans, however long it is. A web server hook on the same machine can use the unix socket instead: `server.socket_group` lets its group connect, and it scans files and nothing else.
 
 ### 📥 Quarantine Management
 *   **`lmd-ng quarantine list`**: List all quarantined files.

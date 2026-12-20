@@ -90,8 +90,7 @@ type Store struct {
 	nvar    int
 	nbytes  int // pattern bytes held, against maxPatternBytes
 	pending []*yVariant
-	pop     map[uint32]int // how many variants' windows share each 3-byte key
-	owner   []int32        // rule index by string index
+	owner   []int32 // rule index by string index
 	always  []int
 	exact   map[uint32][]*yVariant
 	fold    map[uint32][]*yVariant
@@ -114,7 +113,6 @@ func New() *Store {
 		byName:       map[string]*yRule{},
 		exact:        map[uint32][]*yVariant{},
 		fold:         map[uint32][]*yVariant{},
-		pop:          map[uint32]int{},
 		Skipped:      map[string]int{},
 		skippedNames: map[string]bool{},
 	}
@@ -241,6 +239,10 @@ func (s *Store) finalize() {
 
 	wins := make([]window, len(s.pending))
 
+	// How many variants share each 3-byte key: this batch's windows plus the
+	// atoms earlier batches put in the tables. The tables fill only below, so
+	// the seed is what earlier batches left.
+	pop := map[uint32]int{}
 	seen := map[uint32]bool{}
 
 	for i, v := range s.pending {
@@ -251,7 +253,12 @@ func (s *Store) finalize() {
 		for _, k := range wins[i].keys {
 			if !seen[k] {
 				seen[k] = true
-				s.pop[k]++
+
+				if _, ok := pop[k]; !ok {
+					pop[k] = len(s.exact[k]) + len(s.fold[k])
+				}
+
+				pop[k]++
 			}
 		}
 	}
@@ -262,7 +269,7 @@ func (s *Store) finalize() {
 
 		for w, at := range wins[i].starts {
 			k := wins[i].keys[w]
-			cost := bytepattern.ByteCost(byte(k>>16)) + bytepattern.ByteCost(byte(k>>8)) + bytepattern.ByteCost(byte(k)) + 6*s.pop[k]
+			cost := bytepattern.ByteCost(byte(k>>16)) + bytepattern.ByteCost(byte(k>>8)) + bytepattern.ByteCost(byte(k)) + 6*pop[k]
 
 			if cost < bestCost {
 				best, bestCost = at, cost

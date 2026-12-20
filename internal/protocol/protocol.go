@@ -80,9 +80,31 @@ const (
 
 	// MsgClientAllowlist hands the server the client's own allowlist, which it
 	// applies to every scan on this connection, on top of its own.
-	// Payload: JSON allowlist.Wire
+	// Payload: JSON allowlist.Wire, or its last piece after MsgClientAllowlistPart frames
 	// Reply: MsgReloadAck, or MsgError when the list is invalid (the connection stays open)
 	MsgClientAllowlist byte = 0x0E
+
+	// MsgClientAllowlistPart carries a leading piece of a client allowlist that
+	// is bigger than one frame. The last piece is sent as MsgClientAllowlist.
+	// Payload: raw bytes of the JSON allowlist.Wire
+	// Reply: MsgReloadAck, or MsgError (AllowlistBusy) when the server will not hold more
+	MsgClientAllowlistPart byte = 0x0F
+
+	// MsgClientAllowlistDigest asks the server to apply a client allowlist it
+	// already holds from another connection, so the list is not sent again.
+	// Payload: the 32-byte SHA-256 of the JSON allowlist.Wire
+	// Reply: MsgReloadAck, or MsgError (AllowlistUnknown) when the server holds no such list
+	MsgClientAllowlistDigest byte = 0x10
+)
+
+// Error texts of the client allowlist exchange. A client tells them apart by
+// their start.
+const (
+	// AllowlistBusy means the server holds too many unfinished allowlists to take
+	// another now; the client may try again shortly.
+	AllowlistBusy = "allowlist busy"
+	// AllowlistUnknown answers a digest of a list the server does not hold.
+	AllowlistUnknown = "allowlist not held"
 )
 
 // Error texts a server sends when it cannot scan by path. A client falls back

@@ -52,19 +52,23 @@ type LoggingConfig struct {
 
 // ServerConfig holds DBS server/client connection configuration.
 type ServerConfig struct {
-	Network             string    `yaml:"network" mapstructure:"network"`                             // "unix" or "tcp" (default: "unix")
+	Network             string    `yaml:"network" mapstructure:"network"`                             // "unix", "tcp" or "both" (default: "unix")
 	SocketPath          string    `yaml:"socket_path" mapstructure:"socket_path"`                     // Unix socket path
+	SocketGroup         string    `yaml:"socket_group" mapstructure:"socket_group"`                   // Group that may connect to the unix socket; empty means root only
 	Address             string    `yaml:"address" mapstructure:"address"`                             // TCP listen address
 	SocketBacklog       int       `yaml:"socket_backlog" mapstructure:"socket_backlog"`               // Listen backlog for DBS server
 	ConnectionPoolLimit int       `yaml:"connection_pool_limit" mapstructure:"connection_pool_limit"` // Max reusable connections for client
 	StreamBufferLimit   string    `yaml:"stream_buffer_limit" mapstructure:"stream_buffer_limit"`     // Limit for RAM buffering before falling back to disk temp files (e.g., "10M")
 	AllowPathScan       bool      `yaml:"allow_path_scan" mapstructure:"allow_path_scan"`             // Let local clients ask the server to open files itself (unix socket only)
-	RemoteAddress       string    `yaml:"remote_address" mapstructure:"remote_address"`               // host:port of a DBS on another machine; set means this host is client-only
+	RemoteAddress       string    `yaml:"remote_address" mapstructure:"remote_address"`               // host:port of a DBS on another machine, or unix:<path> for one on this machine; set means this host is client-only
 	TLS                 TLSConfig `yaml:"tls" mapstructure:"tls"`
 }
 
 // DefaultEncryptionKey is the shipped placeholder; anyone can derive the quarantine key from it.
 const DefaultEncryptionKey = "CHANGE-THIS-TO-YOUR-SECRET-KEY"
+
+// remoteUnixPrefix marks a remote_address that names a unix socket on this machine.
+const remoteUnixPrefix = "unix:"
 
 // Remote reports whether this host uses a database server on another machine.
 func (s ServerConfig) Remote() bool { return s.RemoteAddress != "" }
@@ -73,6 +77,10 @@ func (s ServerConfig) Remote() bool { return s.RemoteAddress != "" }
 // otherwise the local endpoint, with a listen-everything host replaced by
 // loopback so a server listening on 0.0.0.0 can still be reached by its own host.
 func (s ServerConfig) DialEndpoint() (network, address string) {
+	if path, ok := strings.CutPrefix(s.RemoteAddress, remoteUnixPrefix); ok {
+		return "unix", path
+	}
+
 	if s.Remote() {
 		return "tcp", s.RemoteAddress
 	}
@@ -104,6 +112,18 @@ func (s ServerConfig) Validate() error {
 	}
 
 	if s.RemoteAddress == "" {
+		return s.validateListeners()
+	}
+
+	if path, ok := strings.CutPrefix(s.RemoteAddress, remoteUnixPrefix); ok {
+		if runtime.GOOS == "windows" {
+			return fmt.Errorf("remote_address %q: unix sockets are not used on Windows, use host:port", s.RemoteAddress)
+		}
+
+		if !filepath.IsAbs(path) {
+			return fmt.Errorf("remote_address %q needs an absolute socket path after %q", s.RemoteAddress, remoteUnixPrefix)
+		}
+
 		return nil
 	}
 
@@ -119,8 +139,25 @@ func (s ServerConfig) Validate() error {
 	return nil
 }
 
-// Endpoint returns the DBS network and address. An unset or unknown network
-// means unix, or tcp on Windows where unix sockets are not used.
+// validateListeners checks what a host that runs the server opens. A client-only
+// host opens nothing, so its listener settings do not matter.
+func (s ServerConfig) validateListeners() error {
+	switch s.Network {
+	case "", "unix", "tcp", "both":
+	default:
+		return fmt.Errorf("network %q is not known: use unix, tcp or both", s.Network)
+	}
+
+	if unixPath, _ := s.Listeners(); s.SocketGroup != "" && unixPath == "" {
+		return fmt.Errorf("socket_group needs a unix socket, but network %q opens none here", s.Network)
+	}
+
+	return nil
+}
+
+// Endpoint returns the DBS network and address that local clients use. An
+// unset network means unix, or tcp on Windows where unix sockets are not used.
+// "both" is reached over the unix socket, which keeps path scans.
 func (s ServerConfig) Endpoint() (network, address string) {
 	network = s.Network
 	if network != "tcp" && network != "unix" {
@@ -135,6 +172,20 @@ func (s ServerConfig) Endpoint() (network, address string) {
 	}
 
 	return network, s.SocketPath
+}
+
+// Listeners returns what the server opens: a unix socket path, a TCP address,
+// or both. Either is empty when it is not opened.
+func (s ServerConfig) Listeners() (unixPath, tcpAddr string) {
+	if s.Network == "both" && runtime.GOOS != "windows" {
+		return s.SocketPath, s.Address
+	}
+
+	if network, address := s.Endpoint(); network == "tcp" {
+		return "", address
+	}
+
+	return s.SocketPath, ""
 }
 
 // defaultStreamBufferLimit is used when stream_buffer_limit is empty.

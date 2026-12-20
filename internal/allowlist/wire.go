@@ -16,13 +16,14 @@ import (
 	"github.com/dimaskiddo/lmd-ng/internal/log"
 )
 
-// wireMax is the largest encoded allowlist a client may send: one protocol frame.
-const wireMax = 1 << 20
+// WireMax is the largest encoded allowlist a client may send. A list bigger
+// than one protocol frame travels in several.
+const WireMax = 16 << 20
 
 // maxWireEntries bounds how many files and signature names one list may hold.
 const maxWireEntries = 100000
 
-// ErrTooLarge is returned when an allowlist does not fit in one frame.
+// ErrTooLarge is returned when an allowlist is bigger than a client may send.
 var ErrTooLarge = errors.New("allowlist is too large to send to the database server")
 
 // Wire is the part of the allowlist a client sends to a remote database server
@@ -52,16 +53,18 @@ func (d *Data) Wire() Wire {
 // Empty reports whether the list allows nothing.
 func (w Wire) Empty() bool { return len(w.Files) == 0 && len(w.Signatures) == 0 }
 
-// EncodeWire serialises w for one frame. A list that does not fit one frame
-// (about 12,000 files) is refused instead of split; chunk it when allowlists
-// grow that large.
+// EncodeWire serialises w. A list over WireMax or over the entry limit is refused.
 func EncodeWire(w Wire) ([]byte, error) {
+	if len(w.Files) > maxWireEntries || len(w.Signatures) > maxWireEntries {
+		return nil, ErrTooLarge
+	}
+
 	raw, err := json.Marshal(w)
 	if err != nil {
 		return nil, err
 	}
 
-	if len(raw) > wireMax {
+	if len(raw) > WireMax {
 		return nil, ErrTooLarge
 	}
 
@@ -71,7 +74,7 @@ func EncodeWire(w Wire) ([]byte, error) {
 // DecodeWire checks a list received from a client and turns it into a Matcher.
 // Everything in it is untrusted: hashes, sizes and patterns are validated.
 func DecodeWire(payload []byte) (*Matcher, error) {
-	if len(payload) > wireMax {
+	if len(payload) > WireMax {
 		return nil, ErrTooLarge
 	}
 

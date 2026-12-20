@@ -43,17 +43,28 @@ With `--mode generic` each file gets a line, `CLEAN: <path>`, `INFECTED: <signat
 
 ## Set up the hook host
 
-The database server socket is for root, and the full configuration holds secrets, so the web server user does not use them. It gets a small client-only configuration and its own certificate, as a remote client does (see "Remote Client Setup" in [WORKFLOWS.md](WORKFLOWS.md)). On one machine:
+The database server socket is for root, and the full configuration holds secrets, so the web server user does not use them. It gets a small client-only configuration and its own certificate, as a remote client does (see "Remote Client Setup" in [WORKFLOWS.md](WORKFLOWS.md)). A hook may scan files and nothing else: the server refuses reloads from it, and never opens files by path for it. On one machine:
 
-1. On the database server make DBS listen on the loopback address, with mutual TLS, in `config.yaml`, then restart DBS:
+1. On the database server let the hook reach DBS, then restart DBS. Pick one of two ways in `config.yaml`:
 
-   ```yaml
-   server:
-     network: tcp
-     address: "127.0.0.1:7890"
-   ```
+   - **A group on the unix socket (no network port).** The web server user's group may connect to the socket, which stays closed to everyone else. Local commands and RTP keep their fast path scans.
 
-   Existing local commands (`status`, `scan`, RTP) keep working: they use the same setting.
+     ```yaml
+     server:
+       socket_group: "www-data"
+     ```
+
+     The folder of `socket_path` must let that group enter it (execute permission). The default is the application folder, so check it with `namei -l <socket_path>`.
+
+   - **Loopback TCP next to the unix socket.** Local commands keep the unix socket, and the hook uses a port that only this machine can reach:
+
+     ```yaml
+     server:
+       network: both
+       address: "127.0.0.1:7890"
+     ```
+
+   In both ways the hook proves who it is with the certificate of step 2, so a user that is allowed to connect still cannot scan without it.
 
 2. Issue a certificate for the hook, and keep it where only the web server user can read it:
 
@@ -80,6 +91,8 @@ The database server socket is for root, and the full configuration holds secrets
        certs_dir: "/etc/lmd-ng/hook/certs"
    ```
 
+   With the group socket, use the socket in place of the address: `remote_address: "unix:/usr/local/lmd-ng/lmd-ng.sock"` (the absolute `socket_path` of the server).
+
    Make `/var/log/lmd-ng-hook` writable by the same user. The certificate files `ca.crt`, `client.crt` and `client.key` must be directly inside `certs_dir`.
 
 4. Make the program ModSecurity calls. `@inspectFile` takes a program path and passes the uploaded file as its argument, so a three-line wrapper holds the options. Save it as `/usr/local/bin/lmd-ng-hook`, mode 755:
@@ -96,6 +109,10 @@ The database server socket is for root, and the full configuration holds secrets
    ```
 
    It should print `1 OK`. An error such as `1 error: ... not available` means the database server is not reachable with that certificate: check the address, the certificates and that DBS is running.
+
+## Cut a hook off
+
+`sudo lmd-ng cert list` shows every certificate that was issued, and `sudo lmd-ng cert revoke hook` stops the hook one named `hook` from being accepted. The server notices within a second and needs no restart; the wrapper then answers `1 error: ...` (or rejects the upload with `--fail-closed`). To get it working again, issue a new certificate.
 
 ## Apache2
 
@@ -147,6 +164,6 @@ Without ModSecurity, an NGINX site has two choices. Let RTP watch the upload fol
 
 - **Every upload passes, nothing in the audit log.** `SecTmpSaveUploadedFiles` is missing, or the rules file is not loaded. With NGINX check `modsecurity on` and that `SecRuleEngine On` is in the rules.
 - **`1 error: failed to load configuration`.** The user cannot read `/etc/lmd-ng/hook/config.yaml`.
-- **`1 error: ... not available` or a TLS error.** DBS is not listening on `server.address`, or the certificates in `certs_dir` are not those `cert issue` wrote. Run the wrapper by hand as the web server user.
-- **The program is never called.** SELinux or AppArmor may stop the web server from running it: allow the web server domain to execute `/usr/local/bin/lmd-ng-hook` and `lmd-ng` and to connect to the loopback port.
+- **`1 error: ... not available` or a TLS error.** DBS is not listening on `server.address` (or the web server group cannot enter the socket folder), or the certificates in `certs_dir` are not those `cert issue` wrote. Run the wrapper by hand as the web server user.
+- **The program is never called.** SELinux or AppArmor may stop the web server from running it: allow the web server domain to execute `/usr/local/bin/lmd-ng-hook` and `lmd-ng` and to connect to the loopback port or the unix socket.
 - **Large uploads are slow or time out.** The check streams the file to DBS, so it takes as long as a scan of it. Raise `--timeout` in the wrapper, and keep it lower than the timeout of the web server.

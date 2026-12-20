@@ -295,6 +295,19 @@ func ClientCertPaths(cfg *config.Config) (certFile, keyFile, caFile string) {
 	return certFile, keyFile, caFile
 }
 
+// ClientCertDER returns this host's own client certificate in DER form, so a
+// server can tell its host's commands from other clients that hold a certificate.
+func ClientCertDER(cfg *config.Config) ([]byte, error) {
+	certFile, _, _ := ClientCertPaths(cfg)
+
+	cert, err := parseCertFile(certFile)
+	if err != nil {
+		return nil, err
+	}
+
+	return cert.Raw, nil
+}
+
 // generateCA creates a self-signed CA certificate and private key.
 func generateCA() (certPEM, keyPEM []byte, privKey *ecdsa.PrivateKey, err error) {
 	privKey, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -471,17 +484,14 @@ func validateRemoteCerts(cfg *config.Config) error {
 
 // IssueClientCert writes ca.crt, client.crt and client.key for one remote client
 // into outDir and returns their paths. The client certificate is signed by the
-// server's own CA, which is the only thing the server trusts.
-//
-// a certificate cannot be revoked on its own; to cut a client off,
-// replace the CA and issue the rest again. Add a revocation list or an allowed
-// name list when clients come and go often.
+// server's own CA, which is the only thing the server trusts. It is recorded in
+// the certs folder, so RevokeClientCert can cut the client off by name.
 func IssueClientCert(cfg *config.Config, name, outDir string, force bool) ([]string, error) {
 	tlsCfg := &cfg.Server.TLS
 
 	switch {
 	case cfg.Server.Remote():
-		return nil, fmt.Errorf("this host uses a remote database server and has no CA; run this on the database server")
+		return nil, ErrRemoteHost
 
 	case !tlsCfg.AutoCert:
 		return nil, fmt.Errorf("auto_cert is disabled, so the CA is yours: sign the client certificate with it")
@@ -523,6 +533,20 @@ func IssueClientCert(cfg *config.Config, name, outDir string, force bool) ([]str
 	certPEM, keyPEM, err := generateSignedCert(caCert, caKey, name, false)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate the certificate for %s: %w", name, err)
+	}
+
+	block, _ := pem.Decode(certPEM)
+
+	issued, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read back the new certificate: %w", err)
+	}
+
+	err = updateRecords(cfg, func(recs []ClientRecord) ([]ClientRecord, error) {
+		return append(recs, ClientRecord{Name: name, Serial: serialOf(issued), Issued: issued.NotBefore, Expires: issued.NotAfter}), nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	if err := writeCertFiles(files[1], certPEM, files[2], keyPEM); err != nil {

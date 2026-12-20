@@ -21,19 +21,20 @@ logging:
   compress: true
 
 server:
-  network: "unix"                    # "unix" (default) or "tcp"
-  socket_path: "./lmd-ng.sock"       # Unix socket path (used when network=unix)
-  address: "127.0.0.1:7890"          # TCP listen address (used when network=tcp)
+  network: "unix"                    # "unix" (default), "tcp", or "both" (the unix socket for this host plus the TCP address for hooks and remote clients)
+  socket_path: "./lmd-ng.sock"       # Unix socket path (used when network=unix or both)
+  address: "127.0.0.1:7890"          # TCP listen address (used when network=tcp or both)
+  socket_group: ""                   # Let this group connect to the unix socket (mode 0660), e.g. "www-data" for a web server hook; empty = root only
 
   # Use a database server on another machine (this host then runs RTP and scans only, with no signatures of its own).
   # On the server: network: tcp, address: "0.0.0.0:7890" (firewall the port), then 'lmd-ng cert issue <name>'.
   # Copy ca.crt, client.crt and client.key into this host's tls.certs_dir. Your allowlist.json stays here and is sent with each scan.
-  remote_address: ""                 # e.g. "10.0.0.5:7890"; empty = use the local server
+  remote_address: ""                 # e.g. "10.0.0.5:7890", or "unix:/path/to/lmd-ng.sock" for a hook on the server's own host; empty = use the local server
 
   socket_backlog: 1024               # Listen backlog for DBS server socket (no effect on Windows)
   connection_pool_limit: 256         # Max reusable DBS client connections
   stream_buffer_limit: "10M"
-  allow_path_scan: true              # Local unix-socket clients let DBS open files itself: nothing is copied or encrypted on the socket
+  allow_path_scan: true              # Root (and the user DBS runs as) on the unix socket let DBS open files itself: nothing is copied or encrypted on the socket. Other users and remote clients are always streamed
   tls:
     # TLS is always enabled (no toggle) to prevent payload tampering
     auto_cert: true                  # Auto-generate self-signed certs on any command

@@ -2,6 +2,7 @@ package dbs
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -49,6 +50,11 @@ const (
 	// server-side or OS-level idle connection timeout.
 	connectionIdleTimeout = 4 * time.Minute
 
+	// allowlistTries is how often a client asks a server that is busy taking
+	// allowlists, waiting allowlistBackoff, then twice as long, in between.
+	allowlistTries   = 3
+	allowlistBackoff = 100 * time.Millisecond
+
 	// writeTimeout bounds each outgoing chunk to a stalled server.
 	writeTimeout = 30 * time.Second
 
@@ -68,10 +74,12 @@ type pooledConn struct {
 	version  uint64 // allowlist version the server holds for this connection
 }
 
-// allowConn is a connection the client's allowlist was sent on.
+// allowConn is a connection the client's allowlist was sent on. One that ended
+// up without it is closed after use instead of pooled, so the next scan tries again.
 type allowConn struct {
 	net.Conn
-	version uint64
+	version  uint64
+	unpooled bool
 }
 
 // scanBufPool reuses byte buffers for streaming file chunks to DBS,
@@ -104,6 +112,9 @@ type Client struct {
 	// noAllowlist is set for good when the server turns out not to accept it.
 	noAllowlist atomic.Bool
 
+	// noDigest is set for good when the server does not know the digest message.
+	noDigest atomic.Bool
+
 	allowSt allowState
 
 	// downUntil (unix nanoseconds) is set when the server stayed away for a
@@ -131,7 +142,8 @@ func NewClient(cfg *config.Config) (*Client, error) {
 		maxSymlinkDepth: cfg.Scanner.MaxSymlinkDepth,
 		gate:            scanner.NewSizeGate(cfg),
 	}
-	c.pathScan.Store(network == "unix" && cfg.Server.AllowPathScan)
+	// A remote server, on another machine or in a group socket, never opens files for this client.
+	c.pathScan.Store(network == "unix" && cfg.Server.AllowPathScan && !cfg.Server.Remote())
 
 	if cfg.Server.Remote() {
 		c.allow = allowlist.NewWatcher(allowlist.Path(cfg))
@@ -174,6 +186,11 @@ func (c *Client) releaseConn(conn net.Conn) {
 		idleTime: time.Now(),
 	}
 	if ac, ok := conn.(*allowConn); ok {
+		if ac.unpooled {
+			conn.Close()
+			return
+		}
+
 		pconn.version = ac.version
 	}
 	select {
@@ -237,12 +254,13 @@ type allowState struct {
 	seen   bool
 	ver    uint64
 	body   []byte // nil when the list is empty or cannot be sent
+	digest [sha256.Size]byte
 	warned bool
 }
 
-// allowPayload returns what to send a server for the current allowlist, and the
-// version it stands for.
-func (c *Client) allowPayload() ([]byte, uint64) {
+// allowPayload returns what to send a server for the current allowlist, its
+// digest, and the version it stands for.
+func (c *Client) allowPayload() ([]byte, [sha256.Size]byte, uint64) {
 	data, version := c.allow.Current()
 
 	st := &c.allowSt
@@ -257,12 +275,12 @@ func (c *Client) allowPayload() ([]byte, uint64) {
 			if err != nil {
 				log.Error("The allowlist could not be sent to the database server; allowed files may be reported again", "error", err)
 			} else {
-				st.body = body
+				st.body, st.digest = body, sha256.Sum256(body)
 			}
 		}
 	}
 
-	return st.body, st.ver
+	return st.body, st.digest, st.ver
 }
 
 // warnRejected says once for each version of the list that the server refused it.
@@ -284,39 +302,64 @@ func (c *Client) warnRejected(version uint64, err error) {
 // dialForScan dials and, for a client of a remote server, hands the server the
 // client's allowlist before the first scan.
 func (c *Client) dialForScan(ctx context.Context) (net.Conn, error) {
-	conn, err := c.dial(ctx)
-	if err != nil || c.allow == nil || c.noAllowlist.Load() {
-		return conn, err
-	}
+	for busy := 0; ; {
+		conn, err := c.dial(ctx)
+		if err != nil || c.allow == nil || c.noAllowlist.Load() {
+			return conn, err
+		}
 
-	body, version := c.allowPayload()
+		body, digest, version := c.allowPayload()
 
-	if body != nil {
-		err = c.sendAllowlist(ctx, conn, body)
-	}
+		if body != nil {
+			err = c.sendAllowlist(ctx, conn, body, digest)
+		}
 
-	switch {
-	case err == nil:
-		return &allowConn{Conn: conn, version: version}, nil
+		switch {
+		case err == nil:
+			return &allowConn{Conn: conn, version: version}, nil
 
-	case errors.Is(err, errAllowlistRejected):
-		// A bad list must not switch protection off: the server keeps the
-		// connection, and scans go on without the list.
-		c.warnRejected(version, err)
+		case errors.Is(err, errAllowlistBusy):
+			if busy == allowlistTries-1 {
+				// The connection scans without the list, and is not kept.
+				c.warnRejected(version, err)
 
-		return &allowConn{Conn: conn, version: version}, nil
+				return &allowConn{Conn: conn, version: version, unpooled: true}, nil
+			}
 
-	case errors.Is(err, errAllowlistUnsupported):
-		conn.Close()
-		c.noAllowlist.Store(true)
-		log.Warn("The database server does not accept a client allowlist (older version); files you allowed here may be reported")
+			conn.Close()
 
-		return c.dial(ctx)
+			select {
+			case <-time.After(allowlistBackoff << busy):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 
-	default:
-		conn.Close()
+			busy++
 
-		return nil, err
+		case errors.Is(err, errAllowlistRejected):
+			// A bad list must not switch protection off: the server keeps the
+			// connection, and scans go on without the list.
+			c.warnRejected(version, err)
+
+			return &allowConn{Conn: conn, version: version}, nil
+
+		case errors.Is(err, errDigestUnsupported):
+			// That server closes the connection on a message it does not know.
+			conn.Close()
+			c.noDigest.Store(true)
+
+		case errors.Is(err, errAllowlistUnsupported):
+			conn.Close()
+			c.noAllowlist.Store(true)
+			log.Warn("The database server does not accept a client allowlist (older version); files you allowed here may be reported")
+
+			return c.dial(ctx)
+
+		default:
+			conn.Close()
+
+			return nil, err
+		}
 	}
 }
 
@@ -324,39 +367,92 @@ var (
 	// errAllowlistUnsupported means the server is too old to know MsgClientAllowlist.
 	errAllowlistUnsupported = errors.New("server does not accept a client allowlist")
 
+	// errDigestUnsupported means the server knows allowlists but not MsgClientAllowlistDigest.
+	errDigestUnsupported = errors.New("server does not accept an allowlist digest")
+
 	// errAllowlistRejected means the server read the list and found it invalid.
 	errAllowlistRejected = errors.New("server rejected the client allowlist")
+
+	// errAllowlistBusy means the server had no room for the list at that moment.
+	errAllowlistBusy = errors.New("server is busy taking allowlists")
+
+	// errAllowlistNotHeld means the server holds no list with that digest.
+	errAllowlistNotHeld = errors.New("server does not hold that allowlist")
 )
 
-// sendAllowlist puts the encoded allowlist on conn's server side.
-func (c *Client) sendAllowlist(ctx context.Context, conn net.Conn, payload []byte) error {
-	stop := bindContext(ctx, conn, quickTimeout)
+// sendAllowlist puts the encoded allowlist on conn's server side. It offers the
+// digest first, which is enough when another connection already delivered the
+// list. Otherwise a list over one frame goes in pieces, each acknowledged, the
+// last as the usual message.
+func (c *Client) sendAllowlist(ctx context.Context, conn net.Conn, payload []byte, digest [sha256.Size]byte) error {
+	timeout := quickTimeout
+	if len(payload) > protocol.MaxPayloadSize {
+		timeout = resultTimeout
+	}
+
+	stop := bindContext(ctx, conn, timeout)
 	defer func() {
 		stop()
 		conn.SetDeadline(time.Time{})
 	}()
 
-	if err := protocol.WriteFrame(conn, protocol.MsgClientAllowlist, payload); err != nil {
+	if !c.noDigest.Load() {
+		err := exchangeAllowlist(conn, protocol.MsgClientAllowlistDigest, digest[:])
+
+		switch {
+		case err == nil:
+			return nil
+
+		case errors.Is(err, errAllowlistUnsupported):
+			return errDigestUnsupported
+
+		case !errors.Is(err, errAllowlistNotHeld):
+			return err
+		}
+	}
+
+	for len(payload) > protocol.MaxPayloadSize {
+		if err := exchangeAllowlist(conn, protocol.MsgClientAllowlistPart, payload[:protocol.MaxPayloadSize]); err != nil {
+			return err
+		}
+
+		payload = payload[protocol.MaxPayloadSize:]
+	}
+
+	return exchangeAllowlist(conn, protocol.MsgClientAllowlist, payload)
+}
+
+// exchangeAllowlist sends one message and reads the server's answer to it.
+func exchangeAllowlist(conn net.Conn, msgType byte, piece []byte) error {
+	if err := protocol.WriteFrame(conn, msgType, piece); err != nil {
 		return fmt.Errorf("failed to send the allowlist: %w", err)
 	}
 
-	msgType, reply, err := protocol.ReadFrame(conn)
+	got, reply, err := protocol.ReadFrame(conn)
 	if err != nil {
 		return fmt.Errorf("failed to read the answer to the allowlist: %w", err)
 	}
 
+	text := string(reply)
+
 	switch {
-	case msgType == protocol.MsgReloadAck:
+	case got == protocol.MsgReloadAck:
 		return nil
 
-	case msgType == protocol.MsgError && strings.HasPrefix(string(reply), protocol.UnknownMessage):
+	case got != protocol.MsgError:
+		return fmt.Errorf("expected acknowledgement 0x%02x, got 0x%02x", protocol.MsgReloadAck, got)
+
+	case strings.HasPrefix(text, protocol.UnknownMessage):
 		return errAllowlistUnsupported
 
-	case msgType == protocol.MsgError:
-		return fmt.Errorf("%w: %s", errAllowlistRejected, reply)
+	case strings.HasPrefix(text, protocol.AllowlistUnknown):
+		return errAllowlistNotHeld
+
+	case strings.HasPrefix(text, protocol.AllowlistBusy):
+		return errAllowlistBusy
 
 	default:
-		return fmt.Errorf("expected acknowledgement 0x%02x, got 0x%02x", protocol.MsgReloadAck, msgType)
+		return fmt.Errorf("%w: %s", errAllowlistRejected, text)
 	}
 }
 

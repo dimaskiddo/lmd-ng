@@ -21,7 +21,7 @@ func TestNewUnixListenerKeepsRegularFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if ln, err := newUnixListener(path, 128, &tls.Config{}); err == nil {
+	if ln, err := newUnixListener(path, "", 128, &tls.Config{}); err == nil {
 		ln.Close()
 		t.Fatal("expected error when socket_path is a regular file")
 	}
@@ -34,13 +34,13 @@ func TestNewUnixListenerKeepsRegularFile(t *testing.T) {
 func TestNewUnixListenerReplacesStaleSocket(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.sock")
 
-	first, err := newUnixListener(path, 128, &tls.Config{})
+	first, err := newUnixListener(path, "", 128, &tls.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Closing a Go unix listener unlinks the socket; recreate a stale one.
 	first.Close()
-	stale, err := newUnixListener(path, 128, &tls.Config{})
+	stale, err := newUnixListener(path, "", 128, &tls.Config{})
 	if err != nil {
 		t.Fatalf("listen after close: %v", err)
 	}

@@ -48,13 +48,13 @@ const (
 // engines into memory once and handles scan requests from clients (RTP, scan CLI)
 // by receiving streamed file data and performing pattern matching.
 type Server struct {
-	cfg      *config.Config
-	listener net.Listener
-	engines  []scanner.SignatureEngine
-	mu       sync.RWMutex
-	reloadMu sync.Mutex
-	allowMu  sync.Mutex // serialises allowlist reloads so an older read cannot win
-	wg       sync.WaitGroup
+	cfg       *config.Config
+	listeners []net.Listener
+	engines   []scanner.SignatureEngine
+	mu        sync.RWMutex
+	reloadMu  sync.Mutex
+	allowMu   sync.Mutex // serialises allowlist reloads so an older read cannot win
+	wg        sync.WaitGroup
 
 	bufferLimit int64
 	gate        scanner.SizeGate
@@ -70,6 +70,17 @@ type Server struct {
 
 	handshakes chan struct{} // nil means unbounded (tests)
 
+	// ownCert is this host's own client certificate: the one that tells its
+	// administrative commands from the other clients that reach the TCP port.
+	ownCert []byte
+
+	// pendingBytes is what connections hold of client allowlists still arriving.
+	pendingBytes atomic.Int64
+	matchers     matcherCache
+
+	// revoked is nil in tests, which revokes nothing.
+	revoked *protocol.Revocations
+
 	// EngineFactory rebuilds engines from signature databases on disk.
 	// Set by the caller (daemon command) at wiring time.
 	EngineFactory func(cfg *config.Config) ([]scanner.SignatureEngine, error)
@@ -83,14 +94,17 @@ func NewServer(cfg *config.Config, engines []scanner.SignatureEngine) (*Server, 
 		return nil, err
 	}
 
-	ln, err := newListener(cfg)
+	revoked := protocol.NewRevocations(cfg)
+
+	lns, err := newListeners(cfg, revoked)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create listener: %w", err)
 	}
 
 	s := &Server{
 		cfg:         cfg,
-		listener:    ln,
+		listeners:   lns,
+		revoked:     revoked,
 		engines:     engines,
 		bufferLimit: bufferLimit,
 		gate:        scanner.NewSizeGate(cfg),
@@ -98,6 +112,10 @@ func NewServer(cfg *config.Config, engines []scanner.SignatureEngine) (*Server, 
 		pipeline:    scanner.NewPipeline(cfg),
 		started:     time.Now(),
 		handshakes:  make(chan struct{}, maxHandshakes),
+	}
+
+	if s.ownCert, err = protocol.ClientCertDER(cfg); err != nil {
+		log.Warn("Could not read this host's own client certificate; reloads over TCP will be refused", "error", err)
 	}
 
 	if err := s.ReloadAllowlist(); err != nil {
@@ -109,8 +127,9 @@ func NewServer(cfg *config.Config, engines []scanner.SignatureEngine) (*Server, 
 	return s, nil
 }
 
-// Serve starts accepting client connections. It blocks until the context is
-// cancelled or the listener is closed. Active connections are allowed to drain.
+// Serve starts accepting client connections on every listener. It blocks until
+// the context is cancelled or the listeners are closed. Active connections are
+// allowed to drain.
 func (s *Server) Serve(ctx context.Context) error {
 	log.Info("DBS server started, waiting for connections")
 
@@ -118,17 +137,35 @@ func (s *Server) Serve(ctx context.Context) error {
 	go func() {
 		defer s.wg.Done()
 		<-ctx.Done()
-		s.listener.Close()
+		s.closeListeners()
 	}()
 
+	var loops sync.WaitGroup
+
+	for _, ln := range s.listeners {
+		loops.Add(1)
+
+		go func() {
+			defer loops.Done()
+			s.acceptLoop(ctx, ln)
+		}()
+	}
+
+	loops.Wait()
+	s.wg.Wait()
+
+	return nil
+}
+
+// acceptLoop serves one listener until it is closed.
+func (s *Server) acceptLoop(ctx context.Context, ln net.Listener) {
 	var backoff time.Duration
 
 	for {
-		conn, err := s.listener.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				s.wg.Wait()
-				return nil
+				return
 			}
 
 			// Transient failures such as EMFILE would otherwise spin and flood the log.
@@ -176,6 +213,13 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 }
 
+// closeListeners closes every listener; a Unix one also unlinks its socket file.
+func (s *Server) closeListeners() {
+	for _, ln := range s.listeners {
+		ln.Close()
+	}
+}
+
 // admit takes a handshake slot; release gives it back.
 func (s *Server) admit() (release func(), ok bool) {
 	if s.handshakes == nil {
@@ -208,8 +252,7 @@ func handshake(ctx context.Context, conn net.Conn) error {
 func (s *Server) Shutdown() {
 	log.Info("DBS server shutting down")
 
-	// Closing a Unix listener also unlinks its socket file.
-	s.listener.Close()
+	s.closeListeners()
 	s.wg.Wait()
 
 	log.Info("DBS server shut down successfully")
@@ -339,6 +382,12 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 	// What this client allowed for itself; it lasts as long as the connection.
 	var clientAllow *allowlist.Matcher
 
+	peer := peerCertificate(conn)
+	trusted := s.trusted(conn, peer)
+
+	pending := &pendingAllowlist{srv: s}
+	defer pending.release()
+
 	for {
 		if err := conn.SetReadDeadline(time.Now().Add(idleTimeout)); err != nil {
 			return
@@ -362,36 +411,43 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 			return
 		}
 
-		if msgType == protocol.MsgClientAllowlist {
-			m, err := allowlist.DecodeWire(payload)
-			if err != nil {
-				log.Warn("Rejected the allowlist sent by a client", "peer", conn.RemoteAddr(), "error", err)
-				s.sendError(conn, "client allowlist rejected: "+err.Error())
+		// A pooled connection outlives the handshake that admitted it.
+		if s.revoked.Revoked(peer) {
+			log.Warn("Closing a connection whose client certificate was revoked", "peer", conn.RemoteAddr())
+			s.sendError(conn, revokedMessage)
 
-				continue
+			return
+		}
+
+		switch msgType {
+		case protocol.MsgClientAllowlistPart, protocol.MsgClientAllowlist, protocol.MsgClientAllowlistDigest:
+			m, ok := s.allowlistFrame(conn, pending, msgType, payload)
+			if !ok {
+				return
 			}
 
-			clientAllow = m
-
-			if !s.reply(conn, protocol.MsgReloadAck, nil) {
-				return
+			if m != nil {
+				clientAllow = m
 			}
 
 			continue
 		}
 
-		if !s.dispatch(scanner.WithClientAllowlist(ctx, clientAllow), conn, msgType, payload) {
+		// Pieces of a list must follow one another; anything else drops them.
+		pending.release()
+
+		if !s.dispatch(scanner.WithClientAllowlist(ctx, clientAllow), conn, msgType, payload, trusted) {
 			return
 		}
 	}
 }
 
 // dispatch handles one request and reports whether the connection can serve another.
-func (s *Server) dispatch(ctx context.Context, conn net.Conn, msgType byte, payload []byte) bool {
+func (s *Server) dispatch(ctx context.Context, conn net.Conn, msgType byte, payload []byte, trusted bool) bool {
 	// Reloads belong to whoever maintains the server, not to a scanning client.
-	if (msgType == protocol.MsgReloadSignatures || msgType == protocol.MsgReloadAllowlist) && remotePeer(conn) {
-		log.Warn("Refusing a reload request from another machine", "peer", conn.RemoteAddr())
-		s.sendError(conn, "reload is only accepted from the database server's own host")
+	if (msgType == protocol.MsgReloadSignatures || msgType == protocol.MsgReloadAllowlist) && !trusted {
+		log.Warn("Refusing a reload request from a scanning client", "peer", conn.RemoteAddr())
+		s.sendError(conn, "reload is only accepted from the server's own commands")
 
 		return true
 	}
@@ -401,7 +457,7 @@ func (s *Server) dispatch(ctx context.Context, conn net.Conn, msgType byte, payl
 		return s.handleScanRequest(ctx, conn, payload)
 
 	case protocol.MsgScanPathRequest:
-		return s.handleScanPath(ctx, conn, payload)
+		return s.handleScanPath(ctx, conn, payload, trusted)
 
 	case protocol.MsgPing:
 		return s.reply(conn, protocol.MsgPong, nil)
@@ -425,14 +481,6 @@ func (s *Server) dispatch(ctx context.Context, conn net.Conn, msgType byte, payl
 		s.sendError(conn, fmt.Sprintf("%s: %d", protocol.UnknownMessage, msgType))
 		return false
 	}
-}
-
-// remotePeer reports whether conn comes from another machine: a TCP peer that
-// is not on loopback. Unix sockets are local by nature.
-func remotePeer(conn net.Conn) bool {
-	addr, ok := conn.RemoteAddr().(*net.TCPAddr)
-
-	return ok && !addr.IP.IsLoopback()
 }
 
 // handleScanRequest receives the streamed file data, runs the signature
@@ -572,9 +620,10 @@ stream:
 
 // handleScanPath scans a file the server opens itself. That saves reading the
 // file twice and pushing it through TLS, which dominates the cost of a clean
-// scan of a large file. It is only offered on the local unix socket.
-func (s *Server) handleScanPath(ctx context.Context, conn net.Conn, payload []byte) bool {
-	if !s.cfg.Server.AllowPathScan || conn.LocalAddr().Network() != "unix" {
+// scan of a large file. It is only offered to trusted peers on the unix socket:
+// the server opens the file with its own rights.
+func (s *Server) handleScanPath(ctx context.Context, conn net.Conn, payload []byte, trusted bool) bool {
+	if !s.cfg.Server.AllowPathScan || conn.LocalAddr().Network() != "unix" || !trusted {
 		s.sendError(conn, protocol.PathScanUnsupported)
 		return true
 	}
@@ -743,7 +792,7 @@ func (s *Server) reply(conn net.Conn, msgType byte, payload []byte) bool {
 	return true
 }
 
-// sendError sends an error message back to the client.
-func (s *Server) sendError(conn net.Conn, errMsg string) {
-	s.reply(conn, protocol.MsgError, []byte(errMsg))
+// sendError sends an error message back to the client and reports whether it went out.
+func (s *Server) sendError(conn net.Conn, errMsg string) bool {
+	return s.reply(conn, protocol.MsgError, []byte(errMsg))
 }

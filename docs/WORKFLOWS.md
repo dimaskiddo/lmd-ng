@@ -251,11 +251,12 @@ flowchart TD
 
 ### 7b. Remote Client Setup
 
-1. On the database server set `server.network: tcp` and `server.address: "0.0.0.0:7890"`, open the port in the firewall, restart DBS.
+1. On the database server set `server.network: both` and `server.address: "0.0.0.0:7890"` (this host keeps the unix socket and its path scans; `tcp` alone also works), open the port in the firewall, restart DBS.
 2. On the server run `lmd-ng cert issue web01`; it writes `ca.crt`, `client.crt` and `client.key` under `<certs_dir>/clients/web01` (or `--out`).
 3. Copy the three files to the client host's `tls.certs_dir`.
 4. On the client set `server.remote_address: "<server>:7890"`, then `lmd-ng status` (shows the server and its signature age), and `sudo lmd-ng service install` (RTP only).
-5. `lmd-ng allow file <path>` on the client changes the client's own `allowlist.json`; it is sent to the server with the client's next scan.
+5. `lmd-ng allow file <path>` on the client changes the client's own `allowlist.json`; it is sent to the server with the client's next scan (a long list goes in several frames).
+6. `lmd-ng cert list` on the server shows every issued certificate. `lmd-ng cert revoke web01` refuses it from then on, within a second and without a restart, and closes a connection it already holds at its next request. A revoked client is told so in its log; to let it back, issue a new certificate. A client can scan but not reload the server, and never makes the server open files by path.
 
 ### 8. Upgrade (`cmd/lmd-ng/upgrade.go`, `internal/upgrade/`)
 
