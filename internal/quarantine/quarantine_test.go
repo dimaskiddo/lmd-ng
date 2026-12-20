@@ -624,3 +624,327 @@ func TestQuarantineStopsWhenCancelled(t *testing.T) {
 		t.Fatal("the original must stay when the copy was cancelled")
 	}
 }
+
+func quarantineOne(t *testing.T, e *env, name, content string) string {
+	t.Helper()
+
+	qPath, err := e.qm.Quarantine(context.Background(), e.write(t, name, content), "Sig.Test", "LMD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return qPath
+}
+
+func TestRemoveDeletesTheEntryAndItsMetadata(t *testing.T) {
+	for _, encrypt := range []bool{false, true} {
+		e := newEnv(t, encrypt)
+		qPath := quarantineOne(t, e, "evil.php", "payload")
+		keep := quarantineOne(t, e, "other.php", "other")
+
+		if err := e.qm.Remove(context.Background(), qPath); err != nil {
+			t.Fatalf("encrypt=%v: %v", encrypt, err)
+		}
+
+		for _, p := range []string{qPath, qPath + metadataSuffix} {
+			if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("encrypt=%v: %s still exists (%v)", encrypt, p, err)
+			}
+		}
+
+		list, err := e.qm.List(context.Background())
+		if err != nil || len(list) != 1 || list[0].QuarantinePath != keep {
+			t.Errorf("encrypt=%v: list after remove = %+v, %v; want only the other entry", encrypt, list, err)
+		}
+	}
+}
+
+func TestRemoveOfAnUnknownEntryFailsAndChangesNothing(t *testing.T) {
+	e := newEnv(t, false)
+	keep := quarantineOne(t, e, "evil.php", "payload")
+
+	if err := e.qm.Remove(context.Background(), filepath.Join(e.qDir, "nothing.00112233445566778899aabbccddeeff"+quarantinedSuffix)); err == nil {
+		t.Fatal("removing an entry that does not exist must be an error")
+	}
+
+	if _, err := os.Lstat(keep); err != nil {
+		t.Fatalf("an unrelated entry was touched: %v", err)
+	}
+}
+
+func TestRemoveToleratesAMissingMetadataFile(t *testing.T) {
+	e := newEnv(t, false)
+	qPath := quarantineOne(t, e, "evil.php", "payload")
+
+	if err := os.Remove(qPath + metadataSuffix); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.qm.Remove(context.Background(), qPath); err != nil {
+		t.Fatalf("a missing sidecar must not block removal: %v", err)
+	}
+
+	if _, err := os.Lstat(qPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the data file is still there")
+	}
+}
+
+func TestResolveByID(t *testing.T) {
+	e := newEnv(t, false)
+	qPath := quarantineOne(t, e, "evil.php", "payload")
+
+	list, err := e.qm.List(context.Background())
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list %v %v", list, err)
+	}
+
+	id := list[0].ID
+	if len(id) != 32 {
+		t.Fatalf("id %q is not 32 hex characters", id)
+	}
+
+	for _, ok := range []string{id, id[:8], id[:4], qPath} {
+		if got, err := e.qm.ResolveByID(ok); err != nil || got != qPath {
+			t.Errorf("ResolveByID(%q) = %q, %v; want %q", ok, got, err, qPath)
+		}
+	}
+
+	bad := map[string]string{
+		"unknown":        "ffffffff",
+		"too short":      id[:3],
+		"empty":          "",
+		"missing path":   filepath.Join(e.qDir, "gone.00112233445566778899aabbccddeeff"+quarantinedSuffix),
+		"a sidecar path": qPath + metadataSuffix,
+		"a directory":    e.qDir,
+	}
+
+	for name, in := range bad {
+		if got, err := e.qm.ResolveByID(in); err == nil {
+			t.Errorf("%s: ResolveByID(%q) = %q, want an error", name, in, got)
+		}
+	}
+}
+
+func TestResolveByIDRefusesAnAmbiguousShortID(t *testing.T) {
+	e := newEnv(t, false)
+
+	if err := os.MkdirAll(e.qDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	first := filepath.Join(e.qDir, "a.php.abcd1111222233334444555566667777"+quarantinedSuffix)
+	second := filepath.Join(e.qDir, "b.php.abcd9999222233334444555566667777"+quarantinedSuffix)
+
+	for _, p := range []string{first, second} {
+		if err := os.WriteFile(p, nil, 0o000); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := e.qm.ResolveByID("abcd"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("err = %v, want an ambiguous ID error", err)
+	}
+
+	if got, err := e.qm.ResolveByID("abcd1"); err != nil || got != first {
+		t.Fatalf("one more character must settle it: %q %v", got, err)
+	}
+}
+
+func TestResolveByIDWithoutAQuarantineDirectory(t *testing.T) {
+	e := newEnv(t, false)
+
+	if _, err := e.qm.ResolveByID("abcdef12"); err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("err = %v, want a missing directory error", err)
+	}
+
+	if list, err := e.qm.List(context.Background()); err != nil || list != nil {
+		t.Fatalf("an empty quarantine lists nothing: %v %v", list, err)
+	}
+}
+
+func TestDamagedMetadataBlocksEveryUseAndKeepsTheData(t *testing.T) {
+	e := newEnv(t, false)
+	qPath := quarantineOne(t, e, "evil.php", "payload")
+
+	if err := os.WriteFile(qPath+metadataSuffix, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+
+	if _, err := e.qm.Restore(ctx, qPath, false); err == nil {
+		t.Error("restore with damaged metadata must fail")
+	}
+
+	if _, err := e.qm.ExportTo(ctx, qPath, filepath.Join(e.workDir, "out.bin"), false); err == nil {
+		t.Error("export with damaged metadata must fail")
+	}
+
+	if _, err := e.qm.Digest(qPath); err == nil {
+		t.Error("digest with damaged metadata must fail")
+	}
+
+	if list, err := e.qm.List(ctx); err != nil || len(list) != 0 {
+		t.Errorf("an unreadable entry is skipped by List: %v %v", list, err)
+	}
+
+	if _, err := os.Lstat(qPath); err != nil {
+		t.Errorf("the data file must survive: %v", err)
+	}
+
+	if _, err := os.Lstat(filepath.Join(e.workDir, "out.bin")); !errors.Is(err, os.ErrNotExist) {
+		t.Error("a failed export left a file")
+	}
+}
+
+func TestMissingMetadataBlocksRestore(t *testing.T) {
+	e := newEnv(t, false)
+	qPath := quarantineOne(t, e, "evil.php", "payload")
+
+	if err := os.Remove(qPath + metadataSuffix); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.qm.Restore(context.Background(), qPath, false); err == nil {
+		t.Fatal("no metadata, no original path: restore must fail")
+	}
+}
+
+func TestRestoreWithTheWrongKeyFailsAndKeepsTheEntry(t *testing.T) {
+	e := newEnv(t, true)
+	qPath := quarantineOne(t, e, "evil.php", "payload")
+
+	for name, key := range map[string]string{"another key": "not-the-key", "no key": ""} {
+		e.qm.cfg.EncryptionKey = key
+
+		if _, err := e.qm.Restore(context.Background(), qPath, false); err == nil {
+			t.Errorf("%s: restore must fail", name)
+		}
+
+		if _, err := e.qm.Digest(qPath); err == nil {
+			t.Errorf("%s: digest must fail", name)
+		}
+
+		if _, err := e.qm.ExportTo(context.Background(), qPath, filepath.Join(e.workDir, "out.bin"), false); err == nil {
+			t.Errorf("%s: export must fail", name)
+		}
+	}
+
+	if entries, _ := os.ReadDir(e.workDir); len(entries) != 0 {
+		t.Errorf("a failed restore left files behind: %v", entries)
+	}
+
+	if info, err := os.Stat(qPath); err != nil || info.Mode().Perm() != filePerm {
+		t.Fatalf("the entry must stay, locked down: %v %v", info, err)
+	}
+
+	e.qm.cfg.EncryptionKey = "test-key"
+
+	if _, err := e.qm.Restore(context.Background(), qPath, false); err != nil {
+		t.Fatalf("the right key still restores it: %v", err)
+	}
+}
+
+func TestExportToCustomPathNeedsForceToReplaceAFile(t *testing.T) {
+	e := newEnv(t, true)
+	qPath := quarantineOne(t, e, "evil.php", "payload")
+
+	dest := filepath.Join(e.workDir, "analysis", "sample.bin")
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(dest, []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.qm.ExportTo(context.Background(), qPath, dest, false); !errors.Is(err, ErrTargetExists) {
+		t.Fatalf("err = %v, want ErrTargetExists", err)
+	}
+
+	if got, _ := os.ReadFile(dest); string(got) != "mine" {
+		t.Fatalf("an existing file was replaced without force: %q", got)
+	}
+
+	if _, err := e.qm.ExportTo(context.Background(), qPath, dest, true); err != nil {
+		t.Fatalf("force: %v", err)
+	}
+
+	if got, _ := os.ReadFile(dest); string(got) != "payload" {
+		t.Fatalf("exported content %q", got)
+	}
+
+	note, err := os.ReadFile(dest + ".original-path.txt")
+	if err != nil || strings.TrimSpace(string(note)) != filepath.Join(e.workDir, "evil.php") {
+		t.Fatalf("original-path note %q, %v", note, err)
+	}
+
+	if _, err := os.Stat(qPath); err != nil {
+		t.Fatal("an export keeps the entry")
+	}
+
+	if _, err := e.qm.ExportTo(context.Background(), qPath, e.workDir, true); err == nil {
+		t.Error("exporting over a directory must fail")
+	}
+}
+
+func TestRestoreWhereTheFolderCannotBeWrittenLeavesNothingBehind(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root writes anywhere")
+	}
+
+	e := newEnv(t, true)
+	qPath := quarantineOne(t, e, "evil.php", strings.Repeat("payload ", 20000))
+
+	if err := os.Chmod(e.workDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(e.workDir, 0o755) })
+
+	if _, err := e.qm.Restore(context.Background(), qPath, false); err == nil {
+		t.Fatal("restore into a read-only folder must fail")
+	}
+
+	os.Chmod(e.workDir, 0o755)
+
+	if entries, _ := os.ReadDir(e.workDir); len(entries) != 0 {
+		t.Fatalf("a failed restore left files behind: %v", entries)
+	}
+
+	if info, err := os.Stat(qPath); err != nil || info.Mode().Perm() != filePerm {
+		t.Fatalf("the entry must stay, locked down: %v %v", info, err)
+	}
+
+	if _, err := e.qm.Restore(context.Background(), qPath, false); err != nil {
+		t.Fatalf("restore after the folder is writable again: %v", err)
+	}
+}
+
+func TestQuarantineFailsCleanlyWhenTheStoreCannotBeCreated(t *testing.T) {
+	e := newEnv(t, false)
+	orig := e.write(t, "evil.php", "payload")
+
+	if err := os.WriteFile(e.qDir, []byte("a file where the folder should be"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.qm.Quarantine(context.Background(), orig, "Sig", "LMD"); err == nil {
+		t.Fatal("quarantine must fail when its folder cannot be made")
+	}
+
+	if got, err := os.ReadFile(orig); err != nil || string(got) != "payload" {
+		t.Fatalf("the file must stay where it was: %q %v", got, err)
+	}
+}
+
+func TestQuarantineRefusesWhatIsNotAFile(t *testing.T) {
+	e := newEnv(t, false)
+
+	if _, err := e.qm.Quarantine(context.Background(), filepath.Join(e.workDir, "missing"), "Sig", "LMD"); err == nil {
+		t.Error("a missing file must be an error")
+	}
+
+	if _, err := e.qm.Quarantine(context.Background(), e.workDir, "Sig", "LMD"); err == nil {
+		t.Error("a directory must be an error")
+	}
+}

@@ -418,3 +418,22 @@ func TestYARAUnknownFileSizeIsNotTakenAsTheBufferSize(t *testing.T) {
 		t.Fatalf("a file of unknown size matched filesize < 100: %v", got)
 	}
 }
+
+func TestYARAMultiPartHexChecksItsRequiredRunsOncePerBuffer(t *testing.T) {
+	rule := `rule r { strings: $a = { 41 42 43 [0-4] 44 45 46 } condition: $a }`
+
+	for name, tc := range map[string]struct {
+		data string
+		want bool
+	}{
+		"both runs":             {"xx ABC.DEF xx", true},
+		"second run is absent":  {"ABC ABC ABC ABC", false},
+		"out of gap range":      {"ABC.........DEF", false},
+		"first run only twice":  {"ABCABC", false},
+		"second occurrence hit": {"ABC..........ABC.DEF", true},
+	} {
+		if got := fires(t, rule, []byte(tc.data)); got != tc.want {
+			t.Errorf("%s: fired = %v, want %v", name, got, tc.want)
+		}
+	}
+}

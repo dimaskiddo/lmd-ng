@@ -356,3 +356,53 @@ func mustStat(t *testing.T, f *os.File) os.FileInfo {
 
 	return info
 }
+
+func TestClientAllowlistTravelsWithTheContextAndAddsToTheServerList(t *testing.T) {
+	serverTool := filepath.Join(t.TempDir(), "server.bin")
+	clientTool := filepath.Join(t.TempDir(), "client.bin")
+	os.WriteFile(serverTool, []byte("server approved"), 0o644)
+	os.WriteFile(clientTool, []byte("client approved"), 0o644)
+
+	server, client := &allowlist.Data{}, &allowlist.Data{}
+	if _, err := server.AddFile(serverTool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.AddFile(clientTool); err != nil {
+		t.Fatal(err)
+	}
+
+	p := NewPipeline(&config.Config{})
+	p.SetAllowlist(server.Matcher())
+	bad := &policyEngine{hash: &ScanResult{SignatureName: "Known.Bad", SignatureType: "MD5"}}
+
+	scan := func(ctx context.Context, content string) int {
+		res, err := p.Scan(ctx, []SignatureEngine{bad}, bytes.NewReader([]byte(content)), "/x/f.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return len(res)
+	}
+
+	ctx := WithClientAllowlist(context.Background(), client.Matcher())
+
+	if ClientAllowlistFrom(ctx) == nil || ClientAllowlistFrom(context.Background()) != nil {
+		t.Fatal("the client list must be on the derived context only")
+	}
+
+	if scan(ctx, "client approved") != 0 || scan(ctx, "server approved") != 0 {
+		t.Error("with the client list, both lists must apply")
+	}
+
+	if scan(context.Background(), "client approved") != 1 {
+		t.Error("without the client list, its files are reported")
+	}
+
+	if scan(ctx, "never approved") != 1 {
+		t.Error("an unlisted file is still reported")
+	}
+
+	if got := WithClientAllowlist(context.Background(), nil); ClientAllowlistFrom(got) != nil {
+		t.Error("a nil list must leave the context alone")
+	}
+}

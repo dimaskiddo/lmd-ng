@@ -128,3 +128,27 @@ func TestDetectionIDNeedsNoLanguageInTheName(t *testing.T) {
 		}
 	}
 }
+
+func TestTrustedZoneScript(t *testing.T) {
+	tests := []struct {
+		name, path, body string
+		want             bool
+	}{
+		{"php extension", "a.PHP", "MZ binary", true},
+		{"language extension", "shell.jsp", "anything", true},
+		{"python extension", "x.py", "", true},
+		{"shebang", "run", "#!/bin/sh\n", true},
+		{"php tag under another name", "logo.png", "GIF89a<?php eval($x);", true},
+		{"asp tag under another name", "page.bin", "<%@ page language=\"java\" %>", true},
+		{"xml resource in a binary", "tool.dll", "MZ\x90\x00<?xml version=\"1.0\"?><%", false},
+		{"plain data", "notes.txt", "hello world", false},
+		{"marker past the head", "data.bin", strings.Repeat("a", 80) + "<?php", false},
+		{"shebang not first", "data.bin", " #!/bin/sh", false},
+	}
+
+	for _, tc := range tests {
+		if got := TrustedZoneScript([]byte(tc.body), tc.path); got != tc.want {
+			t.Errorf("%s: TrustedZoneScript = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

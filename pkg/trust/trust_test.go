@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"testing"
 	"time"
 )
@@ -281,5 +283,53 @@ func TestSHA256RecordsAreComparedWithSHA256(t *testing.T) {
 
 	if _, ok := newRecord(SHA256, sum("short")); ok {
 		t.Error("an MD5-length value must not become a SHA-256 record")
+	}
+}
+
+func TestNewReadsTheSystemPackageDatabases(t *testing.T) {
+	x := New()
+	if x == nil {
+		t.Fatal("New returned nil")
+	}
+
+	if runtime.GOOS != "linux" {
+		if x.roots.DpkgStatus != "" || x.Verified("/bin/sh", md5Of("sh")) {
+			t.Error("outside Linux the index must know no files")
+		}
+
+		return
+	}
+
+	want := Roots{
+		DpkgStatus:    "/var/lib/dpkg/status",
+		DpkgStatusDir: "/var/lib/dpkg/status.d",
+		DpkgInfo:      "/var/lib/dpkg/info",
+		PacmanLocal:   "/var/lib/pacman/local",
+	}
+
+	got := x.roots
+	if got.DpkgStatus != want.DpkgStatus || got.DpkgStatusDir != want.DpkgStatusDir || got.DpkgInfo != want.DpkgInfo || got.PacmanLocal != want.PacmanLocal {
+		t.Errorf("roots = %+v, want the dpkg and pacman system paths", got)
+	}
+
+	for _, p := range []string{"/usr/lib/sysimage/rpm/rpmdb.sqlite", "/usr/lib/sysimage/rpm/Packages.db", "/var/lib/rpm/Packages"} {
+		if !slices.Contains(got.RPM, p) {
+			t.Errorf("rpm candidates lack %s: %v", p, got.RPM)
+		}
+	}
+}
+
+func TestAnUnreadableDpkgStatusTrustsNothingAndDoesNotFail(t *testing.T) {
+	root := t.TempDir()
+
+	// A directory opens but cannot be read as a status file.
+	x := NewWithRoots(Roots{DpkgStatus: root, DpkgInfo: filepath.Join(root, "missing")})
+	if x.Verified("/usr/bin/ls", md5Of("ls")) {
+		t.Error("nothing can be trusted from an unreadable status file")
+	}
+
+	x = NewWithRoots(Roots{DpkgStatus: filepath.Join(root, "absent"), DpkgInfo: root})
+	if x.Verified("/usr/bin/ls", md5Of("ls")) {
+		t.Error("nothing can be trusted without a status file")
 	}
 }

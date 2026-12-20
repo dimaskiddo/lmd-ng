@@ -58,7 +58,7 @@ func logConfig(lc config.LoggingConfig) *log.Config {
 	}
 }
 
-func main() {
+func newRootCmd() *cobra.Command {
 	rootCmd := &cobra.Command{
 		Use:           "lmd-ng",
 		Short:         "Linux Malware Detect Next Generation (LMD-NG)",
@@ -162,7 +162,11 @@ func main() {
 	rootCmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageError{err} })
 	markUsageErrors(rootCmd)
 
-	if failed, err := rootCmd.ExecuteC(); err != nil {
+	return rootCmd
+}
+
+func main() {
+	if failed, err := newRootCmd().ExecuteC(); err != nil {
 		var exit exitError
 		if errors.As(err, &exit) {
 			os.Exit(exit.code)

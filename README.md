@@ -155,9 +155,11 @@ sha256sum -c checksums.txt --ignore-missing
 ```sh
 git clone https://github.com/dimaskiddo/lmd-ng.git
 cd lmd-ng
-make vendor
 make build
 # Binary is located in dist/lmd-ng
+
+# Optional: format, vet, lint, test and vulnerability checks
+make check
 ```
 
 ---

@@ -157,13 +157,21 @@ Each daemon component has its own log file: `daemon dbs/rtp --log-file` (default
 ### Build Artifacts
 - Output to `dist/` via Makefile. Integration tests validate compiled binary.
 
+### Checks
+- After a change run `make check`, or the one target that fits: `fmt-check`, `vet`, `vet-cross` (windows, and darwin without the packages that need cgo for fsevents), `lint` (staticcheck), `test-race`, `test-386` (catches `int` overflow in the 32-bit release builds), `vuln` (govulncheck; it reports the standard library until the local Go matches the Dockerfile's).
+- Tests use the zig compiler from `hack/zcc.sh`, never raw `gcc`.
+- Coverage floors, shown by `make test`: each `pkg/` package 85%, `internal/monitor`, `scanner`, `quarantine`, `rtp` and `updater` 80%, `cmd/lmd-ng` 60%. Do not lower them without a reason. A new test checks behaviour (files, report output, wire bytes), not that a mock was called.
+- Go's build cache ignores `ZIG_TARGET_LIBC`. Build a local musl binary with its own `GOCACHE`, or `make test` fails to link with "relocation target ... not defined" (fix: `go test -a`).
+
 ---
 
 ## Non-Negotiable Rules
 
 1. **No stubs.** Every file complete, production-ready.
 2. **No guessing** on legacy bash logic, regex, or ambiguous architecture. Pause, state ambiguity, ask.
-3. **Never auto-run pipeline.** Provide exact command + expected output, wait for user.
+3. **Checks run freely, pipelines do not.**
+   - Run without asking: `make fmt`, `fmt-check`, `vet`, `vet-cross`, `lint`, `test`, `test-race`, `test-386`, `vuln`, `check`; the same tools directly (`gofmt`, `go vet`, `go test`, `staticcheck`, `govulncheck`); `go build ./...`, `go mod tidy -diff`, `go mod verify`.
+   - Ask first, giving the exact command and expected output: `make deps`, `tidy`, `build`, `release`, `publish`, `run`, `clean*`, `commit`, `rebase`, `push`; `go get`; goreleaser; docker; git commit or push; starting the daemon or a service. These change files, the network state or the system.
 4. **No system temp dirs.** Runtime files in configured paths only.
 5. **Minimal comments.** Comments describe WHY, never WHAT or HOW.
    - No step-by-step process descriptions, algorithm blueprints, or protection-mechanism detail.
@@ -222,17 +230,16 @@ lmd-ng/
 ├── hack/zcxx.sh          # Symlink to zcc.sh (C++ wrapper)
 ├── dist/                 # Build output (generated, not in repo)
 ├── config.yaml.example   # Full annotated config template
-├── Makefile              # Build targets (build, release, docker-build, clean)
+├── Makefile              # Build and check targets (deps, build, release, docker-build, fmt, vet, lint, test, check, clean)
 ├── .goreleaser.yml       # Cross-platform release config
-├── Dockerfile            # Multi-stage Go+Zig build
+├── Dockerfile            # Multi-stage Go+Zig build, distroless final image
 ├── AGENTS.md             # Agent instructions (also via symlinks CLAUDE.md, GEMINI.md)
 ├── README.md             # Project readme
 ├── LICENSE               # License file
 ├── go.mod                # Go module definition
 ├── go.sum                # Dependency checksums
 ├── .gitignore            # Git ignore rules
-├── .dockerignore         # Docker ignore (symlink → .gitignore)
-└── vendor/               # Go vendored dependencies
+└── .dockerignore         # Docker ignore (symlink → .gitignore)
 ```
 
 ---

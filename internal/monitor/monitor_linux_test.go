@@ -321,3 +321,215 @@ func TestInotifyIgnoresAnonymousTempFiles(t *testing.T) {
 		t.Errorf("the coalescer saw %d events; the anonymous file's must not reach it", n)
 	}
 }
+
+func (h *inotifyHarness) impl(t *testing.T) *inotifyMonitor {
+	t.Helper()
+
+	im, ok := h.mon.impl.(*inotifyMonitor)
+	if !ok {
+		t.Fatal("not the inotify backend")
+	}
+
+	return im
+}
+
+func TestInotifyInfoAndStatsFollowTheWatchedTree(t *testing.T) {
+	h := newInotifyHarness(t)
+
+	backend, dirs := h.mon.impl.Info()
+	if backend != "inotify" || dirs != 1 {
+		t.Fatalf("Info = %s, %d; want inotify, 1", backend, dirs)
+	}
+
+	os.MkdirAll(filepath.Join(h.root, "a", "b"), 0o755)
+	waitFor(t, "watches for the new folders", func() bool { return h.mon.Stats().WatchedDirs == 3 })
+
+	before := h.mon.Stats().Events
+
+	h.write(t, "a/b/x.php", "x")
+	waitFor(t, "scan", func() bool { return h.scans("a/b/x.php") == 1 })
+
+	if st := h.mon.Stats(); st.Backend != "inotify" || st.Events <= before {
+		t.Fatalf("Stats = %+v, events were not counted", st)
+	}
+}
+
+func TestInotifyStopEndsTheLoopAndRefusesNewWatches(t *testing.T) {
+	h := newInotifyHarness(t)
+	im := h.impl(t)
+
+	h.write(t, "a.php", "x")
+	waitFor(t, "first scan", func() bool { return h.scans("a.php") == 1 })
+
+	if err := h.mon.Stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := im.addWatch(h.root); err == nil {
+		t.Fatal("a stopped monitor accepted a new watch")
+	}
+
+	h.write(t, "b.php", "x")
+	time.Sleep(300 * time.Millisecond)
+
+	if n := h.scans("b.php"); n != 0 {
+		t.Fatalf("file written after Stop scanned %d times", n)
+	}
+}
+
+func TestInotifyAddWatchSkipsPathsThatCannotBeWatched(t *testing.T) {
+	h := newInotifyHarness(t)
+	im := h.impl(t)
+
+	file := filepath.Join(h.root, "plain.txt")
+	os.WriteFile(file, []byte("x"), 0o644)
+
+	before := im.watchCount()
+
+	for _, p := range []string{file, filepath.Join(h.root, "vanished")} {
+		if err := im.addWatch(p); err != nil {
+			t.Errorf("addWatch(%s) = %v, want the walk to go on", p, err)
+		}
+	}
+
+	if im.watchCount() != before {
+		t.Fatalf("watch count changed from %d to %d", before, im.watchCount())
+	}
+}
+
+func TestInotifyRenameInsideTheTreeScansOnlyTheNewName(t *testing.T) {
+	h := newInotifyHarness(t)
+	im := h.impl(t)
+
+	h.write(t, "a.php", "x")
+	waitFor(t, "first scan", func() bool { return h.scans("a.php") == 1 })
+
+	if err := os.Rename(filepath.Join(h.root, "a.php"), filepath.Join(h.root, "b.php")); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, "scan under the new name", func() bool { return h.scans("b.php") == 1 })
+
+	waitFor(t, "rename halves to pair up", func() bool {
+		im.moveMu.Lock()
+		defer im.moveMu.Unlock()
+
+		return len(im.moves) == 0
+	})
+
+	if n := h.scans("a.php"); n != 1 {
+		t.Fatalf("the old name was scanned again (%d)", n)
+	}
+}
+
+func TestInotifyFileMovedOutLeavesAPendingMove(t *testing.T) {
+	h := newInotifyHarness(t)
+	im := h.impl(t)
+
+	h.write(t, "a.php", "x")
+	waitFor(t, "first scan", func() bool { return h.scans("a.php") == 1 })
+
+	out := filepath.Join(t.TempDir(), "a.php")
+	if err := os.Rename(filepath.Join(h.root, "a.php"), out); err != nil {
+		t.Skipf("cross-device rename: %v", err)
+	}
+
+	pending := func() int {
+		im.moveMu.Lock()
+		defer im.moveMu.Unlock()
+
+		return len(im.moves)
+	}
+
+	waitFor(t, "pending move", func() bool { return pending() == 1 })
+}
+
+func TestRememberMoveStaysBounded(t *testing.T) {
+	im := &inotifyMonitor{moves: map[uint32]pendingMove{}}
+
+	for i := range uint32(maxPendingMoves) {
+		im.rememberMove(i, "/p")
+	}
+
+	im.rememberMove(maxPendingMoves, "/overflow")
+
+	if _, ok := im.takeMove(maxPendingMoves); ok {
+		t.Fatal("a full table of fresh moves accepted another")
+	}
+
+	if len(im.moves) != maxPendingMoves {
+		t.Fatalf("table holds %d, want %d", len(im.moves), maxPendingMoves)
+	}
+
+	for c, m := range im.moves {
+		m.at = time.Now().Add(-time.Minute)
+		im.moves[c] = m
+	}
+
+	im.rememberMove(maxPendingMoves+1, "/fresh")
+
+	if p, ok := im.takeMove(maxPendingMoves + 1); !ok || p != "/fresh" {
+		t.Fatalf("take = %q, %v; stale entries must make room", p, ok)
+	}
+
+	if len(im.moves) != 0 {
+		t.Fatalf("%d stale entries kept", len(im.moves))
+	}
+}
+
+func TestInotifyDirectoryMovedOutIsNoLongerWatched(t *testing.T) {
+	h := newInotifyHarness(t)
+
+	os.MkdirAll(filepath.Join(h.root, "d", "sub"), 0o755)
+	waitFor(t, "watches", func() bool { return h.mon.Stats().WatchedDirs == 3 })
+
+	staging := filepath.Join(t.TempDir(), "d")
+	if err := os.Rename(filepath.Join(h.root, "d"), staging); err != nil {
+		t.Skipf("cross-device rename: %v", err)
+	}
+
+	waitFor(t, "watches dropped", func() bool { return h.mon.Stats().WatchedDirs == 1 })
+
+	os.WriteFile(filepath.Join(staging, "sub", "x.php"), []byte("x"), 0o644)
+	time.Sleep(300 * time.Millisecond)
+
+	if h.mon.coal.events.Load() != 0 {
+		t.Fatalf("events from a folder outside the tree reached the coalescer: %d", h.mon.coal.events.Load())
+	}
+}
+
+func TestInotifyDispatchHandlesOverflowIgnoredAndMovedRoot(t *testing.T) {
+	h := newInotifyHarness(t)
+	im := h.impl(t)
+
+	h.write(t, "a.php", "x")
+	waitFor(t, "first scan", func() bool { return h.scans("a.php") == 1 })
+
+	// An overflow reaching back past the write makes the recheck rescan it.
+	im.dispatch(context.Background(), time.Now().Add(-time.Minute), []inotifyEvent{{wd: -1, mask: unix.IN_Q_OVERFLOW}})
+	waitFor(t, "recheck after overflow", func() bool { return h.scans("a.php") == 2 })
+
+	var rootWD int
+
+	im.mu.Lock()
+	for wd, dir := range im.wds {
+		if dir == h.root {
+			rootWD = wd
+		}
+	}
+	im.mu.Unlock()
+
+	// Events for unknown watches or without a name are dropped quietly.
+	im.dispatch(context.Background(), time.Now(), []inotifyEvent{
+		{wd: 9999, mask: unix.IN_CLOSE_WRITE, name: "x"},
+		{wd: rootWD, mask: unix.IN_CLOSE_WRITE},
+	})
+
+	im.dispatch(context.Background(), time.Now(), []inotifyEvent{{wd: rootWD, mask: unix.IN_MOVE_SELF}})
+
+	if im.watchCount() != 0 {
+		t.Fatalf("a moved root kept %d watches", im.watchCount())
+	}
+
+	im.dispatch(context.Background(), time.Now(), []inotifyEvent{{wd: rootWD, mask: unix.IN_IGNORED}})
+}

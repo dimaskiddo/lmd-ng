@@ -1,10 +1,13 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"testing"
 
@@ -342,5 +345,254 @@ func TestNewWalkerRejectsMalformedScanIgnorePattern(t *testing.T) {
 
 	if _, err := NewWalker(cfg); err == nil {
 		t.Fatal("a malformed scan_ignore pattern must be reported, not silently never match")
+	}
+}
+
+func walkerFor(t *testing.T, mutate func(*config.Config)) *Walker {
+	t.Helper()
+
+	cfg := &config.Config{}
+	mutate(cfg)
+
+	w, err := NewWalker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return w
+}
+
+func walkAll(t *testing.T, w *Walker, root string) []string {
+	t.Helper()
+
+	var got []string
+	err := w.Walk(context.Background(), root, func(p string, _ os.FileInfo) error {
+		rel, _ := filepath.Rel(root, p)
+		got = append(got, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sort.Strings(got)
+	return got
+}
+
+func TestWalkSizeLimitsAndEmptyFiles(t *testing.T) {
+	root := t.TempDir()
+	for name, size := range map[string]int{"empty": 0, "small": 10, "big": 5000} {
+		os.WriteFile(filepath.Join(root, name), bytes.Repeat([]byte("a"), size), 0o644)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*config.Config)
+		want   []string
+	}{
+		{"no limits", func(*config.Config) {}, []string{"big", "empty", "small"}},
+		{"min_filesize skips the empty file", func(c *config.Config) { c.Scanner.MinFilesize = 1 }, []string{"big", "small"}},
+		{"max_filesize skips the big file", func(c *config.Config) { c.Scanner.MaxFilesize = "1K" }, []string{"empty", "small"}},
+		{"both", func(c *config.Config) { c.Scanner.MinFilesize = 11; c.Scanner.MaxFilesize = "1K" }, []string{}},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := walkAll(t, walkerFor(t, c.mutate), root)
+			if len(got) == 0 && len(c.want) == 0 {
+				return
+			}
+
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("got %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestWalkRegexAndExcludedDirectories(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, "a.php", "b.txt", "skip/c.php", "keep/d.php", "keep/e.log")
+
+	cases := []struct {
+		name   string
+		mutate func(*config.Config)
+		want   []string
+	}{
+		{"include regex", func(c *config.Config) { c.Scanner.IncludeRegex = `\.php$` }, []string{"a.php", "keep/d.php", "skip/c.php"}},
+		{"exclude regex", func(c *config.Config) { c.Scanner.ExcludeRegex = `\.(txt|log)$` }, []string{"a.php", "keep/d.php", "skip/c.php"}},
+		{"both", func(c *config.Config) { c.Scanner.IncludeRegex = `\.php$`; c.Scanner.ExcludeRegex = `/skip/` }, []string{"a.php", "keep/d.php"}},
+		{"excluded directory", func(c *config.Config) { c.Monitor.ExcludeDirs = []string{filepath.Join(root, "skip")} }, []string{"a.php", "b.txt", "keep/d.php", "keep/e.log"}},
+		{"excluded extension", func(c *config.Config) { c.Scanner.ScanIgnoreFilePatterns = []string{".log", "*.txt"} }, []string{"a.php", "keep/d.php", "skip/c.php"}},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := walkAll(t, walkerFor(t, c.mutate), root); !reflect.DeepEqual(got, c.want) {
+				t.Errorf("got %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestNewWalkerRejectsBadRegexes(t *testing.T) {
+	for _, mutate := range []func(*config.Config){
+		func(c *config.Config) { c.Scanner.IncludeRegex = "(" },
+		func(c *config.Config) { c.Scanner.ExcludeRegex = "(" },
+	} {
+		cfg := &config.Config{}
+		mutate(cfg)
+
+		if _, err := NewWalker(cfg); err == nil {
+			t.Errorf("a bad regex must fail NewWalker: %+v", cfg.Scanner)
+		}
+	}
+}
+
+func TestNewWalkerKeepsArchivePatternsOutOfTheIgnoreListWhenArchivesAreScanned(t *testing.T) {
+	patterns := []string{"*.zip", "*.log", "*.tar.gz"}
+
+	cfg := &config.Config{}
+	cfg.Scanner.ScanIgnoreFilePatterns = patterns
+
+	off, err := NewWalker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Scanner.Archive.Enabled = true
+	cfg.Scanner.Archive.MaxDepth = 1
+	cfg.Scanner.Archive.MaxEntries = 1
+	cfg.Scanner.Archive.MaxEntrySize = "1M"
+	cfg.Scanner.Archive.MaxTotalSize = "1M"
+	cfg.Scanner.Archive.MaxRatio = 10
+	cfg.Scanner.Archive.Timeout = "1s"
+	cfg.Scanner.Archive.MaxArchiveSize = "1M"
+
+	on, err := NewWalker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(off.scanIgnore) != 3 || !reflect.DeepEqual(on.scanIgnore, []string{"*.log"}) {
+		t.Errorf("archives off: %v, on: %v", off.scanIgnore, on.scanIgnore)
+	}
+}
+
+func TestWalkSymlinks(t *testing.T) {
+	base := t.TempDir()
+	scope, outside := filepath.Join(base, "scope"), filepath.Join(base, "outside")
+	writeTree(t, scope, "real.txt")
+	writeTree(t, outside, "secret.txt")
+
+	mustLink := func(target, link string) {
+		t.Helper()
+
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+	}
+
+	mustLink(filepath.Join(scope, "real.txt"), filepath.Join(scope, "inner.lnk"))
+	mustLink(filepath.Join(outside, "secret.txt"), filepath.Join(scope, "outer.lnk"))
+	mustLink(filepath.Join(base, "nowhere"), filepath.Join(scope, "dangling.lnk"))
+	mustLink(outside, filepath.Join(scope, "dir.lnk"))
+
+	w := walkerFor(t, func(c *config.Config) { c.Scanner.MaxSymlinkDepth = 5 })
+
+	var got []string
+	err := w.Walk(context.Background(), scope, func(p string, _ os.FileInfo) error {
+		got = append(got, p)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sort.Strings(got)
+
+	real, _ := filepath.EvalSymlinks(scope)
+	want := []string{
+		filepath.Join(outside, "secret.txt"), // outer.lnk, reported as its target
+		filepath.Join(real, "real.txt"),
+		filepath.Join(real, "real.txt"), // inner.lnk, reported as its target
+	}
+
+	resolvedOutside, _ := filepath.EvalSymlinks(outside)
+	want[0] = filepath.Join(resolvedOutside, "secret.txt")
+	sort.Strings(want)
+
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v (a dangling link and a link to a directory give nothing, a directory link is not entered)", got, want)
+	}
+}
+
+func TestWalkOfASymlinkRootAndAFileRoot(t *testing.T) {
+	base := t.TempDir()
+	writeTree(t, base, "d/a.txt", "f.txt")
+
+	link := filepath.Join(base, "dlink")
+	if err := os.Symlink(filepath.Join(base, "d"), link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	w := walkerFor(t, func(*config.Config) {})
+
+	if got := walkAll(t, w, link); len(got) != 1 {
+		t.Errorf("a symlinked root is followed: %v", got)
+	}
+
+	var seen []string
+	err := w.Walk(context.Background(), filepath.Join(base, "f.txt"), func(p string, _ os.FileInfo) error {
+		seen = append(seen, p)
+		return nil
+	})
+	if err != nil || len(seen) != 1 {
+		t.Errorf("a single-file root: %v %v", seen, err)
+	}
+
+	if err := w.Walk(context.Background(), filepath.Join(base, "gone"), func(string, os.FileInfo) error {
+		t.Error("callback for a missing root")
+		return nil
+	}); err != nil {
+		t.Errorf("a missing root is a warning: %v", err)
+	}
+}
+
+func TestWalkPropagatesCancellationAndCallbackErrors(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, "a", "b/c")
+
+	w := walkerFor(t, func(*config.Config) {})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := w.Walk(ctx, root, func(string, os.FileInfo) error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled walk: %v", err)
+	}
+
+	stop := errors.New("stop")
+	if err := w.Walk(context.Background(), root, func(string, os.FileInfo) error { return stop }); !errors.Is(err, stop) {
+		t.Errorf("a callback error must end the walk: %v", err)
+	}
+}
+
+func TestWalkSurvivesAnUnreadableDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("directory permissions do not stop this user")
+	}
+
+	root := t.TempDir()
+	writeTree(t, root, "open.txt", "locked/hidden.txt")
+
+	locked := filepath.Join(root, "locked")
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+
+	if got := walkAll(t, walkerFor(t, func(*config.Config) {}), root); !reflect.DeepEqual(got, []string{"open.txt"}) {
+		t.Errorf("got %v: an unreadable directory must be skipped, the rest still scanned", got)
 	}
 }

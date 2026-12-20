@@ -2,9 +2,11 @@ package monitor
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -249,5 +251,348 @@ func TestEventDropsAnonymousTempButKeepsRealHashNamedFile(t *testing.T) {
 
 	if n := m.coal.events.Load(); n != 2 {
 		t.Fatalf("a missing file with another # name is not an O_TMPFILE name, got %d events", n)
+	}
+}
+
+// runWorkers starts the scan and directory workers and stops them again when
+// the test ends.
+func runWorkers(t *testing.T, m *Monitor) context.Context {
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	m.startWorkers(ctx)
+
+	t.Cleanup(func() {
+		cancel()
+		m.coal.close()
+
+		m.dirMu.Lock()
+		m.dirClosed = true
+		close(m.dirTasks)
+		m.dirMu.Unlock()
+
+		m.wg.Wait()
+	})
+
+	return ctx
+}
+
+// scanRecorder records scanned paths.
+type scanRecorder struct {
+	mu    sync.Mutex
+	paths map[string]int
+}
+
+func newScanRecorder() *scanRecorder { return &scanRecorder{paths: map[string]int{}} }
+
+func (r *scanRecorder) scan(_ context.Context, p string) ([]*scanner.ScanResult, scanner.Action) {
+	r.mu.Lock()
+	r.paths[p]++
+	r.mu.Unlock()
+
+	return nil, scanner.ActionNone
+}
+
+func (r *scanRecorder) count(p string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.paths[p]
+}
+
+func (r *scanRecorder) total() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return len(r.paths)
+}
+
+func TestNewMonitorRejectsBadDurations(t *testing.T) {
+	good := func() *config.Config {
+		cfg := &config.Config{}
+		cfg.Monitor.SettleTime = "1s"
+		cfg.Monitor.MaxWait = "5s"
+		cfg.Monitor.MaxPending = 10
+
+		return cfg
+	}
+
+	cfg := good()
+	cfg.Monitor.SettleTime = "soon"
+
+	if _, err := NewMonitor(cfg, nil, nil); err == nil || !strings.Contains(err.Error(), "settle_time") {
+		t.Errorf("err = %v, want settle_time named", err)
+	}
+
+	cfg = good()
+	cfg.Monitor.MaxWait = ""
+
+	if _, err := NewMonitor(cfg, nil, nil); err == nil || !strings.Contains(err.Error(), "max_wait") {
+		t.Errorf("err = %v, want max_wait named", err)
+	}
+}
+
+func TestStatsCountsEventsDropsAndQueuedFiles(t *testing.T) {
+	m := newTestMonitor(&config.Config{}, nil, nil)
+	m.coal = newCoalescer(time.Hour, time.Hour, 1)
+	m.impl = &fakeImpl{m: m}
+	t.Cleanup(m.coal.close)
+
+	m.coal.touch("/a")
+	m.coal.touch("/a")
+	m.coal.touch("/b")
+
+	got := m.Stats()
+	want := Stats{Backend: "fake", WatchedDirs: 0, Events: 3, Dropped: 1, Queued: 1}
+
+	if got != want {
+		t.Fatalf("Stats = %+v, want %+v", got, want)
+	}
+}
+
+func TestOnBurstNotifiesOnlyInNotifyMode(t *testing.T) {
+	alert := BurstAlert{Count: 80, Dirs: 9, Root: "/srv/docs", Samples: []string{"/srv/docs/a.doc"}, Kind: "content"}
+
+	for _, c := range []struct {
+		name     string
+		mode     string
+		notifier bool
+		want     int
+	}{
+		{"notify", "notify", true, 1},
+		{"log only", "log", true, 0},
+		{"no notifier", "notify", false, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.Monitor.BurstDetection.Mode = c.mode
+
+			rec := &recorder{}
+
+			var n notifier.Notifier
+			if c.notifier {
+				n = rec
+			}
+
+			m := newTestMonitor(cfg, nil, n)
+			m.onBurst(alert)
+			m.wg.Wait()
+
+			if len(rec.got) != c.want {
+				t.Fatalf("got %d notifications, want %d", len(rec.got), c.want)
+			}
+
+			if c.want == 1 {
+				d := rec.got[0]
+				if d.FilePath != "/srv/docs" || d.Burst != "content" || d.Count != 80 || len(d.Samples) != 1 {
+					t.Fatalf("detection = %+v", d)
+				}
+			}
+		})
+	}
+}
+
+func TestRecheckScansFilesChangedSinceEvenWhenRewatchFails(t *testing.T) {
+	root := t.TempDir()
+	cfg := &config.Config{}
+	cfg.App.BasePath = filepath.Join(root, ".base")
+	cfg.Monitor.Paths = []string{root}
+
+	rec := newScanRecorder()
+	m := newTestMonitor(cfg, rec.scan, nil)
+
+	var rewatched atomic.Value
+	m.rewatch = func(r string) error {
+		rewatched.Store(r)
+		return errors.New("watch limit")
+	}
+
+	ctx := runWorkers(t, m)
+
+	oldFile, newFile := filepath.Join(root, "old.php"), filepath.Join(root, "new.php")
+	os.WriteFile(oldFile, []byte("x"), 0o644)
+	time.Sleep(50 * time.Millisecond)
+
+	since := time.Now()
+
+	time.Sleep(50 * time.Millisecond)
+	os.WriteFile(newFile, []byte("x"), 0o644)
+
+	m.Recheck(ctx, since)
+
+	waitFor(t, "rescan of the changed file", func() bool { return rec.count(newFile) == 1 })
+	time.Sleep(100 * time.Millisecond)
+
+	if rec.count(oldFile) != 0 {
+		t.Error("a file unchanged since the given time was rescanned")
+	}
+
+	if got, _ := rewatched.Load().(string); got != root {
+		t.Errorf("rewatch called with %q, want %q", got, root)
+	}
+}
+
+func TestWalkDirsVisitsFoldersSkipsExcludedAndUnreadable(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, d := range []string{"a/b", "cache/deep", "locked"} {
+		os.MkdirAll(filepath.Join(root, d), 0o755)
+	}
+
+	os.WriteFile(filepath.Join(root, "a", "file.txt"), []byte("x"), 0o644)
+	os.WriteFile(filepath.Join(root, "locked", "secret"), []byte("x"), 0o644)
+
+	if err := os.Chmod(filepath.Join(root, "locked"), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { os.Chmod(filepath.Join(root, "locked"), 0o755) })
+
+	cfg := &config.Config{}
+	cfg.App.BasePath = root
+	cfg.Monitor.ExcludeDirs = []string{filepath.Join(root, "cache")}
+	m := newTestMonitor(cfg, nil, nil)
+
+	var got []string
+
+	if err := m.walkDirs(root, func(dir string) error {
+		got = append(got, dir)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sort.Strings(got)
+
+	want := []string{root, filepath.Join(root, "a"), filepath.Join(root, "a", "b"), filepath.Join(root, "locked")}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("visited %v, want %v", got, want)
+	}
+
+	boom := errors.New("watch failed")
+
+	if err := m.walkDirs(root, func(string) error { return boom }); !errors.Is(err, boom) {
+		t.Fatalf("a failing add must abort the walk, got %v", err)
+	}
+
+	if err := m.walkDirs(filepath.Join(root, "missing"), func(string) error { return boom }); err != nil {
+		t.Fatalf("a missing root is skipped, got %v", err)
+	}
+}
+
+func TestScanTreeSkipsUnreadableFoldersAndScansInlineWhenFull(t *testing.T) {
+	root := t.TempDir()
+
+	for _, f := range []string{"a.php", "sub/b.php", "locked/c.php"} {
+		p := filepath.Join(root, f)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte("x"), 0o644)
+	}
+
+	if err := os.Chmod(filepath.Join(root, "locked"), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { os.Chmod(filepath.Join(root, "locked"), 0o755) })
+
+	cfg := &config.Config{}
+	cfg.App.BasePath = filepath.Join(root, ".base")
+
+	rec := newScanRecorder()
+	m := newTestMonitor(cfg, rec.scan, nil)
+	m.coal = newCoalescer(time.Hour, time.Hour, 0)
+
+	m.scanTree(context.Background(), root, time.Time{})
+
+	if rec.total() != 2 || rec.count(filepath.Join(root, "a.php")) != 1 || rec.count(filepath.Join(root, "sub", "b.php")) != 1 {
+		t.Fatalf("scanned %v, want a.php and sub/b.php scanned inline with a full coalescer", rec.paths)
+	}
+}
+
+func TestScanTreeStopsWhenCancelled(t *testing.T) {
+	root := t.TempDir()
+	os.WriteFile(filepath.Join(root, "a.php"), []byte("x"), 0o644)
+
+	rec := newScanRecorder()
+	m := newTestMonitor(&config.Config{}, rec.scan, nil)
+	m.coal = newCoalescer(time.Hour, time.Hour, 0)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	m.scanTree(ctx, root, time.Time{})
+
+	if rec.total() != 0 {
+		t.Fatalf("scanned %v after cancel", rec.paths)
+	}
+}
+
+func TestProcessPathSkipsMissingFilesAndCancelledContext(t *testing.T) {
+	dir := t.TempDir()
+	present := filepath.Join(dir, "a.php")
+	os.WriteFile(present, []byte("x"), 0o644)
+
+	rec := newScanRecorder()
+	m := newTestMonitor(&config.Config{}, rec.scan, nil)
+
+	m.processPath(context.Background(), filepath.Join(dir, "gone.php"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	m.processPath(ctx, present)
+
+	if rec.total() != 0 {
+		t.Fatalf("scanned %v", rec.paths)
+	}
+
+	m.processPath(context.Background(), present)
+
+	if rec.count(present) != 1 {
+		t.Fatal("an existing file was not scanned")
+	}
+}
+
+func TestWatchRootsContinuesPastAFailingPath(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Monitor.Paths = []string{"/one", "/two", "/three"}
+	m := newTestMonitor(cfg, nil, nil)
+
+	var tried []string
+
+	m.watchRoots(func(root string) error {
+		tried = append(tried, root)
+
+		if root == "/one" {
+			return errors.New("no such folder")
+		}
+
+		return nil
+	})
+
+	if strings.Join(tried, ",") != "/one,/two,/three" {
+		t.Fatalf("tried %v, want every configured path", tried)
+	}
+}
+
+func TestWatchNewDirStillScansWhenTheWatchFails(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "new", "a.php")
+	os.MkdirAll(filepath.Dir(file), 0o755)
+	os.WriteFile(file, []byte("x"), 0o644)
+
+	cfg := &config.Config{}
+	cfg.App.BasePath = filepath.Join(root, ".base")
+
+	rec := newScanRecorder()
+	m := newTestMonitor(cfg, rec.scan, nil)
+	m.coal = newCoalescer(time.Hour, time.Hour, 0)
+
+	m.watchNewDir(context.Background(), filepath.Dir(file), func(string) error { return errors.New("watch limit") })
+
+	if rec.count(file) != 1 {
+		t.Fatalf("files in a directory that could not be watched must still be scanned, got %v", rec.paths)
 	}
 }

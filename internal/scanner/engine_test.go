@@ -1,7 +1,9 @@
 package scanner
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
@@ -344,5 +346,171 @@ func TestYARARulesLoadFromEveryLMDLocationAndStayHeuristic(t *testing.T) {
 
 	if off.YARACount() != 0 {
 		t.Fatalf("YARA rules must not load unless enabled_heuristics has yara, got %d", off.YARACount())
+	}
+}
+
+func TestLMDEngineCountsWhatItLoaded(t *testing.T) {
+	f := newEngineFixture(t, map[string]string{
+		"dat/md5v2.dat":       "{MD5}:31:One\n0123456789abcdef0123456789abcdef:1:Two\n",
+		"dat/sha256v2.dat":    "{SHA256}:31:Three\n",
+		"dat/hex.dat":         "7468697320697320746865:Hex.One\n",
+		"rfxn/rfxn.hdb":       "ffffffffffffffffffffffffffffffff:*:Rfxn.One\n",
+		"rfxn/rfxn.mdb":       "100:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee:Rfxn.Mdb\n",
+		"rfxn/rfxn.ndb":       "Rfxn.Body:0:*:1122334455667788\nRfxn.Weak:0:*:1122\n",
+		"custom.yara":         `rule One { condition: true }`,
+		"custom.yara.d/b.yar": `rule Two { condition: true }`,
+	})
+
+	e, err := NewLMDSignatureScanner(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if e.Name() == "" || e.MD5Count() != 2 || e.SHA256Count() != 1 {
+		t.Errorf("md5=%d sha256=%d name=%q", e.MD5Count(), e.SHA256Count(), e.Name())
+	}
+
+	if e.HEXCount() != 0 || e.YARACount() != 0 {
+		t.Errorf("hex=%d yara=%d: both heuristics are off, so none counts", e.HEXCount(), e.YARACount())
+	}
+
+	if e.RFXNCount() != 2 {
+		t.Errorf("RFXNCount = %d, want the hdb and mdb signatures only while the ndb heuristic is off", e.RFXNCount())
+	}
+
+	if e.WeakSkipped() != 1 {
+		t.Errorf("WeakSkipped = %d, want the one 2-byte body signature", e.WeakSkipped())
+	}
+
+	f.cfg.Scanner.EnabledHeuristics = []string{"hex", "ndb", "yara"}
+
+	on, err := NewLMDSignatureScanner(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if on.HEXCount() != 1 || on.YARACount() != 2 || on.RFXNCount() != 3 {
+		t.Errorf("hex=%d yara=%d rfxn=%d, want 1, 2, 3", on.HEXCount(), on.YARACount(), on.RFXNCount())
+	}
+}
+
+func TestLMDEngineWithoutRFXNHasNoRFXNCounts(t *testing.T) {
+	e, err := NewLMDSignatureScanner(newEngineFixture(t, nil).cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if e.RFXNCount() != 0 || e.WeakSkipped() != 0 || e.MD5Count() != 0 || e.SHA256Count() != 0 {
+		t.Errorf("an empty signature tree must count nothing: rfxn=%d weak=%d", e.RFXNCount(), e.WeakSkipped())
+	}
+}
+
+func cldOf(t *testing.T, version int, files map[string]string) []byte {
+	t.Helper()
+
+	var payload bytes.Buffer
+	gz := gzip.NewWriter(&payload)
+	tw := tar.NewWriter(gz)
+
+	for name, body := range files {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		tw.Write([]byte(body))
+	}
+
+	tw.Close()
+	gz.Close()
+
+	header := fmt.Sprintf("ClamAV-VDB:01 Jan 2026 00-00 +0000:%d:%d:90:abc:sig:tester:1767225600", version, len(files))
+
+	return append(append([]byte(header), make([]byte, 512-len(header))...), payload.Bytes()...)
+}
+
+func TestClamAVEngineCountsAndVersionsFromAContainer(t *testing.T) {
+	dir := t.TempDir()
+	cld := cldOf(t, 27000, map[string]string{
+		"main.hdb": "ffffffffffffffffffffffffffffffff:*:Clam.Hdb\n",
+		"main.mdb": "100:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee:Clam.Mdb\n",
+		"main.ndb": "Clam.Body:0:*:1122334455667788\nClam.Weak:0:*:1122\n",
+	})
+
+	if err := os.WriteFile(filepath.Join(dir, "main.cld"), cld, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, withNDB := range []bool{false, true} {
+		cfg := &config.Config{}
+		cfg.App.ClamAVDir = dir
+
+		if withNDB {
+			cfg.Scanner.EnabledHeuristics = []string{"ndb"}
+		}
+
+		e, err := NewClamAVSignatureEngine(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got := e.CVDVersions(); len(got) != 1 || got["main.cld"] != 27000 {
+			t.Errorf("CVDVersions = %v", got)
+		}
+
+		wantNDB, wantTotal, wantWeak := 0, 2, 0
+		if withNDB {
+			wantNDB, wantTotal, wantWeak = 1, 3, 1
+		}
+
+		if e.Name() == "" || e.HDBCount() != 1 || e.MDBCount() != 1 || e.NDBCount() != wantNDB || e.TotalSignatures() != wantTotal || e.WeakSkipped() != wantWeak {
+			t.Errorf("ndb=%v: hdb=%d mdb=%d ndb=%d total=%d weak=%d", withNDB, e.HDBCount(), e.MDBCount(), e.NDBCount(), e.TotalSignatures(), e.WeakSkipped())
+		}
+	}
+}
+
+func TestClamAVEngineWithFlatFilesHasNoVersions(t *testing.T) {
+	e := clamavEngine(t, map[string]string{"t.hdb": "ffffffffffffffffffffffffffffffff:*:Clam.Hdb\n"})
+
+	if e.CVDVersions() != nil || e.HDBCount() != 1 {
+		t.Errorf("versions %v hdb %d", e.CVDVersions(), e.HDBCount())
+	}
+}
+
+func TestClamAVEngineFailsOnAMissingDatabaseDirectory(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.App.ClamAVDir = filepath.Join(t.TempDir(), "missing")
+
+	if _, err := NewClamAVSignatureEngine(cfg); err == nil {
+		t.Fatal("a missing database directory must be an error")
+	}
+}
+
+func TestEnginesStopOnACancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	f := newEngineFixture(t, map[string]string{"dat/md5v2.dat": "{MD5}:31:Sig\n", "dat/hex.dat": "7468697320697320746865:Hex.One\n"})
+	f.cfg.Scanner.EnabledHeuristics = []string{"hex"}
+
+	lmd, err := NewLMDSignatureScanner(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := lmd.Scan(ctx, bytes.NewReader(f.content), "/x"); err == nil {
+		t.Error("LMD hash scan ignored the cancelled context")
+	}
+
+	if _, err := lmd.ScanHeuristics(ctx, bytes.NewReader(f.content), "/x"); err == nil {
+		t.Error("LMD heuristic scan ignored the cancelled context")
+	}
+
+	clam := clamavEngine(t, map[string]string{"t.hdb": "ffffffffffffffffffffffffffffffff:*:Sig\n", "t.ndb": "Clam.Body:0:*:1122334455667788\n"}, "ndb")
+
+	if _, err := clam.Scan(ctx, bytes.NewReader(f.content), "/x"); err == nil {
+		t.Error("ClamAV hash scan ignored the cancelled context")
+	}
+
+	if _, err := clam.ScanHeuristics(ctx, bytes.NewReader(f.content), "/x"); err == nil {
+		t.Error("ClamAV heuristic scan ignored the cancelled context")
 	}
 }

@@ -306,7 +306,7 @@ func elfSegments(c *yctx, h elfHeader, size int64) []elfSegment {
 		width = 56
 	}
 
-	if h.phNum == 0 || h.phNum >= 0xffff || h.phOff >= uint64(size) || h.phOff+uint64(h.phNum)*width > uint64(size) {
+	if h.phNum == 0 || h.phNum == 0xffff || h.phOff >= uint64(size) || h.phOff+uint64(h.phNum)*width > uint64(size) {
 		return nil
 	}
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -177,6 +178,135 @@ func TestAFileTheHookCannotReadIsAnError(t *testing.T) {
 	} {
 		if sig, err := scan(context.Background(), path); err == nil || sig != "" {
 			t.Errorf("%s: signature %q, err %v; want an error", name, sig, err)
+		}
+	}
+}
+
+// runHookCLI runs `lmd-ng hook-scan` through the real command tree. Standard
+// input is stdin, and the verdict lines are returned.
+func runHookCLI(t *testing.T, cfgPath, stdin string, args ...string) (string, error) {
+	t.Helper()
+
+	savedCfg, savedFile, savedOut := cfgMgr, cfgFile, consoleOut
+
+	t.Cleanup(func() { cfgMgr, cfgFile, consoleOut = savedCfg, savedFile, savedOut })
+
+	cfgFile = ""
+
+	var out bytes.Buffer
+
+	root := newRootCmd()
+	root.SetOut(&out)
+	root.SetErr(io.Discard)
+	root.SetIn(strings.NewReader(stdin))
+	root.SetArgs(append([]string{"--config", cfgPath, "hook-scan"}, args...))
+
+	_, err := root.ExecuteC()
+
+	return out.String(), err
+}
+
+func TestHookScanThroughTheDatabaseServer(t *testing.T) {
+	const evil = "<?php evil_payload();"
+
+	env := newCLIEnv(t, "")
+	env.seedSignature(t, md5Of(evil), "php.evil.1")
+	bad := env.file(t, "up/bad.php", evil)
+	good := env.file(t, "up/good.php", "<?php echo 'hi';")
+	list := env.file(t, "up/list.txt", good+"\n"+bad+"\n")
+
+	serveDBSFor(t, env)
+
+	t.Run("modsec clean", func(t *testing.T) {
+		if out, err := runHookCLI(t, env.cfgPath, "", good); err != nil || out != "1 OK\n" {
+			t.Errorf("out %q, err %v; want 1 OK", out, err)
+		}
+	})
+
+	t.Run("modsec infected exits 0", func(t *testing.T) {
+		if out, err := runHookCLI(t, env.cfgPath, "", bad); err != nil || out != "0 php.evil.1\n" {
+			t.Errorf("out %q, err %v; want the signature and no error", out, err)
+		}
+	})
+
+	t.Run("generic list exits 2", func(t *testing.T) {
+		out, err := runHookCLI(t, env.cfgPath, "", "--mode", "generic", "--list", list)
+
+		var exit exitError
+		if !errors.As(err, &exit) || exit.code != hookInfected {
+			t.Fatalf("err = %v, want exit %d", err, hookInfected)
+		}
+
+		if want := "CLEAN: " + good + "\nINFECTED: php.evil.1 " + bad + "\n"; out != want {
+			t.Errorf("out %q, want %q", out, want)
+		}
+	})
+
+	t.Run("generic stdin of clean files exits 0", func(t *testing.T) {
+		out, err := runHookCLI(t, env.cfgPath, good+"\n", "--mode", "generic", "--stdin")
+		if err != nil || out != "CLEAN: "+good+"\n" {
+			t.Errorf("out %q, err %v", out, err)
+		}
+	})
+
+	t.Run("a file that is not there is an error, not clean", func(t *testing.T) {
+		missing := env.dir + "/up/absent.php"
+
+		if out, err := runHookCLI(t, env.cfgPath, "", missing); err != nil || !strings.HasPrefix(out, "1 error:") {
+			t.Errorf("fail open: out %q, err %v", out, err)
+		}
+
+		if out, err := runHookCLI(t, env.cfgPath, "", "--fail-closed", missing); err != nil || !strings.HasPrefix(out, "0 error:") {
+			t.Errorf("fail closed: out %q, err %v", out, err)
+		}
+
+		out, err := runHookCLI(t, env.cfgPath, "", "--mode", "generic", missing)
+
+		var exit exitError
+		if !errors.As(err, &exit) || exit.code != hookError || !strings.HasPrefix(out, "ERROR:") {
+			t.Errorf("generic: out %q, err %v; want exit %d", out, err, hookError)
+		}
+	})
+}
+
+func TestHookScanAnswersEvenWhenTheConfigOrClientIsBroken(t *testing.T) {
+	env := newCLIEnv(t, "")
+	file := env.file(t, "up/x.php", "<?php echo 1;")
+
+	t.Run("config missing", func(t *testing.T) {
+		missing := env.dir + "/none.yaml"
+
+		if out, err := runHookCLI(t, missing, "", file); err != nil || !strings.HasPrefix(out, "1 error: failed to load configuration") {
+			t.Errorf("fail open: out %q, err %v", out, err)
+		}
+
+		if out, err := runHookCLI(t, missing, "", "--fail-closed", file); err != nil || !strings.HasPrefix(out, "0 error: failed to load configuration") {
+			t.Errorf("fail closed: out %q, err %v", out, err)
+		}
+	})
+
+	t.Run("the database client cannot be made", func(t *testing.T) {
+		out, err := runHookCLI(t, env.cfgPath, "", "--fail-closed", file)
+		if err != nil || !strings.HasPrefix(out, "0 error:") {
+			t.Errorf("out %q, err %v; want a rejection", out, err)
+		}
+	})
+}
+
+func TestHookScanRefusesBadOptions(t *testing.T) {
+	env := newCLIEnv(t, "")
+
+	for name, args := range map[string][]string{
+		"no file":      {},
+		"bad mode":     {"--mode", "xml", "a"},
+		"zero timeout": {"--timeout", "0s", "a"},
+		"two files":    {"a", "b"},
+	} {
+		out, err := runHookCLI(t, env.cfgPath, "", args...)
+
+		var usage usageError
+		if !errors.As(err, &usage) || out != "" {
+			t.Errorf("%s: out %q, err %v; want a usage error and no verdict", name, out, err)
 		}
 	}
 }

@@ -3,13 +3,18 @@ SERVICE_NAME       := lmd-ng
 REBASE_URL         := "github.com/dimaskiddo/lmd-ng"
 COMMIT_MSG         := "update improvement"
 
+# A dependency that needs a newer Go must fail the build, not download a toolchain.
+export GOTOOLCHAIN := local
+
+ZIG_ENV            := CC="\"$(PWD)/hack/zcc.sh\"" CXX="\"$(PWD)/hack/zcxx.sh\"" CGO_ENABLED=$(BUILD_CGO_ENABLED)
+
 VERSION_GIT 			 := $(shell git describe --tags --always 2>/dev/null | sed -e 's|^v||g')
 VERSION     			 := $(if $(VERSION_GIT),$(VERSION_GIT),dev)
 
 COMMIT_GIT  			 := $(shell git rev-parse --short HEAD 2>/dev/null)
 COMMIT      			 := $(if $(COMMIT_GIT),$(COMMIT_GIT),none)
 
-.PHONY:
+.PHONY: init init-dist deps deps-download deps-verify tidy release publish build docker-build run fmt fmt-check vet vet-cross lint test test-race test-386 vuln check clean-dist clean-build clean-vendor clean-cache clean commit rebase push pull
 
 .SILENT:
 
@@ -20,27 +25,37 @@ init:
 init-dist:
 	mkdir -p dist
 
-vendor:
-	make clean
+deps:
+	make clean-vendor
+	make tidy
+	make deps-download
+	make deps-verify
+
+deps-download:
+	GO111MODULE=on go mod download
+
+deps-verify:
+	GO111MODULE=on go mod verify
+
+tidy:
 	GO111MODULE=on go mod tidy
-	GO111MODULE=on go mod vendor
 
 release:
-	make vendor
+	make deps
 	make clean-dist
 	goreleaser release --parallelism 1 --rm-dist --snapshot --skip-publish
 	rm -f ./*.o
 	echo "Release '$(SERVICE_NAME)' complete, please check dist directory."
 
 publish:
-	make vendor
+	make deps
 	make clean-dist
 	GITHUB_TOKEN=$(GITHUB_TOKEN) goreleaser release --parallelism 1 --rm-dist
 	rm -f ./*.o
 	echo "Publish '$(SERVICE_NAME)' complete, please check your repository releases."
 
 build:
-	make vendor
+	make deps
 	make init-dist
 	CC="\"$(PWD)/hack/zcc.sh\"" CXX="\"$(PWD)/hack/zcxx.sh\"" CGO_ENABLED=$(BUILD_CGO_ENABLED) go build -ldflags="-s -w -linkmode external -X main.version=$(VERSION) -X main.commit=$(COMMIT)" -trimpath -a -o dist/$(SERVICE_NAME) ./cmd/lmd-ng
 	rm -f ./*.o
@@ -51,8 +66,44 @@ docker-build:
 	echo "Docker Build '$(SERVICE_NAME)' complete."
 
 run:
-	make vendor
 	go run ./cmd/lmd-ng
+
+fmt:
+	gofmt -s -w ./cmd ./internal ./pkg
+
+fmt-check:
+	test -z "$$(gofmt -s -l ./cmd ./internal ./pkg)" || { gofmt -s -l ./cmd ./internal ./pkg; exit 1; }
+
+vet:
+	go vet ./...
+
+vet-cross:
+	GOOS=windows go vet ./...
+	GOOS=darwin go vet $$(GOOS=darwin go list -f '{{.ImportPath}} {{join .Deps " "}}' ./... | grep -v fsnotify/fsevents | cut -d' ' -f1)
+
+lint:
+	staticcheck ./...
+
+test:
+	$(ZIG_ENV) go test -cover -count=1 ./...
+
+test-race:
+	$(ZIG_ENV) go test -race -count=1 ./...
+
+test-386:
+	GOARCH=386 CGO_ENABLED=0 go test -count=1 ./...
+
+vuln:
+	govulncheck ./...
+
+check:
+	make fmt-check
+	make vet
+	make vet-cross
+	make lint
+	make test-race
+	make test-386
+	make vuln
 
 clean-dist:
 	rm -rf dist
@@ -68,14 +119,21 @@ clean-build:
 	rm -f $(SERVICE_NAME)
 	rm -f ./*.o
 
+clean-vendor:
+	rm -rf vendor
+
+clean-cache:
+	go clean -cache -testcache
+
 clean:
 	make clean-dist
 	make clean-build
-	rm -rf vendor
+	make clean-vendor
+	make clean-cache
 	rm -f ./*.o
 
 commit:
-	make vendor
+	make tidy
 	make clean
 	git add .
 	git commit -am $(COMMIT_MSG)

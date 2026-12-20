@@ -19,3 +19,16 @@ func TestOlderComparesReleaseNumbersNotText(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildAssetNameFollowsReleaseNaming(t *testing.T) {
+	for _, c := range []struct{ version, goos, goarch, want string }{
+		{"v1.2.3", "linux", "amd64", "lmd-ng_1.2.3_linux_64-bit"},
+		{"v1.2.3", "darwin", "arm64", "lmd-ng_1.2.3_macos_arm-64-bit"},
+		{"1.2.3", "windows", "386", "lmd-ng_1.2.3_windows_32-bit"},
+		{"v1.2.3", "linux", "riscv64", "lmd-ng_1.2.3_linux_riscv64"},
+	} {
+		if got := buildAssetName(c.version, c.goos, c.goarch); got != c.want {
+			t.Errorf("buildAssetName(%q,%q,%q) = %q, want %q", c.version, c.goos, c.goarch, got, c.want)
+		}
+	}
+}

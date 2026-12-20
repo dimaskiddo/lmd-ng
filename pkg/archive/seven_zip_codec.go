@@ -60,12 +60,13 @@ func newLZMA2Reader(props []byte, _ uint64, readers []io.ReadCloser) (io.ReadClo
 		return nil, errors.New("lzma2: bad coder properties")
 	}
 
-	dict := (2 | int(props[0]&1)) << (props[0]/2 + 11)
+	// uint64 keeps the largest property from wrapping around on 32-bit builds.
+	dict := uint64(2|props[0]&1) << (props[0]/2 + 11)
 	if dict > sevenzipDictionaryLimit {
 		return nil, errDictionaryTooLarge
 	}
 
-	lr, err := (&lzma.Reader2Config{DictCap: dict}).NewReader2(readers[0])
+	lr, err := (&lzma.Reader2Config{DictCap: int(dict)}).NewReader2(readers[0])
 	if err != nil {
 		return nil, fmt.Errorf("lzma2: error creating reader: %w", err)
 	}

@@ -1,6 +1,6 @@
 before:
   hooks:
-    - make vendor
+    - make deps
 builds:
   - main: ./cmd/lmd-ng
     env:
